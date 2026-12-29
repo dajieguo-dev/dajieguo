@@ -1,0 +1,8 @@
+{
+ "NSDocumentsFolderUsageDescription": "Dajieguo reads and edits files in the folders you open (they may be in Documents) so the AI agent can work on your projects.",
+ "NSDesktopFolderUsageDescription": "Dajieguo reads and edits files in the folders you open (they may be on the Desktop) so the AI agent can work on your projects.",
+ "NSDownloadsFolderUsageDescription": "Dajieguo reads and edits files in the folders you open (they may be in Downloads) so the AI agent can work on your projects.",
+ "NSRemovableVolumesUsageDescription": "Dajieguo reads and edits files in the folders you open on external drives.",
+ "NSNetworkVolumesUsageDescription": "Dajieguo reads and edits files in the folders you open on network volumes.",
+ "NSLocalNetworkUsageDescription": "Dajieguo connects to the model servers on your local network that you configure (such as Ollama or LM Studio)."
+}

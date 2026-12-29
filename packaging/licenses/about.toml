@@ -1,0 +1,32 @@
+# 第三方许可清单的配置（scripts/licenses.sh）：统计打进 macOS、Windows、Linux 三个平台应用的依赖（主程序和电脑操作辅助程序；
+# 按整个工作区统计，会多出命令行工具用到的几个包，宁可多列不能漏列）。三个平台共用同一份清单。
+# 遇到列表之外的许可，cargo about 会报错：确认它允许随二进制分发后，再把它加进来。
+accepted = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "MPL-2.0",
+    "OFL-1.1",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+targets = [
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+# 本仓库自己的包（publish = false）不在清单里。
+private = { ignore = true }

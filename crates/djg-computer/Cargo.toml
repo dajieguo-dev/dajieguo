@@ -1,0 +1,23 @@
+[package]
+name = "djg-computer"
+description = "大结果电脑操作：与独立辅助进程之间的协议，以及主程序一侧的客户端（启动、连接、调用）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[features]
+# 主程序用：能启动并调用辅助进程。辅助进程自己只需要协议类型。
+client = ["dep:tokio", "dep:base64", "dep:libc"]
+
+[dependencies]
+djg-l10n.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+tokio = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
+libc = { version = "0.2", optional = true }

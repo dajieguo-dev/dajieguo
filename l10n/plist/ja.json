@@ -1,0 +1,8 @@
+{
+ "NSDocumentsFolderUsageDescription": "Dajieguo は、開いた作業フォルダ内のファイル（「書類」内にある場合もあります）を読み取り、変更する必要があります。これは AI アシスタントがプロジェクトを処理するためです。",
+ "NSDesktopFolderUsageDescription": "Dajieguo は、開いた作業フォルダ内のファイル（「デスクトップ」上にある場合もあります）を読み取り、変更する必要があります。これは AI アシスタントがプロジェクトを処理するためです。",
+ "NSDownloadsFolderUsageDescription": "Dajieguo は、開いた作業フォルダ内のファイル（「ダウンロード」内にある場合もあります）を読み取り、変更する必要があります。これは AI アシスタントがプロジェクトを処理するためです。",
+ "NSRemovableVolumesUsageDescription": "Dajieguo は、外付けディスク上で開いた作業フォルダ内のファイルを読み取り、変更する必要があります。",
+ "NSNetworkVolumesUsageDescription": "Dajieguo は、ネットワークディスク上で開いた作業フォルダ内のファイルを読み取り、変更する必要があります。",
+ "NSLocalNetworkUsageDescription": "Dajieguo は、設定されたローカルネットワーク上のモデルサービス（Ollama、LM Studio など）に接続する必要があります。"
+}

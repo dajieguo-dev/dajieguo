@@ -1,0 +1,31 @@
+name = "dajieguo-account"
+main = "src/index.ts"
+compatibility_date = "2026-12-02"
+# 生产环境默认关闭 workers.dev 入口；自托管部署时可配置自定义域名，或改为 workers_dev = true。
+workers_dev = false
+
+# 自托管示例：取消注释并替换为自己的域名（避免 workers_dev=false 部署后无任何公网入口）。
+# [[routes]]
+# pattern = "account.example.com"
+# custom_domain = true
+
+[vars]
+# 生产默认关闭开发直通登录与测试码回显；本地集成测试通过 --var DEV_AUTH_ENABLED:1 临时开启。
+DEV_AUTH_ENABLED = "0"
+# 自托管配置自己的 RESEND_API_KEY 时，请一并设为已在 Resend 验证的发件人地址：
+# EMAIL_FROM = "Your App <login@example.com>"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "dajieguo-account"
+# 部署生产前必须替换为真实 D1 database_id（禁止使用全 0 占位符）。
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
+
+[[durable_objects.bindings]]
+name = "SYNC"
+class_name = "UserSync"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["UserSync"]

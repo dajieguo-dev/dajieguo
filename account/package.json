@@ -1,0 +1,20 @@
+{
+  "name": "dajieguo-account",
+  "private": true,
+  "license": "MIT",
+  "version": "0.1.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.6"
+  },
+  "scripts": {
+    "dev": "wrangler dev --local --ip 127.0.0.1 --var DEV_AUTH_ENABLED:1",
+    "test": "node --experimental-strip-types --no-warnings --test test/*.test.ts",
+    "test:local": "bash test/local.sh",
+    "test:e2e": "node test/e2e.mjs",
+    "deploy": "wrangler deploy --var DEV_AUTH_ENABLED:0"
+  },
+  "devDependencies": {
+    "wrangler": "^4.177.0"
+  }
+}

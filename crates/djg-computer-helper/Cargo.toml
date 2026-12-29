@@ -1,0 +1,39 @@
+[package]
+name = "djg-computer-helper"
+description = "大结果电脑操作辅助进程（大结果 Computer.app）：独立申请屏幕录制与辅助功能权限，替 Agent 截屏、点鼠标、敲键盘"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "dajieguo-computer"
+path = "src/main.rs"
+
+[dependencies]
+djg-l10n.workspace = true
+djg-computer.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+# 只在 macOS 上有内容：授权、截屏、事件注入都是系统接口。
+[target.'cfg(target_os = "macos")'.dependencies]
+base64.workspace = true
+libc = "0.2"
+# 截图编码成 JPEG 发给模型，比 PNG 小得多
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+# 辅助功能（AX）与事件注入用 C 接口：core-foundation 的封装最省事
+core-foundation = "0.10"
+core-graphics = { version = "0.25", features = ["highsierra"] }
+# 截屏走 ScreenCaptureKit，应用与窗口信息走 AppKit
+objc2 = "0.6"
+block2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSArray", "NSEnumerator", "NSError", "NSString", "NSObject", "NSGeometry", "NSTimer", "NSURL", "NSFileManager"] }
+# 授权拖拽小窗（assist.rs）要的窗口、控件和拖拽相关的类
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "libc", "NSApplication", "NSResponder", "NSRunningApplication", "NSWorkspace", "NSPanel", "NSWindow", "NSView", "NSControl", "NSCell", "NSButton", "NSButtonCell", "NSTextField", "NSTextFieldCell", "NSImageView", "NSImage", "NSColor", "NSFont", "NSVisualEffectView", "NSScreen", "NSEvent", "NSGraphics", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSPasteboard", "NSCursor", "NSParagraphStyle", "objc2-core-foundation"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGImage", "CGColorSpace", "CGContext", "CGBitmapContext", "CGDirectDisplay", "CGGeometry"] }
+objc2-screen-capture-kit = { version = "0.3", default-features = false, features = ["std", "SCStream", "SCScreenshotManager", "SCShareableContent", "block2", "objc2-core-graphics", "objc2-core-foundation"] }

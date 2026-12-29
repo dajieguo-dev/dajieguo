@@ -1,0 +1,8 @@
+{
+  "NSDocumentsFolderUsageDescription": "O Dajieguo precisa ler e modificar os arquivos da sua pasta de trabalho aberta (que pode estar em \"Documentos\") para que o assistente de IA possa processar seu projeto.",
+  "NSDesktopFolderUsageDescription": "O Dajieguo precisa ler e modificar os arquivos da sua pasta de trabalho aberta (que pode estar na \"Mesa\") para que o assistente de IA possa processar seu projeto.",
+  "NSDownloadsFolderUsageDescription": "O Dajieguo precisa ler e modificar os arquivos da sua pasta de trabalho aberta (que pode estar em \"Downloads\") para que o assistente de IA possa processar seu projeto.",
+  "NSRemovableVolumesUsageDescription": "O Dajieguo precisa ler e modificar os arquivos da pasta de trabalho que você abriu em um disco externo.",
+  "NSNetworkVolumesUsageDescription": "O Dajieguo precisa ler e modificar os arquivos da pasta de trabalho que você abriu em um disco de rede.",
+  "NSLocalNetworkUsageDescription": "O Dajieguo precisa se conectar aos serviços de modelo na sua rede local que você configurou (por exemplo, Ollama, LM Studio)."
+}

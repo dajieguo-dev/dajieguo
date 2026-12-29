@@ -1,0 +1,8 @@
+{
+  "NSDocumentsFolderUsageDescription": "Dajieguo doit lire et modifier les fichiers du dossier de travail que vous avez ouvert (il peut se trouver dans « Documents ») pour que l'assistant IA puisse traiter votre projet.",
+  "NSDesktopFolderUsageDescription": "Dajieguo doit lire et modifier les fichiers du dossier de travail que vous avez ouvert (il peut se trouver sur « Bureau ») pour que l'assistant IA puisse traiter votre projet.",
+  "NSDownloadsFolderUsageDescription": "Dajieguo doit lire et modifier les fichiers du dossier de travail que vous avez ouvert (il peut se trouver dans « Téléchargements ») pour que l'assistant IA puisse traiter votre projet.",
+  "NSRemovableVolumesUsageDescription": "Dajieguo doit lire et modifier les fichiers du dossier de travail que vous avez ouvert sur un disque externe.",
+  "NSNetworkVolumesUsageDescription": "Dajieguo doit lire et modifier les fichiers du dossier de travail que vous avez ouvert sur un disque réseau.",
+  "NSLocalNetworkUsageDescription": "Dajieguo doit se connecter aux services de modèles du réseau local que vous avez configurés (par ex. Ollama, LM Studio)."
+}
