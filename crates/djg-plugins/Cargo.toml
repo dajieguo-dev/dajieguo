@@ -42,7 +42,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 ignore = "0.4"
 similar = "2"
 # 配置(改写时保留用户的注释与排版)
-toml_edit = { version = "0.22", features = ["serde"] }
+toml_edit = { version = "0.25", features = ["serde"] }
 # Office 与 PDF 等常见文档解析
 calamine = "0.40"
 pdf-extract = "0.12"
