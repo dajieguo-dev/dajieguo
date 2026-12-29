@@ -33,7 +33,7 @@ uuid.workspace = true
 
 # 端到端加密同步：Argon2id 派生密钥与 XChaCha20-Poly1305 信封加密
 argon2 = "0.5"
-chacha20poly1305 = "0.10"
+chacha20poly1305 = "0.11"
 zeroize = "1"
 
 # 模型请求
