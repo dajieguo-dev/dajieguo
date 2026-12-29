@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- 电脑操作辅助程序的模板：__VERSION__ / __MIN_OS__ / __YEAR__ 由 scripts/macos/package.sh 替换。
+     屏幕录制、辅助功能的授权按这个 App 的 Bundle ID 与签名记在系统里，所以 Bundle ID 不能改。 -->
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key><string>zh-Hans</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleName</key><string>大结果 Computer</string>
+  <key>CFBundleDisplayName</key><string>大结果 Computer</string>
+  <key>CFBundleIdentifier</key><string>com.xwzy.dajieguo.computer</string>
+  <key>CFBundleExecutable</key><string>dajieguo-computer</string>
+  <key>CFBundleIconFile</key><string>icon</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>__VERSION__</string>
+  <key>CFBundleVersion</key><string>__VERSION__</string>
+  <key>CFBundleLocalizations</key>
+  <array>
+    <string>zh-Hans</string>
+    <string>zh-Hant</string>
+    <string>en</string>
+    <string>ja</string>
+    <string>ko</string>
+    <string>es</string>
+    <string>fr</string>
+    <string>de</string>
+    <string>pt-BR</string>
+    <string>ru</string>
+  </array>
+  <key>LSMinimumSystemVersion</key><string>__MIN_OS__</string>
+  <!-- 没有 Dock 图标、没有菜单栏：它只是替大结果看屏幕、动鼠标键盘的小程序。
+     系统授权弹窗里显示的名字按语言在 InfoPlist.strings 里（scripts/l10n.py plist 生成）。 -->
+  <key>LSUIElement</key><true/>
+  <key>NSHumanReadableCopyright</key><string>Copyright © __YEAR__ xwzy (Dajieguo)</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSPrincipalClass</key><string>NSApplication</string>
+</dict>
+</plist>

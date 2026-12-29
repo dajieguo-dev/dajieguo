@@ -1,0 +1,9 @@
+<h2>大结果（Dajieguo）0.23.0</h2>
+<ul>
+  <li><b>多目录工作区与独立 <code>workspace.md</code></b>：支持在项目右键「工作区模式」中关联最多 32 个目录，打通跨目录文件树、<code>@</code> 文件补全、主目录与关联目录权限边界及本机 <code>workspace.md</code> 记忆，并提供 <code>djg workspace</code> 命令行管理（定时任务不继承目录关联）。</li>
+  <li><b>可选账号与端到端加密配置同步</b>：新增可选云端账号与多设备同步（支持配置、角色、模板、自定义技能同步；API Key 独立可选并以 Argon2id + XChaCha20-Poly1305 端到端加密，权限规则、沙箱、电脑操作与本机路径永不同步），支持设置页与 <code>djg auth</code> / <code>djg sync</code> 管理。</li>
+  <li><b>技能中心、多工具软链接同步与配置自动分片</b>：新增设置页技能管理与多 AI 工具技能目录软链接统一同步（迁移归集、变更预览与冲突保护），新增按需检索工具 <code>skill_search</code>；<code>config.toml</code> 在更新时自动分片至 <code>config/{models,agent,security,app,ui}.toml</code>。</li>
+  <li><b>具名插件组装与命令行收窄权限</b>：启动期按依赖组装具名插件，开放协议、工具组、压缩与权限扩展点；命令行新增 <code>djg plugins</code> 及 <code>--allow-tool</code>、<code>--deny-tool</code>、<code>--confirm-tool</code> 按次收窄工具权限。</li>
+  <li><b>离线审批恢复演示、精简诊断与双语命令行</b>：新增 <code>djg demo</code> 命令行离线审批与恢复演示，桌面端演示新增文件恢复引导；新增 <code>djg doctor</code> 精简诊断，命令与参数说明支持随系统语言切换中英文，官网新增十语言审批模拟。</li>
+  <li><b>安全与稳定性加固</b>：加强电脑操作辅助进程连接数上限与升级退出校验；收紧浏览器禁止域名拦截、防 SSRF DNS 校验、沙箱只读配置保护、审批策略变更重检与私密文件权限保护，并完善账号登录与配置同步异常处理。</li>
+</ul>

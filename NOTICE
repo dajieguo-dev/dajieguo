@@ -1,0 +1,57 @@
+Dajieguo (大结果)
+Copyright (c) 2026 xwzy
+
+This product includes software derived from, or bundling, the following
+third-party works. The license of Dajieguo itself is in LICENSE.
+
+OpenAI Codex CLI (https://github.com/openai/codex)
+  Copyright 2025 OpenAI. Licensed under the Apache License, Version 2.0.
+  Used in: crates/djg-plugins/src/sandbox/base.sbpl, network.sbpl and
+  preferences.sbpl (macOS Seatbelt policies), adapted and modified for
+  Dajieguo. Each file says so in its first line.
+  Full license text: LICENSES/Apache-2.0.txt (also in the
+  application's open-source licenses page).
+
+SQLite (https://sqlite.org)
+  Public domain. Compiled into the application through the `rusqlite` crate
+  (feature "bundled").
+
+Lucide and Feather icons, Sparkle (macOS builds only)
+  Licenses are reproduced in the application's open-source licenses page.
+
+Rust dependencies
+  The complete list with versions and license texts is generated for every
+  release by scripts/licenses.sh (cargo-about, configuration in
+  packaging/licenses/) and shipped inside the application ("About" > "Open
+  source licenses") and at https://dajieguo.dev/licenses.
+
+models.dev (https://models.dev, https://github.com/sst/models.dev)
+  Copyright (c) 2025 models.dev
+  MIT License. Model list prices in crates/djg-plugins/assets/model_prices_modelsdev.json
+  are derived from the models.dev model database (https://models.dev/api.json).
+
+yetone/magpie (https://github.com/yetone/magpie)
+  Copyright (c) 2026 yetone
+  MIT License. Model-name normalization and keyword price matching logic in
+  crates/djg-plugins/src/pricing.rs is adapted from magpie's SameModel and
+  catalog/pricelike.go.
+
+The MIT license texts applying to the two entries above:
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

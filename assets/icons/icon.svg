@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="body" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#7F97FF"/>
+      <stop offset="1" stop-color="#3A55EE"/>
+    </linearGradient>
+    <linearGradient id="sheen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fff" stop-opacity=".32"/>
+      <stop offset=".45" stop-color="#fff" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="soft" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="24"/>
+    </filter>
+    <filter id="glyph-shadow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="14"/>
+    </filter>
+    <g id="glyph" fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M356 316H512A196 196 0 0 1 512 708H356Z" stroke-width="76"/>
+      <path d="M452 438 530 512 452 586" stroke-width="58"/>
+      <path d="M562 586H600" stroke-width="58"/>
+    </g>
+  </defs>
+  <rect x="100" y="120" width="824" height="824" rx="186" fill="#16237A" opacity=".42" filter="url(#soft)"/>
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#body)"/>
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#sheen)"/>
+  <rect x="102" y="102" width="820" height="820" rx="184" fill="none" stroke="#fff" stroke-opacity=".28" stroke-width="3"/>
+  <use href="#glyph" stroke="#1A2A9A" stroke-opacity=".38" transform="translate(0 16)" filter="url(#glyph-shadow)"/>
+  <use href="#glyph" stroke="#fff"/>
+</svg>

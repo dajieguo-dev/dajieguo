@@ -1,0 +1,63 @@
+[workspace]
+resolver = "3"
+members = ["crates/djg-l10n", "crates/djg-core", "crates/djg-plugins", "crates/djg-computer", "crates/djg-computer-helper", "crates/djg-cli", "crates/djg-app"]
+default-members = ["crates/djg-app", "crates/djg-cli", "crates/djg-computer-helper"]
+
+[workspace.package]
+version = "0.23.0"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT"
+repository = "https://github.com/dajieguo-dev/dajieguo"
+homepage = "https://dajieguo.dev"
+publish = false
+
+[workspace.dependencies]
+djg-l10n = { path = "crates/djg-l10n" }
+djg-core = { path = "crates/djg-core" }
+djg-plugins = { path = "crates/djg-plugins" }
+djg-computer = { path = "crates/djg-computer", default-features = false }
+
+# 界面:GPUI、GPUI Base、gpui-component 与图标资源,一个依赖(与本机其他 gpui 项目同一版)。
+# syntect:让 Markdown 里的代码块有语法高亮。
+gpui-kit = { version = "=0.9.1", features = ["syntect"] }
+
+anyhow = "1"
+async-channel = "2"
+async-stream = "0.3"
+async-trait = "0.1"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+dirs = "6"
+futures = "0.3"
+indexmap = { version = "2", features = ["serde"] }
+log = "0.4"
+parking_lot = "0.12"
+regex = "1"
+# 工作台状态库：跨进程的预算预留、唯一领取与分页查询需要事务；bundled 随程序带上 SQLite，各平台版本一致。
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "backup"] }
+serde = { version = "1", features = ["derive"] }
+# preserve_order:改写用户自己的配置时不打乱键的顺序。
+serde_json = { version = "1", features = ["preserve_order"] }
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "fs", "io-util", "process", "net", "signal"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+
+# GPUI 与组件库在 Debug 构建下几乎不做优化,`cargo run` 会明显卡顿。
+# 只给框架依赖开优化,应用自身代码仍保持 Debug(编译快、可调试)。
+# proc-macro crate 不放进来:它们只在编译期运行,优化只会拖慢编译。
+[profile.dev.package]
+gpui-pre = { opt-level = 3 }
+gpui-component = { opt-level = 3 }
+gpui-kit = { opt-level = 3 }
+gpui-kit-assets = { opt-level = 3 }
+gpui-pre-platform = { opt-level = 3 }
+rustybuzz = { opt-level = 3 }
+taffy = { opt-level = 3 }
+ttf-parser = { opt-level = 3 }
+
+[profile.release]
+lto = "thin"
+codegen-units = 8
+strip = true

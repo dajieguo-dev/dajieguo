@@ -1,0 +1,8 @@
+{
+  "NSDocumentsFolderUsageDescription": "Dajieguo가 열어 둔 작업 폴더의 파일('문서'에 있을 수 있음)을 읽고 수정해야 AI 어시스턴트가 프로젝트를 처리할 수 있습니다.",
+  "NSDesktopFolderUsageDescription": "Dajieguo가 열어 둔 작업 폴더의 파일('데스크탑'에 있을 수 있음)을 읽고 수정해야 AI 어시스턴트가 프로젝트를 처리할 수 있습니다.",
+  "NSDownloadsFolderUsageDescription": "Dajieguo가 열어 둔 작업 폴더의 파일('다운로드'에 있을 수 있음)을 읽고 수정해야 AI 어시스턴트가 프로젝트를 처리할 수 있습니다.",
+  "NSRemovableVolumesUsageDescription": "Dajieguo가 외장 디스크에서 연 작업 폴더의 파일을 읽고 수정해야 합니다.",
+  "NSNetworkVolumesUsageDescription": "Dajieguo가 네트워크 디스크에서 연 작업 폴더의 파일을 읽고 수정해야 합니다.",
+  "NSLocalNetworkUsageDescription": "Dajieguo가 설정한 로컬 네트워크 모델 서비스(예: Ollama, LM Studio)에 연결해야 합니다."
+}

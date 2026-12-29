@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- 模板：__VERSION__ / __MIN_OS__ / __YEAR__ 由 scripts/macos/package.sh 替换，版本号来自根 Cargo.toml。 -->
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key><string>zh-Hans</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleName</key><string>大结果</string>
+  <key>CFBundleDisplayName</key><string>大结果</string>
+  <key>CFBundleIdentifier</key><string>com.xwzy.dajieguo</string>
+  <key>CFBundleExecutable</key><string>dajieguo</string>
+  <key>CFBundleIconFile</key><string>icon</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>__VERSION__</string>
+  <key>CFBundleVersion</key><string>__VERSION__</string>
+  <!-- 声明界面语言（十种，和 l10n/ 一致）：系统自带的对话框、菜单项和 Sparkle 的更新窗口才会跟着系统语言显示。
+       各语言的名字和下面这些授权说明在 Resources/<语言>.lproj/InfoPlist.strings 里，由 scripts/l10n.py plist 生成。 -->
+  <key>CFBundleLocalizations</key>
+  <array>
+    <string>zh-Hans</string>
+    <string>zh-Hant</string>
+    <string>en</string>
+    <string>ja</string>
+    <string>ko</string>
+    <string>es</string>
+    <string>fr</string>
+    <string>de</string>
+    <string>pt-BR</string>
+    <string>ru</string>
+  </array>
+  <key>LSMinimumSystemVersion</key><string>__MIN_OS__</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
+  <key>NSHumanReadableCopyright</key><string>Copyright © __YEAR__ xwzy (Dajieguo)</string>
+  <!-- AI 助手在你打开的文件夹里读代码、改文件、跑命令。这些文件夹常常在「文稿」「桌面」「下载」里：
+       第一次访问时系统弹出的授权框会显示下面这些话。这里只放简体中文（基准语言），别的语言在 InfoPlist.strings。 -->
+  <key>NSDocumentsFolderUsageDescription</key><string>大结果需要读取和修改你打开的工作文件夹里的文件（它们可能在“文稿”里），AI 助手才能处理你的项目。</string>
+  <key>NSDesktopFolderUsageDescription</key><string>大结果需要读取和修改你打开的工作文件夹里的文件（它们可能在“桌面”上），AI 助手才能处理你的项目。</string>
+  <key>NSDownloadsFolderUsageDescription</key><string>大结果需要读取和修改你打开的工作文件夹里的文件（它们可能在“下载”里），AI 助手才能处理你的项目。</string>
+  <key>NSRemovableVolumesUsageDescription</key><string>大结果需要读取和修改你在外接磁盘上打开的工作文件夹里的文件。</string>
+  <key>NSNetworkVolumesUsageDescription</key><string>大结果需要读取和修改你在网络磁盘上打开的工作文件夹里的文件。</string>
+  <!-- 模型服务可以是局域网里的 Ollama、LM Studio 等：连接它们时系统会问一次。 -->
+  <key>NSLocalNetworkUsageDescription</key><string>大结果需要连接你配置的局域网模型服务（例如 Ollama、LM Studio）。</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSPrincipalClass</key><string>NSApplication</string>
+</dict>
+</plist>

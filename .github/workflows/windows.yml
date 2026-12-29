@@ -1,0 +1,134 @@
+# Windows 版：编译、测试、打包（setup.exe 和 zip），再把装好的程序真的跑一遍并截图。
+#
+# 为什么在 GitHub 上做：GPUI 在 Windows 上编译要用 Windows SDK 里的 fxc.exe 编着色器，Mac 和 Linux 上做不到。
+# 可手动触发（供 scripts/windows/ci.sh 调用），也会被 release.yml 通过 workflow_call 复用。
+# 产物（artifact `windows-x64`）里是 Dajieguo-<版本>-windows-x64-setup.exe 和 .zip；
+# `windows-smoke` 里是安装后启动的截图（系统语言、简体中文各一张）和日志，用来看界面有没有问题。
+name: Windows 版
+
+on:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # 和本机 / Linux 编译环境用同一个版本
+  RUST_VERSION: "1.99.1"
+
+jobs:
+  windows-x64:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 安装 Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --no-self-update
+          rustup default "$RUST_VERSION"
+          rustc --version
+          cargo --version
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: windows-x64
+          # 编译失败也把已经编好的依赖存下来，改完再跑就不用重编一遍
+          cache-on-failure: true
+
+      - name: 检查版本号
+        run: bash scripts/version.sh check
+
+      - name: 编译发布版
+        run: cargo build --release --locked -p djg-app -p djg-cli
+
+      - name: 单元测试
+        # 失败就整个运行失败、不发布：Windows 上失败的测试，要么是代码在 Windows 上有问题，要么是测试自己假设了 Unix
+        env:
+          RUST_BACKTRACE: "1"
+        run: |
+          export DAJIEGUO_HOME="$RUNNER_TEMP/test-home"
+          cargo test --workspace --locked --no-fail-fast
+
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2
+        with:
+          tool: cargo-about
+
+      - name: 生成许可清单
+        run: bash scripts/licenses.sh
+
+      - name: 安装 NSIS
+        run: |
+          if [ -x "/c/Program Files (x86)/NSIS/makensis.exe" ] || command -v makensis > /dev/null 2>&1; then
+            echo "已检测到 NSIS，跳过安装"
+          else
+            choco install nsis -y --no-progress
+          fi
+
+      - name: 打包
+        run: |
+          export PATH="$PATH:/c/Program Files (x86)/NSIS"
+          bash scripts/windows/package.sh --bin-dir target/release --out dist
+          ls -la dist
+
+      - name: 装上去跑一遍（静默安装、启动、截图、卸载）
+        shell: pwsh
+        run: |
+          $install = Join-Path $env:RUNNER_TEMP "djg-install"
+          $setup = Get-ChildItem dist -Filter "*-setup.exe" | Select-Object -First 1
+          Start-Process -FilePath $setup.FullName -ArgumentList "/S", "/D=$install" -Wait
+          foreach ($name in "dajieguo.exe", "djg.exe", "licenses.html", "uninstall.exe") {
+            if (-not (Test-Path (Join-Path $install $name))) { throw "安装后没有找到 $name" }
+          }
+          & (Join-Path $install "djg.exe") --version
+
+          # 启动界面，等它画出来，截图；先用系统语言（Runner 上是英文），再用简体中文，确认中文字体也能正常显示
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          New-Item -ItemType Directory -Force -Path smoke | Out-Null
+          function Capture($name, $config) {
+            $data = Join-Path $env:RUNNER_TEMP "djg-home-$name"
+            New-Item -ItemType Directory -Force -Path $data | Out-Null
+            if ($config) {
+              [System.IO.File]::WriteAllText((Join-Path $data "config.toml"), $config, (New-Object System.Text.UTF8Encoding $false))
+            }
+            $env:DAJIEGUO_HOME = $data
+            $app = Start-Process -FilePath (Join-Path $install "dajieguo.exe") -PassThru
+            Start-Sleep -Seconds 25
+            $exited = $app.HasExited
+            $bounds = [System.Windows.Forms.SystemInformation]::VirtualScreen
+            $bitmap = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
+            $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+            $graphics.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+            $bitmap.Save((Join-Path (Get-Location) "smoke/$name.png"))
+            if (Test-Path (Join-Path $data "logs")) { Copy-Item (Join-Path $data "logs") "smoke/logs-$name" -Recurse }
+            if (-not $exited) { Stop-Process -Id $app.Id -Force }
+            if ($exited) { throw "dajieguo.exe 启动后自己退出了（${name}），退出码 $($app.ExitCode)，日志见 windows-smoke" }
+          }
+          Capture "system-language" $null
+          Capture "zh-CN" ("[ui]" + [Environment]::NewLine + 'locale = "zh-CN"' + [Environment]::NewLine)
+
+          # 卸载：_?= 让卸载程序在原地同步运行，而不是复制到临时目录后立刻返回
+          Start-Process -FilePath (Join-Path $install "uninstall.exe") -ArgumentList "/S", "_?=$install" -Wait
+          if (Test-Path (Join-Path $install "dajieguo.exe")) { throw "卸载后 dajieguo.exe 还在" }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-x64
+          path: |
+            dist/*-setup.exe
+            dist/*.zip
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: windows-smoke
+          path: smoke
+          if-no-files-found: ignore

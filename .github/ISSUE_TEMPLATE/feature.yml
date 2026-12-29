@@ -1,0 +1,21 @@
+name: Feature request / 功能建议
+description: Describe a task that is hard today / 说说哪个任务现在做起来很难
+title: "[Feature] "
+body:
+  - type: textarea
+    id: task
+    attributes:
+      label: Task and current workaround / 任务与当前做法
+      description: Use a fictional example without private data. / 请用虚构例子，避免包含隐私。
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: How would you verify success? / 怎样验证改进有效？
+    validations:
+      required: true
+  - type: textarea
+    id: constraints
+    attributes:
+      label: Platform, permissions and cost constraints / 平台、权限与费用限制

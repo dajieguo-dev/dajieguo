@@ -1,0 +1,492 @@
+# 多平台发版流水线：推送 v* tag（或手动触发）后，并行构建 5 个目标平台产物并发布 GitHub Release：
+#   - macos-arm64（dmg，配置齐全的 Apple 凭据时自动签名、公证并附带 Sparkle zip）
+#   - macos-x64（dmg，同上；无凭据时降级为 ad-hoc 签名）
+#   - windows-x64（复用 windows.yml：setup.exe + zip + 装机冒烟）
+#   - linux-x64（Ubuntu 22.04 容器原生编译，校验 glibc <= 2.35，产出 tar.gz + deb）
+#   - linux-arm64（同上，ARM64 原生 runner）
+name: 发布
+
+on:
+  push:
+    tags:
+      - "v[0-9]*.[0-9]*.[0-9]*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "发布 tag（留空则取 v<Cargo.toml 版本>）"
+        required: false
+        type: string
+        default: ""
+      draft:
+        description: "创建为草稿 Release"
+        required: false
+        type: boolean
+        default: false
+      prerelease:
+        description: "强制标记为 Pre-release"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # 和本机、ci.yml、windows.yml、Linux 编译环境用同一个版本
+  RUST_VERSION: "1.99.1"
+
+jobs:
+  prepare:
+    name: 校验版本与开源合规
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      draft: ${{ steps.meta.outputs.draft }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 安装 Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --no-self-update
+          rustup default "$RUST_VERSION"
+          rustc --version
+          cargo --version
+
+      - name: 校验 tag 与版本号
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          version="$(bash scripts/version.sh get)"
+          expected_tag="v${version}"
+
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            tag="${GITHUB_REF_NAME}"
+            if [ "$tag" != "$expected_tag" ]; then
+              echo "error: tag (${tag}) 与根 Cargo.toml 版本号派生值 (${expected_tag}) 不一致，请先运行 scripts/version.sh set" >&2
+              exit 1
+            fi
+          elif [ -n "$INPUT_TAG" ]; then
+            tag="$INPUT_TAG"
+            if [ "$tag" != "$expected_tag" ]; then
+              echo "error: 输入的 tag (${tag}) 与根 Cargo.toml 版本号派生值 (${expected_tag}) 不一致" >&2
+              exit 1
+            fi
+          else
+            tag="$expected_tag"
+          fi
+
+          prerelease="false"
+          if [ "$INPUT_PRERELEASE" = "true" ] || [[ "$version" == *-* ]]; then
+            prerelease="true"
+          fi
+
+          draft="false"
+          if [ "$INPUT_DRAFT" = "true" ]; then
+            draft="true"
+          fi
+
+          {
+            echo "version=${version}"
+            echo "tag=${tag}"
+            echo "prerelease=${prerelease}"
+            echo "draft=${draft}"
+          } >> "$GITHUB_OUTPUT"
+          echo "准备发布：version=${version} tag=${tag} prerelease=${prerelease} draft=${draft}"
+
+      - name: 检查版本号与锁文件
+        run: bash scripts/version.sh check
+
+      - name: 已发布语言检查
+        run: python3 -B scripts/l10n.py check --released
+
+      - name: 检查开源入口与提交历史
+        run: |
+          go install github.com/zricethezav/gitleaks/v8@v8.24.3
+          PATH="$(go env GOPATH)/bin:$PATH" python3 -B scripts/check-open-source.py --history
+
+  macos:
+    name: macOS (${{ matrix.arch }})
+    needs: prepare
+    runs-on: macos-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        arch:
+          - arm64
+          - x64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 安装 Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --no-self-update
+          rustup default "$RUST_VERSION"
+          rustc --version
+          cargo --version
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: release-macos-${{ matrix.arch }}
+          cache-on-failure: true
+
+      - name: 单元测试
+        if: matrix.arch == 'arm64'
+        env:
+          RUST_BACKTRACE: "1"
+        run: |
+          export DAJIEGUO_HOME="$RUNNER_TEMP/test-home"
+          cargo test --workspace --locked --no-fail-fast
+
+      - name: 编译发布版
+        run: bash scripts/macos/build.sh --arch "${{ matrix.arch }}"
+
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2
+        with:
+          tool: cargo-about
+
+      - name: 生成许可清单
+        run: bash scripts/licenses.sh
+
+      - name: 打包（自动适配签名与公证凭据）
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          has_cert=0
+          if [ -n "${APPLE_CERTIFICATE:-}" ] && [ -n "${APPLE_CERTIFICATE_PASSWORD:-}" ]; then
+            has_cert=1
+          fi
+
+          has_notary=0
+          if { [ -n "${APPLE_API_KEY:-}" ] && [ -n "${APPLE_API_ISSUER:-}" ] && [ -n "${APPLE_API_KEY_BASE64:-}" ]; } || \
+             { [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; }; then
+            has_notary=1
+          fi
+
+          notes="packaging/release-notes/${VERSION}.html"
+          if [ "$has_cert" = 1 ] && [ "$has_notary" = 1 ] && [ -f "$notes" ]; then
+            echo "检测到完整 Apple 签名与公证凭据及更新说明，启用 --sparkle 打包"
+            bash scripts/macos/package.sh --arch "$ARCH" --sparkle
+          else
+            if [ "$has_cert" = 1 ]; then
+              echo "检测到签名证书（未启用 --sparkle），执行常规签名打包"
+            else
+              echo "未检测到 Apple 签名证书，降级为 ad-hoc 签名打包"
+            fi
+            bash scripts/macos/package.sh --arch "$ARCH"
+          fi
+
+          ls -lh dist
+          found_dmg=0
+          for f in dist/*.dmg; do
+            if [ -s "$f" ]; then
+              found_dmg=1
+            fi
+          done
+          [ "$found_dmg" = 1 ] || { echo "error: dist/ 下没有非空的 .dmg 产物" >&2; exit 1; }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-${{ matrix.arch }}
+          path: |
+            dist/*.dmg
+            dist/*.zip
+          if-no-files-found: error
+
+  linux:
+    name: Linux (${{ matrix.arch }})
+    needs: prepare
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    # 用受支持的 Ubuntu 24.04 runner 配合 Ubuntu 22.04 容器，保证原生架构编译与 glibc 2.35 兼容
+    runs-on: ${{ matrix.runner }}
+    container: ubuntu:22.04
+    steps:
+      # 必须在 checkout 之前安装 git，确保检出完整仓库元数据而不是退化成 tarball 下载
+      - name: 安装 Ubuntu 22.04 编译依赖
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential pkg-config curl ca-certificates git cmake python3 file xz-utils \
+            libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-xkb-dev libx11-xcb-dev libx11-dev \
+            libwayland-dev libfontconfig1-dev libfreetype6-dev libvulkan-dev libssl-dev \
+            libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev
+          rm -rf /var/lib/apt/lists/*
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 安装 Rust
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$RUST_VERSION" --no-self-update
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          "$HOME/.cargo/bin/rustc" --version
+          "$HOME/.cargo/bin/cargo" --version
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: release-linux-${{ matrix.arch }}
+          cache-on-failure: true
+
+      - name: 单元测试
+        env:
+          RUST_BACKTRACE: "1"
+        run: |
+          export DAJIEGUO_HOME="$RUNNER_TEMP/test-home"
+          cargo test --workspace --locked --no-fail-fast
+
+      - name: 编译发布版并校验 glibc
+        run: |
+          cargo build --release --locked -p djg-app -p djg-cli
+          mkdir -p "target/linux-${{ matrix.arch }}"
+          install -m 755 target/release/dajieguo target/release/djg "target/linux-${{ matrix.arch }}/"
+          glibc="$(objdump -T "target/linux-${{ matrix.arch }}/dajieguo" | grep -o "GLIBC_[0-9.]*" | sort -V | uniq | tail -1)"
+          echo "需要的 glibc 符号版本最高到 ${glibc}"
+          [ "$(printf "%s\n" "${glibc#GLIBC_}" 2.35 | sort -V | tail -1)" = 2.35 ] \
+            || { echo "error: 依赖了比 2.35 更新的 glibc，老一点的发行版跑不起来" >&2; exit 1; }
+
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2
+        with:
+          tool: cargo-about
+
+      - name: 生成许可清单
+        run: bash scripts/licenses.sh
+
+      - name: 打包（tar.gz 与 deb）
+        run: |
+          bash scripts/linux/package.sh --native --arch "${{ matrix.arch }}" --out dist
+          ls -lh dist
+
+      - name: 基础校验
+        run: |
+          "target/linux-${{ matrix.arch }}/djg" --version
+          dpkg-deb --info dist/*.deb
+          tar -tzf dist/*.tar.gz > /dev/null
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-${{ matrix.arch }}
+          path: |
+            dist/*.tar.gz
+            dist/*.deb
+          if-no-files-found: error
+
+  windows:
+    name: Windows (x64)
+    needs: prepare
+    uses: ./.github/workflows/windows.yml
+
+  publish:
+    name: 发布 GitHub Release
+    needs:
+      - prepare
+      - macos
+      - linux
+      - windows
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 下载 macOS arm64 产物
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-arm64
+          path: release-assets
+
+      - name: 下载 macOS x64 产物
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-x64
+          path: release-assets
+
+      - name: 下载 Windows x64 产物
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-x64
+          path: release-assets
+
+      - name: 下载 Linux x64 产物
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-x64
+          path: release-assets
+
+      - name: 下载 Linux arm64 产物
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-arm64
+          path: release-assets
+
+      - name: 生成 SHA256 校验文件
+        run: |
+          ls -lh release-assets
+          (
+            cd release-assets
+            find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' \
+              | LC_ALL=C sort \
+              | xargs -r -d '\n' sha256sum > SHA256SUMS.txt
+            [ -s SHA256SUMS.txt ] || { echo "error: 没有可校验的发布产物" >&2; exit 1; }
+            cat SHA256SUMS.txt
+          )
+
+      - name: 生成 Release 说明
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          notes_html="packaging/release-notes/${VERSION}.html"
+          if [ -f "$notes_html" ]; then
+            python3 - "$notes_html" release-notes.md << 'PY'
+          import html.parser
+          import re
+          import sys
+
+          src, dst = sys.argv[1:3]
+
+          class NotesParser(html.parser.HTMLParser):
+              def __init__(self):
+                  super().__init__(convert_charrefs=True)
+                  self.out = []
+                  self.in_li = False
+                  self.in_heading = False
+                  self.heading_level = 2
+
+              def handle_starttag(self, tag, attrs):
+                  if tag in ("h1", "h2", "h3", "h4"):
+                      self.in_heading = True
+                      self.heading_level = int(tag[1])
+                      self.out.append("\n" + "#" * self.heading_level + " ")
+                  elif tag == "li":
+                      self.in_li = True
+                      self.out.append("- ")
+                  elif tag in ("b", "strong"):
+                      self.out.append("**")
+                  elif tag in ("i", "em"):
+                      self.out.append("*")
+                  elif tag == "code":
+                      self.out.append("`")
+                  elif tag == "br":
+                      self.out.append("\n")
+
+              def handle_endtag(self, tag):
+                  if tag in ("h1", "h2", "h3", "h4"):
+                      self.in_heading = False
+                      self.out.append("\n\n")
+                  elif tag == "li":
+                      self.in_li = False
+                      self.out.append("\n")
+                  elif tag in ("b", "strong"):
+                      self.out.append("**")
+                  elif tag in ("i", "em"):
+                      self.out.append("*")
+                  elif tag == "code":
+                      self.out.append("`")
+                  elif tag in ("p", "ul", "ol"):
+                      self.out.append("\n")
+
+              def handle_data(self, data):
+                  if self.in_li or self.in_heading:
+                      self.out.append(re.sub(r"\s+", " ", data))
+                  else:
+                      stripped = data.strip()
+                      if stripped:
+                          self.out.append(re.sub(r"\s+", " ", stripped))
+
+          parser = NotesParser()
+          with open(src, encoding="utf-8") as f:
+              parser.feed(f.read())
+
+          body = "".join(parser.out)
+          body = re.sub(r"\n{3,}", "\n\n", body).strip()
+          body += (
+              "\n\n### 校验文件\n\n"
+              "请使用 `SHA256SUMS.txt` 校验下载的安装包完整性：\n\n"
+              "```sh\n"
+              "sha256sum -c SHA256SUMS.txt --ignore-missing\n"
+              "```\n"
+          )
+          with open(dst, "w", encoding="utf-8") as f:
+              f.write(body + "\n")
+          PY
+            cat release-notes.md
+          else
+            echo "未找到 ${notes_html}，将使用 GitHub 自动生成的 Release 说明"
+          fi
+
+      - name: 创建或更新 GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          DRAFT: ${{ needs.prepare.outputs.draft }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+        run: |
+          title="Dajieguo ${VERSION}"
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "Release ${TAG} 已存在，覆盖上传附件并更新元数据"
+            gh release upload "$TAG" release-assets/* --clobber
+            edit_args=(--title "$title" "--draft=${DRAFT}" "--prerelease=${PRERELEASE}")
+            if [ -f release-notes.md ]; then
+              edit_args+=(--notes-file release-notes.md)
+            fi
+            gh release edit "$TAG" "${edit_args[@]}"
+          else
+            create_args=(--title "$title")
+            if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+              create_args+=(--verify-tag)
+            else
+              create_args+=(--target "${GITHUB_SHA}")
+            fi
+            if [ "$DRAFT" = "true" ]; then
+              create_args+=(--draft)
+            fi
+            if [ "$PRERELEASE" = "true" ]; then
+              create_args+=(--prerelease)
+            fi
+            if [ -f release-notes.md ]; then
+              create_args+=(--notes-file release-notes.md)
+            else
+              create_args+=(--generate-notes)
+            fi
+            gh release create "$TAG" release-assets/* "${create_args[@]}"
+          fi

@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>开源许可 · 大结果</title>
+<style>
+  :root { color-scheme: light dark; --bg: #fff; --fg: #1b1e28; --muted: #626a7e; --line: #e3e6ee; --accent: #4d6bfe; --code: #f5f6fa; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #11131a; --fg: #e8eaf2; --muted: #98a0b6; --line: #262a38; --accent: #8fa3ff; --code: #181b25; } }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.65 -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", sans-serif; }
+  main { max-width: 860px; margin: 0 auto; padding: 56px 24px 96px; }
+  h1 { font-size: 28px; margin: 0 0 8px; }
+  h2 { font-size: 20px; margin: 48px 0 12px; padding-top: 16px; border-top: 1px solid var(--line); }
+  h3 { font-size: 17px; margin: 40px 0 8px; }
+  h4 { font-size: 13px; margin: 16px 0 4px; color: var(--muted); font-weight: 600; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  p, li { color: var(--muted); }
+  ul.overview { columns: 2; padding-left: 20px; }
+  ul.used-by { columns: 2; padding-left: 20px; font-size: 13px; }
+  pre { background: var(--code); border: 1px solid var(--line); border-radius: 10px; padding: 16px; overflow-x: auto; white-space: pre-wrap; word-break: break-word; font: 12px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--fg); }
+  @media (max-width: 640px) { ul.overview, ul.used-by { columns: 1; } }
+</style>
+</head>
+<body>
+<main>
+<h1>开源许可</h1>
+<p>大结果（Dajieguo）的诞生离不开下面这些开源软件，感谢它们的作者与维护者。每一项都按各自的许可随应用分发。</p>
+
+<h2>概览</h2>
+<ul class="overview">
+{{#each overview}}
+  <li><a href="#{{id}}">{{name}}</a>（{{count}}）</li>
+{{/each}}
+</ul>
+
+<h2>各许可的全文</h2>
+{{#each licenses}}
+<section id="{{id}}">
+  <h3>{{name}}</h3>
+  <h4>使用这个许可的组件</h4>
+  <ul class="used-by">
+  {{#each used_by}}
+    <li><a href="{{#if crate.repository}}{{crate.repository}}{{else}}https://crates.io/crates/{{crate.name}}{{/if}}">{{crate.name}} {{crate.version}}</a></li>
+  {{/each}}
+  </ul>
+  <pre>{{text}}</pre>
+</section>
+{{/each}}
+
+<h2>其他随应用分发的内容</h2>
+<h3>Lucide 图标</h3>
+<p>界面里的图标来自 <a href="https://lucide.dev">Lucide</a>（随 gpui-kit-assets 分发），许可如下。</p>
+<pre>ISC License
+
+Copyright (c) 2026 Lucide Icons and Contributors
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+---
+
+其中一部分图标源自 Feather 项目，适用下面的 MIT 许可。
+
+The MIT License (MIT)
+
+Copyright (c) 2013-present Cole Bemis
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.</pre>
+
+<h3>OpenAI Codex CLI 的沙箱配置</h3>
+<p>macOS 沙箱（Seatbelt）的几份基础配置（base、network、preferences 三份 <code>.sbpl</code>）改编自 <a href="https://github.com/openai/codex">OpenAI Codex CLI</a>（Copyright 2025 OpenAI），做过修改，按 Apache License 2.0 使用；许可全文见上面 Apache-2.0 一节。</p>
+
+<h3>SQLite</h3>
+<p>本机的工作台数据库使用 <a href="https://sqlite.org">SQLite</a>（属于公有领域，随应用静态编译，经由 rusqlite）。</p>
+
+<h3>Sparkle</h3>
+<p>自动更新使用 <a href="https://sparkle-project.org">Sparkle</a>（MIT 许可，随应用以 Sparkle.framework 分发）。Sparkle 自带的部分第三方代码适用的许可如下。</p>
+<pre><!--SPARKLE_LICENSE--></pre>
+
+<h3>models.dev 与 yetone/magpie</h3>
+<p>内置模型价格表（<code>crates/djg-plugins/assets/model_prices_modelsdev.json</code>）源自 <a href="https://models.dev">models.dev</a>（<a href="https://github.com/sst/models.dev">github.com/sst/models.dev</a>，Copyright (c) 2025 models.dev，MIT 许可）。</p>
+<p>模型名归一化与关键词价格匹配逻辑（<code>crates/djg-plugins/src/pricing.rs</code>）改编自 <a href="https://github.com/yetone/magpie">yetone/magpie</a>（Copyright (c) 2026 yetone，MIT 许可）。</p>
+<pre>Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.</pre>
+</main>
+</body>
+</html>

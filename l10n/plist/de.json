@@ -1,0 +1,8 @@
+{
+ "NSDocumentsFolderUsageDescription": "Dajieguo muss Dateien im von Ihnen geöffneten Arbeitsordner lesen und ändern (er kann sich in „Dokumente“ befinden), damit der KI-Assistent Ihr Projekt bearbeiten kann.",
+ "NSDesktopFolderUsageDescription": "Dajieguo muss Dateien im von Ihnen geöffneten Arbeitsordner lesen und ändern (er kann sich auf dem „Schreibtisch“ befinden), damit der KI-Assistent Ihr Projekt bearbeiten kann.",
+ "NSDownloadsFolderUsageDescription": "Dajieguo muss Dateien im von Ihnen geöffneten Arbeitsordner lesen und ändern (er kann sich in „Downloads“ befinden), damit der KI-Assistent Ihr Projekt bearbeiten kann.",
+ "NSRemovableVolumesUsageDescription": "Dajieguo muss Dateien im von Ihnen auf einem Wechseldatenträger geöffneten Arbeitsordner lesen und ändern.",
+ "NSNetworkVolumesUsageDescription": "Dajieguo muss Dateien im von Ihnen auf einem Netzwerkspeicher geöffneten Arbeitsordner lesen und ändern.",
+ "NSLocalNetworkUsageDescription": "Dajieguo muss die von Ihnen konfigurierten Modelldienste im lokalen Netzwerk erreichen (z. B. Ollama, LM Studio)."
+}

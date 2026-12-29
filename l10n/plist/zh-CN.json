@@ -1,0 +1,8 @@
+{
+ "NSDocumentsFolderUsageDescription": "大结果需要读取和修改你打开的工作文件夹里的文件（它们可能在“文稿”里），AI 助手才能处理你的项目。",
+ "NSDesktopFolderUsageDescription": "大结果需要读取和修改你打开的工作文件夹里的文件（它们可能在“桌面”上），AI 助手才能处理你的项目。",
+ "NSDownloadsFolderUsageDescription": "大结果需要读取和修改你打开的工作文件夹里的文件（它们可能在“下载”里），AI 助手才能处理你的项目。",
+ "NSRemovableVolumesUsageDescription": "大结果需要读取和修改你在外接磁盘上打开的工作文件夹里的文件。",
+ "NSNetworkVolumesUsageDescription": "大结果需要读取和修改你在网络磁盘上打开的工作文件夹里的文件。",
+ "NSLocalNetworkUsageDescription": "大结果需要连接你配置的局域网模型服务（例如 Ollama、LM Studio）。"
+}

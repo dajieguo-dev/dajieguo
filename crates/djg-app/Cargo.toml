@@ -1,0 +1,63 @@
+[package]
+name = "djg-app"
+description = "大结果（Dajieguo）桌面应用(GPUI)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "dajieguo"
+path = "src/main.rs"
+
+# Windows：build.rs 把图标、版本信息和清单嵌进 exe（只在 Windows 上编译时才拉这个依赖）
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+djg-l10n.workspace = true
+djg-core.workspace = true
+djg-computer = { workspace = true, features = ["client"] }
+djg-plugins.workspace = true
+gpui-kit.workspace = true
+
+async-channel.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+chrono.workspace = true
+dirs.workspace = true
+log.workspace = true
+parking_lot.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+env_logger = "0.11"
+
+# 工作台：终端（Alacritty 的终端模拟与伪终端）、文件监听、内置浏览器（wry 原生 WebView）
+alacritty_terminal = { version = "0.26", default-features = false }
+notify = "8"
+wry = "0.58.2"
+
+# 终端要向系统问前台进程、复制伪终端的描述符。
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# 「移到废纸篓」：macOS 用系统自己的接口（见 project.rs），Windows 的回收站、Linux 的垃圾箱用它，文件才找得回来。
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+trash = "5"
+
+# 调 macOS 原生接口：Sparkle 自动更新（运行时 dlopen 打进 .app 的框架，开发版没有它也能照常运行）、
+# 任务运行期间免于 App Nap 限速。
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+block2 = "0.6"
+objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "UNUserNotificationCenter", "UNNotificationRequest", "UNNotificationContent", "UNNotificationTrigger"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSObject", "NSProcessInfo", "NSString", "NSFileManager", "NSURL", "NSError"] }
+
+# 无头窗口里把真正的视图画出来（只在测试里用，不进安装包，也不进许可清单）。
+[dev-dependencies]
+gpui-pre = { version = "=0.3.12", features = ["test-support"] }
