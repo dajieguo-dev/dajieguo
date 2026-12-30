@@ -441,26 +441,25 @@ pub trait ToolFilter: Send + Sync {
 /// 随会话变化的工具来源（例如 MCP 服务提供的工具）。这些工具不进全局的 [`ToolRegistry`]：
 /// 只有来源认可的会话才看得到，别的项目、子任务、定时任务里根本没有它们。
 pub trait ToolSource: Send + Sync + 'static {
-    /// 这个会话能用的工具。同一个会话反复问，工具的名字、说明和参数不能变：
-    /// 它们是提示词前缀的一部分，也是用户审批时看到的东西。
     /// 同一插件的多个来源应提供稳定且不同的 ID，旧实现按注册次序编号。
     fn source_id(&self) -> Option<&str> {
         None
     }
+    /// 在同一请求内保持工具定义稳定，变更后宿主会拒绝过期调用。
     fn tools_for(&self, meta: &SessionMeta) -> Vec<Arc<dyn Tool>>;
 }
 
-impl ToolEffect {
-    pub fn permission_kind(self) -> Option<ToolKind> {
-        Some(match self {
-            Self::Read => ToolKind::Read,
-            Self::Write => ToolKind::Edit,
-            Self::Execute => ToolKind::Execute,
-            Self::Network => ToolKind::Fetch,
-            Self::Computer => ToolKind::Computer,
-            Self::Browser => ToolKind::Browser,
-            Self::External => ToolKind::Mcp,
-            Self::Interactive | Self::Delegate | Self::Office => return None,
+impl ToolKind {
+    pub fn from_effect(effect: ToolEffect) -> Option<ToolKind> {
+        Some(match effect {
+            ToolEffect::Read => ToolKind::Read,
+            ToolEffect::Write => ToolKind::Edit,
+            ToolEffect::Execute => ToolKind::Execute,
+            ToolEffect::Network => ToolKind::Fetch,
+            ToolEffect::Computer => ToolKind::Computer,
+            ToolEffect::Browser => ToolKind::Browser,
+            ToolEffect::External => ToolKind::Mcp,
+            ToolEffect::Interactive | ToolEffect::Delegate | ToolEffect::Office => return None,
         })
     }
 }

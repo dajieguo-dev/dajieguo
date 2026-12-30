@@ -9,22 +9,7 @@ use serde_json::Value;
 use crate::event::FinishReason;
 use crate::message::{Message, Usage};
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct ModelRef {
-    pub provider: String,
-    pub model: String,
-}
-
-impl ModelRef {
-    pub fn new(provider: impl Into<String>, model: impl Into<String>) -> Self {
-        Self { provider: provider.into(), model: model.into() }
-    }
-
-    /// `provider/model`
-    pub fn label(&self) -> String {
-        format!("{}/{}", self.provider, self.model)
-    }
-}
+pub use djg_protocol::ModelRef;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -402,12 +387,7 @@ impl ProviderDirectory for EmptyProviders {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct ToolSchema {
-    pub name: String,
-    pub description: String,
-    pub parameters: Value,
-}
+pub use djg_protocol::ToolSchema;
 
 /// 给支持显式缓存断点的适配器提供请求用途与稳定系统段的边界。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

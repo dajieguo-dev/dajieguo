@@ -898,7 +898,8 @@ impl Harness {
             || tool
                 .extra_effects()
                 .iter()
-                .filter_map(|e| e.permission_kind())
+                .copied()
+                .filter_map(crate::ToolKind::from_effect)
                 .any(|kind| !meta.tool_mode.allows_tool(tool.name(), kind))
         {
             return false;

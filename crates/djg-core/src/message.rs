@@ -37,20 +37,7 @@ impl Part {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ToolCall {
-    pub id: String,
-    pub name: String,
-    /// 解析后的参数；模型给出非法 JSON 时保存为 `Value::String(原始文本)`。
-    pub arguments: Value,
-}
-
-impl ToolCall {
-    /// 参数是否是「解析失败而保留的原始文本」。
-    pub fn args_invalid(&self) -> bool {
-        self.arguments.is_string()
-    }
-}
+pub use djg_protocol::ToolCall;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Message {

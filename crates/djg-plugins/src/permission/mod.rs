@@ -855,7 +855,8 @@ impl Hook for PermissionHook {
                 .capabilities
                 .effects
                 .iter()
-                .filter_map(|effect| effect.permission_kind())
+                .copied()
+                .filter_map(ToolKind::from_effect)
                 .filter(|kind| *kind != call.kind && !(call.kind == ToolKind::Search && *kind == ToolKind::Read)),
         ) {
             let gate = if kind == call.kind {

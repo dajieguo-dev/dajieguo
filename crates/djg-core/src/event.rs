@@ -11,19 +11,7 @@ use crate::message::{Part, StepTiming, ToolCall, Usage};
 use crate::settings::{PermissionMode, SandboxMode};
 use crate::tool::{ToolDisplay, ToolImage, ToolKind};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FinishReason {
-    #[default]
-    Stop,
-    ToolCalls,
-    Length,
-    ContentFilter,
-    Interrupted,
-    Error,
-    /// 模型输出陷入持续重复循环，重试后仍复读而被引擎自动中止（保留有效前缀，但任务未正常完成）。
-    LoopAborted,
-}
+pub use djg_protocol::FinishReason;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

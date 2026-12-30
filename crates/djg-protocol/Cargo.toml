@@ -1,0 +1,14 @@
+[package]
+name = "djg-protocol"
+description = "大结果 Harness 的可移植数据协议"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

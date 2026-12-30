@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/djg-l10n", "crates/djg-core", "crates/djg-plugins", "crates/djg-computer", "crates/djg-computer-helper", "crates/djg-cli", "crates/djg-app"]
+members = ["crates/djg-protocol", "crates/djg-l10n", "crates/djg-core", "crates/djg-plugins", "crates/djg-computer", "crates/djg-computer-helper", "crates/djg-cli", "crates/djg-app"]
 default-members = ["crates/djg-app", "crates/djg-cli", "crates/djg-computer-helper"]
 
 [workspace.package]
@@ -13,6 +13,7 @@ homepage = "https://dajieguo.dev"
 publish = false
 
 [workspace.dependencies]
+djg-protocol = { path = "crates/djg-protocol" }
 djg-l10n = { path = "crates/djg-l10n" }
 djg-core = { path = "crates/djg-core" }
 djg-plugins = { path = "crates/djg-plugins" }
