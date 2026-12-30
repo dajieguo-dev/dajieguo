@@ -843,6 +843,33 @@ impl Hook for PermissionHook {
         -100
     }
 
+    async fn pre_resolved_tool(
+        &self,
+        call: &PendingToolCall,
+        cx: &ToolContext,
+        definition: &djg_core::ToolDescriptor,
+    ) -> ToolGate {
+        // 各类副作用独立审批。旧工具的主分类仍按原规则判断一次。
+        for kind in std::iter::once(call.kind).chain(
+            definition
+                .capabilities
+                .effects
+                .iter()
+                .filter_map(|effect| effect.permission_kind())
+                .filter(|kind| *kind != call.kind && !(call.kind == ToolKind::Search && *kind == ToolKind::Read)),
+        ) {
+            let gate = if kind == call.kind {
+                self.pre_tool(call, cx).await
+            } else {
+                self.pre_tool(&PendingToolCall { kind, ..call.clone() }, cx).await
+            };
+            if matches!(gate, ToolGate::Deny(_)) {
+                return gate;
+            }
+        }
+        ToolGate::Allow
+    }
+
     async fn pre_tool(&self, call: &PendingToolCall, cx: &ToolContext) -> ToolGate {
         loop {
             let mode = cx.root_permission_mode();

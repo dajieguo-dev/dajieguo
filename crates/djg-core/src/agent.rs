@@ -387,6 +387,7 @@ struct StepMsgCache {
 
 #[derive(Default)]
 struct TurnState {
+    definitions: Vec<Arc<crate::ToolDescriptor>>,
     steps: u32,
     history_floor: u64,
     workflow: Option<Box<dyn crate::plugin::WorkflowTurn>>,
@@ -404,6 +405,10 @@ struct TurnState {
 }
 
 impl TurnState {
+    fn definition(&self, name: &str) -> Option<&Arc<crate::ToolDescriptor>> {
+        self.definitions.iter().find(|t| t.identity.name == name)
+    }
+
     fn drive(&mut self, signal: Signal) -> Command {
         self.workflow.as_mut().map_or(Command::Inherit, |w| w.drive(signal))
     }
@@ -1475,7 +1480,12 @@ impl Agent {
                 self.notice(NoticeLevel::Error, ::djg_l10n::t!("上下文规则已变化，请检查后重试。"));
                 return StepOutcome::Failed(crate::FailureKind::Config);
             };
-            let tools = h.tool_schemas_for(&meta, &model);
+            ts.definitions = if h.model_uses_tools(&model) {
+                h.resolved_tools(&meta).into_iter().map(|t| t.descriptor).collect()
+            } else {
+                Vec::new()
+            };
+            let tools: Vec<_> = ts.definitions.iter().map(|t| t.schema.clone()).collect();
             let breakdown = h.prompt_with_tools(&meta, &model, &tools);
             let cache_hint = breakdown.cache_hint();
             let system = breakdown.text;
@@ -1889,17 +1899,17 @@ impl Agent {
         }
 
         self.set_status(AgentStatus::RunningTools);
-        let signature = tool_calls.iter().map(|c| (&c.name, &c.arguments)).collect::<Vec<_>>();
+        let signature = tool_calls
+            .iter()
+            .map(|c| (&c.name, &c.arguments, ts.definition(&c.name).map(|d| &d.identity)))
+            .collect::<Vec<_>>();
         let fingerprint = crate::tool::content_digest(&serde_json::to_vec(&signature).unwrap_or_default());
         let count = tool_calls.len();
-        let only_reads = tool_calls.iter().all(|c| {
-            h.session_tool(&c.name, &meta)
-                .is_some_and(|tool| matches!(tool.kind(), ToolKind::Read | ToolKind::Search | ToolKind::Fetch))
-        });
+        let only_reads = tool_calls.iter().all(|c| ts.definition(&c.name).is_some_and(|d| d.capabilities.is_query()));
         let edits: Vec<_> = if ts.workflow.is_some() {
             tool_calls
                 .iter()
-                .filter(|c| h.session_tool(&c.name, &meta).is_some_and(|t| t.kind() == ToolKind::Edit))
+                .filter(|c| ts.definition(&c.name).is_some_and(|d| d.capabilities.has(crate::ToolEffect::Write)))
                 .map(|c| c.id.clone())
                 .collect()
         } else {

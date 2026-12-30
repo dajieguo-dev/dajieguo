@@ -14,6 +14,7 @@ use crate::harness::Harness;
 use crate::llm::ToolSchema;
 use crate::session::{Session, SessionMeta};
 use crate::settings::{PermissionMode, SandboxMode};
+use crate::{ToolCapabilities, ToolDescriptor, ToolEffect, ToolIdentity};
 
 /// 工具分类：决定 UI 图标与权限判断。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -396,6 +397,14 @@ pub trait Tool: Send + Sync + 'static {
     /// JSON Schema（object）。
     fn parameters(&self) -> Value;
     fn kind(&self) -> ToolKind;
+    /// 在原分类上附加行为。权限、模式和并发约束取更严格者。
+    fn extra_effects(&self) -> &[ToolEffect] {
+        &[]
+    }
+    /// 同名同参数的实现改变行为时递增。动态来源即使未提供版本，也会比较实际定义。
+    fn definition_revision(&self) -> u64 {
+        0
+    }
     /// 眼下能不能用。返回 false 时不暴露给模型（例如功能在设置里关着）。
     fn available(&self) -> bool {
         true
@@ -434,28 +443,129 @@ pub trait ToolFilter: Send + Sync {
 pub trait ToolSource: Send + Sync + 'static {
     /// 这个会话能用的工具。同一个会话反复问，工具的名字、说明和参数不能变：
     /// 它们是提示词前缀的一部分，也是用户审批时看到的东西。
+    /// 同一插件的多个来源应提供稳定且不同的 ID，旧实现按注册次序编号。
+    fn source_id(&self) -> Option<&str> {
+        None
+    }
     fn tools_for(&self, meta: &SessionMeta) -> Vec<Arc<dyn Tool>>;
+}
+
+impl ToolEffect {
+    pub fn permission_kind(self) -> Option<ToolKind> {
+        Some(match self {
+            Self::Read => ToolKind::Read,
+            Self::Write => ToolKind::Edit,
+            Self::Execute => ToolKind::Execute,
+            Self::Network => ToolKind::Fetch,
+            Self::Computer => ToolKind::Computer,
+            Self::Browser => ToolKind::Browser,
+            Self::External => ToolKind::Mcp,
+            Self::Interactive | Self::Delegate | Self::Office => return None,
+        })
+    }
+}
+
+pub fn capabilities(tool: &dyn Tool, dynamic: bool) -> ToolCapabilities {
+    use ToolEffect::*;
+    let mut effects = tool.extra_effects().to_vec();
+    match tool.kind() {
+        ToolKind::Read | ToolKind::Search => effects.push(Read),
+        ToolKind::Edit => effects.push(Write),
+        ToolKind::Execute => effects.push(Execute),
+        ToolKind::Fetch => effects.push(Network),
+        ToolKind::Computer => effects.push(Computer),
+        ToolKind::Browser => effects.push(Browser),
+        ToolKind::Mcp => effects.push(External),
+        _ => {}
+    }
+    match tool.name() {
+        "ask_user_question" | "exit_plan_mode" => effects.push(Interactive),
+        "subagent" => effects.push(Delegate),
+        name if name.starts_with("office_") => effects.push(Office),
+        _ => {}
+    }
+    effects.sort_unstable();
+    effects.dedup();
+    ToolCapabilities {
+        effects,
+        parallel: !dynamic && tool.concurrency_safe() && tool.extra_effects().is_empty(),
+        plan_only: tool.plan_mode_only(),
+        lists_tree: tool.lists_tree(),
+    }
+}
+
+#[derive(Clone)]
+pub struct ResolvedTool {
+    pub tool: Arc<dyn Tool>,
+    pub descriptor: Arc<ToolDescriptor>,
+}
+
+#[derive(Clone)]
+pub(crate) struct Registration {
+    pub tool: Arc<dyn Tool>,
+    pub owner: &'static str,
+    pub source: String,
+    // 缓存随静态实例一起失效，不在注册表锁内调用第三方代码。
+    cache: Arc<Mutex<Option<(u64, Arc<ToolDescriptor>)>>>,
+}
+
+impl Registration {
+    pub fn new(owner: &'static str, source: String, tool: Arc<dyn Tool>) -> Self {
+        Self { tool, owner, source, cache: Arc::default() }
+    }
+
+    pub fn resolve(self) -> ResolvedTool {
+        let tool = self.tool;
+        let version = tool.definition_revision();
+        if let Some((revision, descriptor)) = &*self.cache.lock()
+            && version == *revision
+        {
+            return ResolvedTool { tool, descriptor: descriptor.clone() };
+        }
+        let schema = ToolRegistry::schema_of(tool.as_ref());
+        let capabilities = capabilities(tool.as_ref(), self.source != "static");
+        let data = serde_json::to_vec(&(&schema, &capabilities, tool.kind(), version)).expect("serializable tool");
+        let identity = ToolIdentity {
+            plugin_id: self.owner.into(),
+            source_id: self.source,
+            name: schema.name.clone(),
+            revision: content_digest(&data),
+        };
+        let descriptor = Arc::new(ToolDescriptor { identity, capabilities, schema });
+        *self.cache.lock() = Some((version, descriptor.clone()));
+        ResolvedTool { tool, descriptor }
+    }
 }
 
 #[derive(Default)]
 pub struct ToolRegistry {
-    tools: RwLock<IndexMap<String, Arc<dyn Tool>>>,
-    schema_cache: Mutex<HashMap<String, ToolSchema>>,
+    tools: RwLock<IndexMap<String, Registration>>,
 }
 
 impl ToolRegistry {
     pub fn register(&self, tool: Arc<dyn Tool>) {
-        let name = tool.name().to_string();
-        self.tools.write().insert(name.clone(), tool);
-        self.schema_cache.lock().remove(&name);
+        self.register_owned("host", tool);
     }
 
-    pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
+    pub(crate) fn register_owned(&self, owner: &'static str, tool: Arc<dyn Tool>) {
+        let name = tool.name().to_string();
+        self.tools.write().insert(name, Registration::new(owner, "static".into(), tool));
+    }
+
+    pub(crate) fn registrations(&self) -> Vec<Registration> {
+        self.tools.read().values().cloned().collect()
+    }
+
+    pub(crate) fn registration(&self, name: &str) -> Option<Registration> {
         self.tools.read().get(name).cloned()
     }
 
+    pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
+        self.tools.read().get(name).map(|r| r.tool.clone())
+    }
+
     pub fn all(&self) -> Vec<Arc<dyn Tool>> {
-        self.tools.read().values().cloned().collect()
+        self.tools.read().values().map(|r| r.tool.clone()).collect()
     }
 
     pub fn names(&self) -> Vec<String> {
@@ -467,19 +577,12 @@ impl ToolRegistry {
     }
 
     pub fn schema_of_cached(&self, tool: &dyn Tool) -> ToolSchema {
-        // 动态来源可按项目改变定义；只有静态注册的同一个实例可以共享缓存。
-        let tools = self.tools.read();
-        if !tools.get(tool.name()).is_some_and(|registered| std::ptr::addr_eq(registered.as_ref(), tool)) {
-            return Self::schema_of(tool);
-        }
+        if let Some(r) = self.registration(tool.name())
+            && std::ptr::addr_eq(r.tool.as_ref(), tool)
         {
-            if let Some(schema) = self.schema_cache.lock().get(tool.name()) {
-                return schema.clone();
-            }
+            return r.resolve().descriptor.schema.clone();
         }
-        let schema = Self::schema_of(tool);
-        self.schema_cache.lock().insert(tool.name().to_string(), schema.clone());
-        schema
+        Self::schema_of(tool)
     }
 }
 

@@ -29,11 +29,11 @@ use crate::project::{ModelPreference, PreferenceProblem, ProjectModels, Starting
 use crate::prompt::{PromptBreakdown, PromptContext, PromptSection, SectionText};
 use crate::sandbox::{NoSandbox, Sandbox};
 use crate::session::{ParentLink, Session, SessionMeta, default_title};
-use crate::settings::{PermissionMode, RuntimeSettings, SandboxMode, SendMode};
+use crate::settings::{PermissionMode, RuntimeSettings, SandboxMode, SendMode, ToolMode};
 use crate::skill::SkillCatalog;
 use crate::store::{MemoryStore, SessionStore, WriterState};
 use crate::subagent::{EXPLORE_ROLE, InProcessSubagents, NoRoles, RoleDirectory, RoleLaunch, RolePin, SubagentBackend};
-use crate::tool::{FileObserver, Tool, ToolKind, ToolRegistry, ToolSource};
+use crate::tool::{FileObserver, Registration, ResolvedTool, Tool, ToolRegistry, ToolSource};
 
 pub fn new_id() -> String {
     uuid::Uuid::now_v7().simple().to_string()
@@ -143,6 +143,17 @@ impl RequestLimiter {
     }
 }
 
+struct Source {
+    owner: &'static str,
+    id: String,
+    implementation: Arc<dyn ToolSource>,
+}
+impl Source {
+    fn tools(&self, meta: &SessionMeta) -> impl Iterator<Item = Registration> {
+        self.implementation.tools_for(meta).into_iter().map(|tool| Registration::new(self.owner, self.id.clone(), tool))
+    }
+}
+
 struct Inner {
     rt: tokio::runtime::Handle,
     bus: Bus,
@@ -151,7 +162,7 @@ struct Inner {
     adapters: HashMap<String, Arc<dyn LlmAdapter>>,
     tools: ToolRegistry,
     /// 随会话变化的工具来源（MCP 等）。
-    tool_sources: Vec<Arc<dyn ToolSource>>,
+    tool_sources: Vec<Source>,
     plugins: Vec<&'static str>,
     filters: Vec<Arc<dyn crate::tool::ToolFilter>>,
     workflow: Option<Arc<dyn crate::plugin::Workflow>>,
@@ -219,8 +230,8 @@ pub struct HarnessBuilder {
     store: Arc<dyn SessionStore>,
     providers: Arc<dyn ProviderDirectory>,
     adapters: Vec<Arc<dyn LlmAdapter>>,
-    tools: Vec<Arc<dyn Tool>>,
-    tool_sources: Vec<Arc<dyn ToolSource>>,
+    tools: Vec<(&'static str, Arc<dyn Tool>)>,
+    tool_sources: Vec<Source>,
     plugins: Vec<&'static str>,
     filters: Vec<Arc<dyn crate::tool::ToolFilter>>,
     workflow: Option<Arc<dyn crate::plugin::Workflow>>,
@@ -335,7 +346,7 @@ impl HarnessBuilder {
     }
 
     pub fn tool(&mut self, t: Arc<dyn Tool>) -> &mut Self {
-        self.tools.push(t);
+        self.tools.push((self.installing.unwrap_or("host"), t));
         self
     }
 
@@ -346,12 +357,18 @@ impl HarnessBuilder {
 
     /// 加一个随会话变化的工具来源（MCP 等）。它给出的工具不进全局注册表，只有它认可的会话看得到。
     pub fn tool_source(&mut self, source: Arc<dyn ToolSource>) -> &mut Self {
-        self.tool_sources.push(source);
+        let owner = self.installing.unwrap_or("host");
+        let index = self.tool_sources.iter().filter(|s| s.owner == owner).count();
+        let id = source.source_id().map_or_else(|| format!("dynamic:{index}"), |id| format!("named:{id}"));
+        if self.tool_sources.iter().any(|s| s.owner == owner && s.id == id) {
+            self.conflict = Some(format!("tool_source ({owner}, {id})"));
+        }
+        self.tool_sources.push(Source { owner, id, implementation: source });
         self
     }
 
     pub fn has_tool_source(&self, source: &Arc<dyn ToolSource>) -> bool {
-        self.tool_sources.iter().any(|registered| Arc::ptr_eq(registered, source))
+        self.tool_sources.iter().any(|registered| Arc::ptr_eq(&registered.implementation, source))
     }
 
     pub fn section(&mut self, s: Arc<dyn PromptSection>) -> &mut Self {
@@ -438,9 +455,9 @@ impl HarnessBuilder {
         let slot = self
             .tools
             .iter_mut()
-            .find(|t| t.name() == tool.name())
+            .find(|(_, t)| t.name() == tool.name())
             .ok_or_else(|| Error::msg(::djg_l10n::t!("没有可替换的组件：{}", tool.name())))?;
-        *slot = tool;
+        *slot = (self.installing.unwrap_or("host"), tool);
         Ok(())
     }
 
@@ -492,13 +509,13 @@ impl HarnessBuilder {
             }
             Ok(())
         }
-        unique("tool", self.tools.iter().map(|t| t.name()))?;
+        unique("tool", self.tools.iter().map(|(_, t)| t.name()))?;
         unique("protocol", self.adapters.iter().map(|a| a.protocol()))?;
         unique("hook", self.hooks.iter().map(|h| h.name()))?;
         unique("prompt", self.sections.iter().map(|s| s.id()))?;
         let tools = ToolRegistry::default();
-        for t in self.tools {
-            tools.register(t);
+        for (owner, t) in self.tools {
+            tools.register_owned(owner, t);
         }
         let adapters = self.adapters.into_iter().map(|a| (a.protocol().to_string(), a)).collect();
         let settings_for_jobs = self.settings.clone();
@@ -867,36 +884,23 @@ impl Harness {
         if !tool.available() {
             return false;
         }
+        use crate::ToolEffect::*;
+        let caps = crate::tool::capabilities(tool, false);
         let plan = meta.permission_mode == PermissionMode::Plan;
-        if tool.plan_mode_only() && !plan {
-            return false;
-        }
-        if plan && matches!(tool.kind(), ToolKind::Edit | ToolKind::Computer | ToolKind::Browser) {
-            return false;
-        }
         let depth = meta.depth();
-        // 鼠标键盘只有一套：子 Agent 不碰，免得和主 Agent 抢。
-        if (depth > 0 || meta.is_scheduled()) && matches!(tool.kind(), ToolKind::Computer | ToolKind::Browser) {
-            return false;
-        }
-        // 外部服务的工具做什么由服务说了算，大结果判断不了它读不读、改不改：
-        // 只在有人盯着的主任务里用，规划和只读的场合一律不给。
-        if tool.kind() == ToolKind::Mcp && (depth > 0 || meta.is_scheduled() || plan || meta.read_only()) {
-            return false;
-        }
-        if depth > 0 && matches!(tool.name(), "ask_user_question" | "exit_plan_mode") {
-            return false;
-        }
-        // 定时任务无人值守：向用户提问、等用户批准计划都会一直等下去，所以不给这两个工具。
-        if meta.is_scheduled() && matches!(tool.name(), "ask_user_question" | "exit_plan_mode") {
-            return false;
-        }
-        // 往下还能不能派生：全局的层数上限和这个子任务自己的角色限制取较小的，每次现算
-        if tool.name() == "subagent" && depth >= self.delegation_limit(meta) {
-            return false;
-        }
-        // 只读的子任务（以及它派生的）碰不了修改类工具，不管权限模式现在是什么
-        if meta.read_only() && matches!(tool.kind(), ToolKind::Edit | ToolKind::Computer | ToolKind::Browser) {
+        let unattended = depth > 0 || meta.is_scheduled();
+        if caps.plan_only && !plan
+            || (plan || meta.read_only()) && (caps.has(Write) || caps.has(Computer) || caps.has(Browser))
+            || unattended && (caps.has(Computer) || caps.has(Browser) || caps.has(Interactive))
+            || caps.has(External) && (unattended || plan || meta.read_only())
+            || caps.has(Delegate) && depth >= self.delegation_limit(meta)
+            || meta.tool_mode == ToolMode::Code && caps.has(Office)
+            || tool
+                .extra_effects()
+                .iter()
+                .filter_map(|e| e.permission_kind())
+                .any(|kind| !meta.tool_mode.allows_tool(tool.name(), kind))
+        {
             return false;
         }
         // 角色限定了工具：只有名单里的能用（名单已经和父任务的限制取过交集）
@@ -913,38 +917,59 @@ impl Harness {
     /// 这个会话名下的全部工具（还没按模式和角色筛）：全局注册的，加上各个动态来源只给它的那些。
     /// 动态来源的工具不能和已有的重名，重名的丢掉。
     /// 每次都调用各来源的 `tools_for`：来源内部可以缓存结果，但 `tools_for` 本身承担断线重连等维护触发职责，不能跳过。
-    fn session_tools(&self, meta: &SessionMeta) -> Vec<Arc<dyn Tool>> {
-        let mut all = self.0.tools.all();
+    fn session_tools(&self, meta: &SessionMeta) -> Vec<Registration> {
+        let mut all = self.0.tools.registrations();
         if self.0.tool_sources.is_empty() {
             return all;
         }
-        let mut names: std::collections::HashSet<String> = all.iter().map(|t| t.name().to_string()).collect();
-        let mut dynamic: Vec<Arc<dyn Tool>> = Vec::new();
+        let mut names: std::collections::HashSet<String> = all.iter().map(|t| t.tool.name().to_string()).collect();
+        let mut dynamic: Vec<Registration> = Vec::new();
         for source in &self.0.tool_sources {
-            for tool in source.tools_for(meta) {
-                if names.insert(tool.name().to_string()) {
+            for tool in source.tools(meta) {
+                if names.insert(tool.tool.name().to_string()) {
                     dynamic.push(tool);
                 }
             }
         }
         // 动态工具（MCP 等）按名字确定性排序后再追加到末尾，避免重连或返回顺序抖动破坏前缀缓存。
-        dynamic.sort_by(|a, b| a.name().cmp(b.name()));
+        dynamic.sort_by(|a, b| a.tool.name().cmp(b.tool.name()));
         all.extend(dynamic);
         all
     }
 
     /// 按名字找这个会话能用的工具（不看模式，要不要给得再用 [`Self::tool_visible`] 判断）。
     pub fn session_tool(&self, name: &str, meta: &SessionMeta) -> Option<Arc<dyn Tool>> {
-        self.0.tools.get(name).or_else(|| {
-            self.0.tool_sources.iter().flat_map(|source| source.tools_for(meta)).find(|tool| tool.name() == name)
+        self.session_registration(name, meta).map(|r| r.tool)
+    }
+
+    fn session_registration(&self, name: &str, meta: &SessionMeta) -> Option<Registration> {
+        self.0.tools.registration(name).or_else(|| {
+            self.0.tool_sources.iter().flat_map(|source| source.tools(meta)).find(|r| r.tool.name() == name)
         })
+    }
+
+    pub fn resolve_tool(&self, name: &str, meta: &SessionMeta) -> Option<ResolvedTool> {
+        self.session_registration(name, meta)
+            .filter(|r| self.tool_visible(r.tool.as_ref(), meta))
+            .map(Registration::resolve)
+    }
+
+    pub fn resolved_tools(&self, meta: &SessionMeta) -> Vec<ResolvedTool> {
+        if meta.tool_mode == ToolMode::Chat {
+            return Vec::new();
+        }
+        self.session_tools(meta)
+            .into_iter()
+            .filter(|r| self.tool_visible(r.tool.as_ref(), meta))
+            .map(Registration::resolve)
+            .collect()
     }
 
     pub fn visible_tools(&self, meta: &SessionMeta) -> Vec<Arc<dyn Tool>> {
         if meta.tool_mode == crate::settings::ToolMode::Chat {
             return Vec::new();
         }
-        self.session_tools(meta).into_iter().filter(|t| self.tool_visible(t.as_ref(), meta)).collect()
+        self.session_tools(meta).into_iter().map(|r| r.tool).filter(|t| self.tool_visible(t.as_ref(), meta)).collect()
     }
 
     /// 子任务有可能用到的工具，给界面列「角色可以限定哪些工具」用。以一个最普通的子任务（通用角色、深度 1、
@@ -1006,7 +1031,7 @@ impl Harness {
 
     /// 这个会话这一步给模型看的工具定义。
     pub fn tool_schemas(&self, meta: &SessionMeta) -> Vec<crate::llm::ToolSchema> {
-        self.visible_tools(meta).iter().map(|t| self.0.tools.schema_of_cached(t.as_ref())).collect()
+        self.resolved_tools(meta).iter().map(|t| t.descriptor.schema.clone()).collect()
     }
 
     /// 真正发给 `model` 的工具定义：不支持工具的模型一个都不带。

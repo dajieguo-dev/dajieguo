@@ -38,6 +38,8 @@ pub mod store;
 pub mod subagent;
 pub mod template;
 pub mod tool;
+mod tool_identity;
+pub use tool_identity::{ToolCapabilities, ToolDescriptor, ToolEffect, ToolIdentity};
 pub mod transcript;
 pub mod workspace;
 

@@ -18,11 +18,6 @@ fn rejected(call: ToolCall, out: ToolOutput, started: Instant) -> Body {
 }
 
 impl Agent {
-    fn safe_call(&self, call: &ToolCall) -> bool {
-        // 动态工具可以在查询后被替换，只允许稳定注册的工具并行。
-        self.0.harness.tools().get(&call.name).is_some_and(|t| t.concurrency_safe())
-    }
-
     pub(super) async fn execute_calls(&self, calls: Vec<ToolCall>, cancel: &CancellationToken, ts: &mut TurnState) {
         let limit = self.0.harness.settings_for(&self.0.session.meta()).max_parallel_tools.max(1);
         let mut jobs = JoinSet::new();
@@ -54,7 +49,7 @@ impl Agent {
                     return;
                 }
                 Signal::Flush
-            } else if !self.safe_call(&calls[next]) {
+            } else if !ts.definition(&calls[next].name).is_some_and(|d| d.capabilities.parallel) {
                 if jobs.is_empty() { Signal::Exclusive } else { Signal::Barrier }
             } else if jobs.len() >= limit {
                 Signal::Saturated
@@ -66,25 +61,26 @@ impl Agent {
             let command = ts.drive(signal);
             match command {
                 Command::Inherit if next == 0 => {
-                    self.execute_legacy(calls, cancel).await;
+                    self.execute_legacy(calls, cancel, ts).await;
                     return;
                 }
                 Command::Serial if jobs.is_empty() => {
-                    self.run_tool_call(calls[next].clone(), cancel).await;
+                    self.run_tool_call(calls[next].clone(), cancel, ts).await;
                     commit += 1;
                     next += 1;
                 }
                 Command::Spawn | Command::Prepare if matches!(signal, Signal::ParallelIdle | Signal::ParallelBusy) => {
                     let index = next;
                     let call = calls[index].clone();
+                    let definition = ts.definition(&call.name).cloned();
                     if command == Command::Prepare {
                         // 先按模型顺序完成审批。已派发的工具在等待审批期间仍能运行。
-                        let body = self.prepare_call(call, cancel).await;
+                        let body = self.prepare_call(call, cancel, definition).await;
                         jobs.spawn(async move { (index, body.await) });
                     } else {
                         let agent = self.clone();
                         let token = cancel.clone();
-                        jobs.spawn(async move { (index, agent.prepare_call(call, &token).await.await) });
+                        jobs.spawn(async move { (index, agent.prepare_call(call, &token, definition).await.await) });
                     }
                     next += 1;
                 }
@@ -111,8 +107,9 @@ impl Agent {
         }
     }
 
-    async fn run_tool_call(&self, call: ToolCall, cancel: &CancellationToken) {
-        let done = self.prepare_call(call, cancel).await.await;
+    async fn run_tool_call(&self, call: ToolCall, cancel: &CancellationToken, ts: &TurnState) {
+        let definition = ts.definition(&call.name).cloned();
+        let done = self.prepare_call(call, cancel, definition).await.await;
         self.commit_call(done, cancel).await;
     }
 
@@ -143,11 +140,11 @@ impl Agent {
             .collect();
         self.0.session.append_many(kinds);
     }
-    async fn execute_legacy(&self, calls: Vec<ToolCall>, cancel: &CancellationToken) {
+    async fn execute_legacy(&self, calls: Vec<ToolCall>, cancel: &CancellationToken, ts: &TurnState) {
         let h = &self.0.harness;
         let max_par = h.settings_for(&self.0.session.meta()).max_parallel_tools.max(1);
         let safe: Vec<bool> =
-            calls.iter().map(|c| h.tools().get(&c.name).map(|t| t.concurrency_safe()).unwrap_or(false)).collect();
+            calls.iter().map(|c| ts.definition(&c.name).is_some_and(|d| d.capabilities.parallel)).collect();
         let mut i = 0;
         while i < calls.len() {
             if !self.before_dispatch(cancel).await {
@@ -159,17 +156,22 @@ impl Agent {
                 while j < calls.len() && safe[j] && j - i < max_par {
                     j += 1;
                 }
-                let futs = calls[i..j].iter().cloned().map(|c| async move { self.run_tool_call(c, cancel).await });
+                let futs = calls[i..j].iter().cloned().map(|c| async move { self.run_tool_call(c, cancel, ts).await });
                 futures::future::join_all(futs).await;
                 i = j;
             } else {
-                self.run_tool_call(calls[i].clone(), cancel).await;
+                self.run_tool_call(calls[i].clone(), cancel, ts).await;
                 i += 1;
             }
         }
     }
 
-    async fn prepare_call(&self, call: ToolCall, cancel: &CancellationToken) -> Body {
+    async fn prepare_call(
+        &self,
+        call: ToolCall,
+        cancel: &CancellationToken,
+        expected: Option<Arc<crate::ToolDescriptor>>,
+    ) -> Body {
         let started = Instant::now();
         let mut recorded_call = call.clone();
         let concealed = crate::memory::omit_memory_argument(&mut recorded_call);
@@ -177,8 +179,8 @@ impl Agent {
         let session = &self.0.session;
         let meta = session.meta();
 
-        let tool = h.session_tool(&call.name, &meta).filter(|t| h.tool_visible(t.as_ref(), &meta));
-        let Some(tool) = tool else {
+        let resolved = h.resolve_tool(&call.name, &meta);
+        let Some(crate::tool::ResolvedTool { tool, descriptor }) = resolved else {
             let names: Vec<String> = h.visible_tools(&meta).iter().map(|t| t.name().to_string()).collect();
             session
                 .append_async(EventKind::ToolCall {
@@ -201,6 +203,18 @@ impl Agent {
         };
         let kind = tool.kind();
 
+        if expected.as_ref().is_none_or(|d| d.identity != descriptor.identity) {
+            session
+                .append_async(EventKind::ToolCall {
+                    call_id: call.id.clone(),
+                    name: call.name.clone(),
+                    arguments: recorded_call.arguments.clone(),
+                    tool_kind: kind,
+                    summary: call.name.clone(),
+                })
+                .await;
+            return rejected(call, ToolOutput::err(::djg_l10n::t!("工具定义已变化，请重新发起调用。")), started);
+        }
         if call.args_invalid() {
             session
                 .append_async(EventKind::ToolCall {
@@ -260,7 +274,7 @@ impl Agent {
                 summary: intent.summary.clone(),
             })
             .await;
-        let edit_paths = if kind == ToolKind::Edit {
+        let edit_paths = if descriptor.capabilities.has(crate::ToolEffect::Write) {
             intent.paths.iter().map(|path| path.canonicalize().ok()).collect::<Vec<_>>()
         } else {
             Vec::new()
@@ -269,7 +283,7 @@ impl Agent {
 
         let mut denied: Option<String> = None;
         for hook in h.hooks() {
-            let gate = cancel.run_until_cancelled(hook.pre_tool(&pending, &cx)).await;
+            let gate = cancel.run_until_cancelled(hook.pre_resolved_tool(&pending, &cx, &descriptor)).await;
             if let Some(ToolGate::Deny(reason)) = gate {
                 denied = Some(reason);
                 break;
@@ -285,7 +299,14 @@ impl Agent {
             let out = match denied {
                 Some(reason) => ToolOutput::err(reason),
                 None if cancel.is_cancelled() => ToolOutput::err(::djg_l10n::t!("任务已中断。")),
-                None if kind == ToolKind::Edit
+                None if cx
+                    .harness
+                    .resolve_tool(&call.name, &session.meta())
+                    .is_none_or(|current| current.descriptor.identity != descriptor.identity) =>
+                {
+                    ToolOutput::err(::djg_l10n::t!("工具定义已变化，请重新发起调用。"))
+                }
+                None if descriptor.capabilities.has(crate::ToolEffect::Write)
                     && (pending
                         .intent
                         .paths
@@ -296,10 +317,10 @@ impl Agent {
                 {
                     ToolOutput::err(::djg_l10n::t!("文件在审批期间发生变化，请重新读取并申请修改。"))
                 }
-                None if matches!(
-                    kind,
-                    ToolKind::Edit | ToolKind::Execute | ToolKind::Computer | ToolKind::Browser | ToolKind::Mcp
-                ) && session.save_error().is_some() =>
+                None if descriptor.capabilities.effects.iter().any(|effect| {
+                    use crate::ToolEffect::*;
+                    matches!(effect, Write | Execute | Computer | Browser | External)
+                }) && session.save_error().is_some() =>
                 {
                     ToolOutput::err(::djg_l10n::t!("会话记录尚未保存，已暂停会产生改动的操作。"))
                 }

@@ -41,6 +41,16 @@ pub trait Hook: Send + Sync {
         ToolGate::Allow
     }
 
+    /// 绑定本次审批的完整定义。旧钩子仍然每次调用只执行一次。
+    async fn pre_resolved_tool(
+        &self,
+        call: &PendingToolCall,
+        cx: &ToolContext,
+        _definition: &crate::ToolDescriptor,
+    ) -> ToolGate {
+        self.pre_tool(call, cx).await
+    }
+
     async fn post_tool(&self, _call: &PendingToolCall, _cx: &ToolContext, _out: &mut ToolOutput) {}
 
     /// 模型不再调用工具、回合即将结束时。

@@ -4108,6 +4108,7 @@
   "缓存命中下降归因：{summary}": "Cache drop causes: {summary}",
   "{reason} {n} 次": "{reason} ({n})",
   "空闲超时": "Idle TTL expired",
+  "工具定义已变化，请重新发起调用。": "The tool definition changed. Please request the call again.",
   "工具列表变化": "Tool list changed",
   "系统提示前缀变化": "System prompt prefix changed",
   "动态提示变化": "Dynamic prompt changed",

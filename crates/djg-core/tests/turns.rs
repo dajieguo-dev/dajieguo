@@ -1185,3 +1185,82 @@ async fn 同名动态工具不能跨项目共享参数或描述() {
         assert_eq!(shown.parameters, h.session_tool("lookup", &meta).unwrap().parameters());
     }
 }
+
+#[derive(Default)]
+struct ChangingTool {
+    revision: AtomicUsize,
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl Tool for ChangingTool {
+    fn name(&self) -> &str {
+        "sample"
+    }
+    fn description(&self) -> String {
+        "sample".into()
+    }
+    fn parameters(&self) -> Value {
+        json!({"type":"object"})
+    }
+    fn kind(&self) -> ToolKind {
+        ToolKind::Read
+    }
+    fn extra_effects(&self) -> &[ToolEffect] {
+        &[ToolEffect::Write]
+    }
+    fn definition_revision(&self) -> u64 {
+        self.revision.load(Ordering::SeqCst) as u64
+    }
+    fn concurrency_safe(&self) -> bool {
+        true
+    }
+    async fn execute(&self, _: Value, _: ToolContext) -> ToolOutput {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        ToolOutput::ok("done")
+    }
+}
+
+#[async_trait]
+impl Hook for ChangingTool {
+    fn name(&self) -> &str {
+        "rotate"
+    }
+    async fn pre_tool(&self, _: &PendingToolCall, _: &ToolContext) -> ToolGate {
+        self.revision.fetch_add(1, Ordering::SeqCst);
+        ToolGate::Allow
+    }
+}
+
+#[tokio::test]
+async fn 工具身份带有插件来源且审批期间换版不执行() {
+    let tool = Arc::new(ChangingTool::default());
+    let mut set = PluginSet::<()>::default();
+    let registered = tool.clone();
+    set.add(Plugin::new("custom", move |mut b, _| {
+        b.tool(registered.clone()).hook(registered).tool_source(Arc::new(ProjectTools));
+        Ok(b)
+    }))
+    .unwrap();
+    let model = Arc::new(Model { case: "short", requests: Mutex::default() });
+    let mut b = Harness::builder(tokio::runtime::Handle::current())
+        .providers(model.clone())
+        .settings(|| RuntimeSettings { auto_title: false, ..Default::default() });
+    b.adapter(model);
+    let h = set.install(b, &mut ()).unwrap().build();
+    let s = h.new_session(std::env::temp_dir().join("project")).unwrap();
+    let mut meta = s.meta();
+    let d = h.resolve_tool("sample", &meta).unwrap().descriptor;
+    assert_eq!(d.identity.plugin_id, "custom");
+    assert!(d.capabilities.has(ToolEffect::Read) && d.capabilities.has(ToolEffect::Write));
+    assert!(!d.capabilities.parallel && !d.capabilities.is_query());
+    let other = h.resolve_tool("lookup", &meta).unwrap().descriptor;
+    assert_eq!(other.identity.plugin_id, "custom");
+    assert_ne!(other.identity.source_id, d.identity.source_id);
+    meta.permission_mode = PermissionMode::Plan;
+    assert!(h.resolve_tool("sample", &meta).is_none());
+    send(&h, &s, "run").await;
+    assert_eq!(tool.calls.load(Ordering::SeqCst), 0);
+    assert!(s.events().iter().any(|e| matches!(e.kind, EventKind::ToolResult { is_error: true, .. })));
+    assert_ne!(h.resolve_tool("sample", &s.meta()).unwrap().descriptor.identity, d.identity);
+}
