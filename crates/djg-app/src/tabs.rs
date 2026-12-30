@@ -33,6 +33,8 @@ pub enum TabKind {
     CostCenter,
     /// 网络访问监控面板（默认关闭记录，开启后展示全部网络请求与更新检查）。
     NetworkMonitor,
+    /// 运行监控面板（Harness Monitor：当前阶段、等待对象与活动摘要）。
+    HarnessMonitor,
     /// 本次对话产生或修改的文件（交付物列表，方便办公模式下快速预览和定位）。
     Deliverables,
     /// 对话中附带的文件或图片预览（只读，不落盘）。

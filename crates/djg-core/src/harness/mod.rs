@@ -2406,6 +2406,49 @@ impl Harness {
         }
     }
 
+    /// 采集指定根会话的只读运行诊断快照（不启动网络记录、审计或额外日志）。
+    pub fn run_diagnostics(&self, root_session_id: &str) -> crate::diagnostics::RunDiagnosticSnapshot {
+        let owner = self.run_owner(root_session_id);
+        let snapshot = self.run_snapshot(root_session_id);
+        let status = self.agent_status(root_session_id);
+        let pending = self.pending_interactions(root_session_id);
+        let jobs = self.jobs_of(root_session_id);
+        let (title, project, last_seq, latest, save_failed) = match self.session(root_session_id) {
+            Ok(session) => {
+                let meta = session.meta();
+                let project = meta
+                    .workspace
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .filter(|s| !s.is_empty());
+                let (last_seq, latest) = session.with_events(|events| {
+                    let last_seq = events.last().map_or(0, |e| e.seq);
+                    let latest = events.iter().rev().find_map(|e| match &e.kind {
+                        EventKind::TurnFinished { status, .. } => Some(Some(*status)),
+                        EventKind::UserMessage { injected: false, .. } => Some(None),
+                        _ => None,
+                    });
+                    (last_seq, latest)
+                });
+                (meta.title, project, last_seq, latest, session.save_error().is_some())
+            }
+            Err(_) => (String::new(), None, 0, None, false),
+        };
+        crate::diagnostics::RunDiagnosticSnapshot::from_facts(
+            root_session_id.to_owned(),
+            title,
+            project,
+            owner,
+            snapshot.as_ref(),
+            status,
+            &pending,
+            &jobs,
+            latest,
+            last_seq,
+            save_failed,
+        )
+    }
+
     /// 对一次运行下指令，只影响 `target` 指定的那一次。返回结果和被清掉的排队消息（供界面写回草稿）。
     /// 先阻止新派发，再取消这次运行的令牌、交互与后台作业；不会对别的会话广播。
     pub fn control(&self, target: &RunTarget, action: RunAction) -> (ControlResult, Vec<QueuedMessage>) {

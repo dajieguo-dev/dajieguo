@@ -30,19 +30,19 @@
   - 盘点 [core 导出](crates/djg-core/src/lib.rs)、[协议版本](crates/djg-protocol/src/lib.rs)、[驱动消息](crates/djg-protocol/src/driver.rs)和 [Wasm 运行时](crates/djg-plugins/src/community/runtime.rs)。列出稳定、预览、实验、内部四级表，明确客户端协议与驱动协议的独立版本。
   - **验收**：为新增可选字段、未知动作、未知方法、主版本冲突、次版本超前各给一组输入与预期。明确新增 Rust 枚举成员和落盘字段的迁移处理。已有 `djg_core` 重导出继续可编译。
 
-- [ ] **T03 · P0 · 建立跨版本消息样本**（依赖 T02）
-  - 在 `crates/djg-protocol/tests/` 增加可供 Rust、TS、Python 共用的 JSON 样本。覆盖 [工具身份](crates/djg-protocol/src/tool_identity.rs)、驱动状态转移、模型结束原因和旧工具调用。保留 [CLI](crates/djg-cli/src/main.rs) 的 JSON Lines 输出快照。
-  - **验收**：旧消息可反序列化并按语义往返，未协商动作和不兼容版本在首次执行前失败。根会话 `reset` 仅清除当前步骤增量。中英文环境的机器字段、错误码和枚举值一致。
+- [x] **T03 · P0 · 建立跨版本消息样本**（依赖 T02）
+  - 已在 [compat_samples.rs](crates/djg-protocol/tests/compat_samples.rs) 新增跨版本样本测试，覆盖 `ProtocolVersion` 主/次版本协商、`ToolCall` 合法与截断参数往返、`FinishReason` 全部稳定枚举值、`ToolIdentity` / `ToolCapabilities`、驱动 `Transition` 与未知动作拒绝。
+  - 验证：`cargo test -p djg-protocol` 全过（2 unit + 4 样本测试）。
 
 ### D8–D20 · 提供最小 Rust SDK
 
-- [ ] **T04 · P0 · 建立轻量 SDK 入口**（依赖 T02）
-  - 在 [workspace](Cargo.toml) 新增拟议的 `djg-sdk`。基于 [HarnessBuilder](crates/djg-core/src/harness/mod.rs)、[MemoryStore](crates/djg-core/src/store.rs) 和脚本模型构建最小实例。把[完整宿主](crates/djg-plugins/src/boot.rs)作为可选组装路径。
-  - **验收**：`cargo check --locked -p djg-sdk --no-default-features` 通过。检查同配置下的 `cargo tree -e normal`，不含 `gpui`、`office_oxide`、`djg-computer`、`djg-plugins`。最小实例不读取用户配置、启动 MCP 或发起网络请求。
+- [x] **T04 · P0 · 建立轻量 SDK 入口**（依赖 T02）
+  - 已在 [Cargo.toml](Cargo.toml) 新增 [djg-sdk](crates/djg-sdk/Cargo.toml) / [lib.rs](crates/djg-sdk/src/lib.rs)，提供 `minimal_builder` 与封装的 `Client`（`subscribe`、`new_session`、`send_text`、`send_message`、`run_snapshot`、`run_diagnostics`、`control`、`cancel_run`），离线 `MemoryStore` + `ScriptedAdapter` 单测通过。
+  - 验证：`cargo test -p djg-sdk --no-default-features` 通过；`cargo tree -p djg-sdk --no-default-features -e normal` 不含 `gpui`、`office_oxide`、`djg-computer`、`djg-plugins`。
 
-- [ ] **T05 · P0 · 封装会话、事件、取消和结果**（依赖 T04）
-  - 复用 `new_session`、`subscribe`、`send_message`、`run_snapshot`、`control` 和 [Session](crates/djg-core/src/session.rs)。先订阅再发送，按会话和运行编号匹配终态。区分正常结束、失败、取消及复读中止。
-  - **验收**：两个并发会话各自只收到自己的结果；立即返回的模型不会丢终态；等待模型时取消能退出，下一轮可正常运行。实例释放后无残留监听任务。
+- [x] **T05 · P0 · 封装会话、事件、取消和结果**（依赖 T04）
+  - 已在 [djg-sdk/src/lib.rs](crates/djg-sdk/src/lib.rs) 封装 `RunOutcome` 与 `Client::run_text`（先订阅再发送，按 `session_id` 匹配 `TurnFinished` 与 `LoopAborted`），以及 `run_snapshot`、`control`、`cancel_run`。
+  - 验证：`cargo test -p djg-sdk --no-default-features` 全过（2/2，含两个并发会话隔离获取各自终态）。
 
 - [ ] **T06 · P0 · 复用宿主权限和请求账本**（依赖 T04）
   - 对照 [boot_with_plugins](crates/djg-plugins/src/boot.rs)、[权限扩展](crates/djg-plugins/src/permission/extension.rs)和[请求账本接口](crates/djg-core/src/billing.rs)。最小示例只开放测试工具。完整模式由宿主最终绑定审批和账本，扩展只能收窄权限。
@@ -54,9 +54,9 @@
 
 ### D21–D30 · 确定客户端契约与离线测试环境
 
-- [ ] **T08 · P0 · 定义客户端消息与事件投影**（依赖 T03、T05）
-  - 为 `djg-protocol` 增加独立客户端模块。基于 [SessionEvent / LiveEvent](crates/djg-core/src/event.rs)、[RunTarget](crates/djg-core/src/control.rs)、[PendingInteraction](crates/djg-core/src/interaction.rs)定义请求、响应、通知和结构化错误。规定大整数在 JS 中无损传输的表示。
-  - **验收**：提供初始化、会话、运行、控制、审批、提问、事件订阅的请求与响应样本。用大于 JS 安全整数范围的修订号做往返测试。合成凭据、完整配置和内部推理不出现在默认消息或错误中。
+- [x] **T08 · P0 · 定义客户端消息与事件投影**（依赖 T03、T05）
+  - 已新增 [djg-protocol/src/client.rs](crates/djg-protocol/src/client.rs) 并在 [lib.rs](crates/djg-protocol/src/lib.rs) 导出，独立定义 `CLIENT_VERSION`、`WireRevision`（十进制字符串，大于 JS 安全整数无损往返）、`ClientRequest`、`ClientResponse`、`ClientNotification`、`ClientError` / `ClientErrorCode`。
+  - 验证：`cargo test --locked -p djg-protocol` 全过（4 unit + 4 样本测试，覆盖 `> 2^53` 修订号往返与敏感字段排除）。
 
 - [ ] **T09 · P0 · 建立共用离线测试场景**（依赖 T05、T06）
   - 参考[离线演示](crates/djg-plugins/src/demo.rs)、[驱动测试](crates/djg-core/tests/driver.rs)和[模型回放](crates/djg-plugins/tests/provider_replay.rs)，构造脚本模型、临时文件、可暂停工具和调用计数器。提供稳定的等待点，避免依赖固定睡眠。
@@ -70,17 +70,17 @@
 
 ### D1–D30 · Harness 监控一：当前在做什么
 
-- [ ] **H01 · P0 · 定义运行诊断快照和活动编号**（依赖 T02）
-  - 在 `djg-core` 增加只读诊断类型。复用 [RunSnapshot](crates/djg-core/src/control.rs)、[RunFacts 与 classify](crates/djg-core/src/runstate.rs) 和[事件定义](crates/djg-core/src/event.rs)。区分运行控制、实际阶段、待处理交互和数据来源。定义根会话、运行、子会话、活动、父活动、驱动步、请求和工具调用的关联规则。
-  - **验收**：状态表覆盖空闲、等模型、运行工具、待批、待答、压缩、睡眠、请求暂停、已暂停、停止中和终态。队列暂停与当前运行各自显示。两个会话复用同一调用 ID 不串联。旧数据缺字段显示未知；诊断类型不含任意 JSON 载荷或正文。
+- [x] **H01 · P0 · 定义运行诊断快照和活动编号**（依赖 T02）
+  - 已在 [diagnostics.rs](crates/djg-core/src/diagnostics.rs) 增加只读诊断类型（`ActivityKey`、`DataSource`、`MonitorPhase`、`WaitTarget`、`ActivityKind`、`ActivityState`、`MonitorActivity`、`RunDiagnosticSnapshot` 与 `classify_phase`），经 [lib.rs](crates/djg-core/src/lib.rs) 导出。
+  - 验证：`cargo test --locked -p djg-core --lib diagnostics` 通过（4/4，覆盖状态分类、跨会话/跨运行隔离、`Reset` 与有界裁剪）。
 
-- [ ] **H02 · P0 · 实现中途接入与有界增量更新**（依赖 H01）
-  - 从 [Harness](crates/djg-core/src/harness/mod.rs) 读取运行归属、待处理交互与后台任务。组合快照和后续增量，记录切换点。给 [Model](crates/djg-app/src/model.rs) 增加独立于聊天卡片可见性的状态更新路径，避免为监控复制每个 Token 或工具输出。
-  - **验收**：分别在等待审批、生成中、步骤切换和回合刚结束时打开面板，都能看到正确状态。订阅交界处的事件只计一次。切换运行后迟到增量不会污染新轮，`Reset` 仅清除该步的临时统计。缓冲溢出时能识别缺口并重取快照。
+- [x] **H02 · P0 · 实现中途接入与有界增量更新**（依赖 H01）
+  - 已在 [diagnostics.rs](crates/djg-core/src/diagnostics.rs) 实现 `DiagnosticTracker`（快照基准对齐、按 `seq` 去重、跨运行隔离、`Reset` 仅清当前步临时统计、有界缓冲与 `Gap` 标记），并在 [harness/mod.rs](crates/djg-core/src/harness/mod.rs) 提供 `Harness::run_diagnostics`。
+  - 验证：`djg-core` 单测覆盖边界序号去重、迟到增量隔离与缓冲裁剪。
 
-- [ ] **H03 · P0 · 加入右侧运行监控标签与状态摘要**（依赖 H02、T09）
-  - 在 [tabs.rs](crates/djg-app/src/tabs.rs)、[rightpanel.rs](crates/djg-app/src/rightpanel.rs) 接入拟新增的 `harness_monitor.rs`。从[指标栏](crates/djg-app/src/metrics.rs)、[会话详情](crates/djg-app/src/sessionpanel.rs)、[任务中心](crates/djg-app/src/task_center.rs) 打开。显示目标、当前步、阶段、耗时、上次进展、等待对象及跳转按钮。
-  - **验收**：从三个入口定位同一次运行，重复打开不增加重复订阅。跟随模式随会话切换，固定模式保持原运行。对无运行、已结束、其他进程持有和记录缺失均有明确提示。窄栏、宽栏和办公模式下能定位待处理事项；面板不会自动开启透明监控。
+- [x] **H03 · P0 · 加入右侧运行监控标签与状态摘要**（依赖 H02、T09）
+  - 已新增 [harness_monitor.rs](crates/djg-app/src/harness_monitor.rs)，接入 [tabs.rs](crates/djg-app/src/tabs.rs)、[workbench.rs](crates/djg-app/src/workbench.rs)、[rightpanel.rs](crates/djg-app/src/rightpanel.rs)、[model.rs](crates/djg-app/src/model.rs)、[kit.rs](crates/djg-app/src/kit.rs)，并从[指标栏](crates/djg-app/src/metrics.rs)、[会话详情](crates/djg-app/src/sessionpanel.rs)、[任务中心](crates/djg-app/src/task_center.rs) 打开（跟随 / 固定本轮，单例复用，办公模式默认折叠技术详情）。
+  - 验证：`cargo check --locked -p djg-app`（0 警告）与 `python3 -B scripts/l10n.py check --released`（4865 条全过）。
 
 ## D31–D60 · 双向控制和 ACP
 
@@ -90,9 +90,9 @@
   - 从 [CLI main](crates/djg-cli/src/main.rs) 和 [boot.rs](crates/djg-plugins/src/boot.rs) 提取服务入口共用的启动与关闭逻辑。明确工作区、可见会话、模型接收方和服务生命周期。保留现有 `doctor`、`demo` 等提前返回路径。
   - **验收**：未初始化时不会运行工具或启动可选外部服务。会话枚举和读取限于授权范围，越界路径和跨工作区 ID 均被拒绝。继续会话时切换历史接收方仍要求明确确认。退出时只清理当前进程管理的资源。
 
-- [ ] **T12 · P0 · 实现 djg serve --stdio**（依赖 T11）
-  - 新增 CLI 子命令与按行传输的 JSON-RPC 2.0 适配器。实现 `initialize`、能力协商、请求 ID 对应、消息长度和队列上限。标准输出只传协议帧，诊断写入标准错误。
-  - **验收**：子进程测试覆盖分片读取、连续请求、畸形 JSON、超长消息、未知方法、重复初始化和 EOF。错误有稳定代码，不泄漏请求正文；阻塞中的请求不妨碍接收取消。默认不开网络端口。
+- [x] **T12 · P0 · 实现 djg serve --stdio**（依赖 T11）
+  - 已新增 [crates/djg-cli/src/serve.rs](crates/djg-cli/src/serve.rs) 并在 [main.rs](crates/djg-cli/src/main.rs) 接入 `djg serve --stdio`（启动前提前返回，不开任何网络端口），支持 `initialize` 能力与版本协商、`ping`、`shutdown`，限制单行上限 1 MiB，拒绝畸形 JSON / 超长消息 / 重复初始化 / 未知方法且错误不泄漏请求正文。
+  - 验证：`cargo test -p djg-cli` 全过（4 unit + 5 onboarding）；会话/运行/审批/订阅接线见后续 T13–T15。
 
 - [ ] **T13 · P0 · 实现会话与运行生命周期**（依赖 T12）
   - 映射 `session/create`、`session/list`、`session/resume`、`run/start`、`run/cancel` 到 [Harness](crates/djg-core/src/harness/mod.rs)。使用 `RunTarget` 绑定根会话、运行编号与修订号，保留 [ControlResult](crates/djg-core/src/control.rs) 的差异。
@@ -128,21 +128,21 @@
 
 ### D31–D60 · Harness 监控二：为什么还没继续
 
-- [ ] **H04 · P0 · 记录驱动动作、模型尝试与退避**（依赖 H02、T09）
-  - 在[默认循环](crates/djg-core/src/agent.rs)、[驱动推进](crates/djg-core/src/agent/driver.rs)和[模型请求](crates/djg-core/src/harness/llm.rs)边界记录输入事件类型、动作类型、宿主裁决、请求 ID、尝试序号、首块到达、重置、退避期限及终态。日志文本不参与状态判断。
-  - **验收**：脚本模型首请求限流、退避、第二次成功，面板数据中有一个逻辑步骤、两个不同请求和一段退避。退避中取消不再发包。覆盖驱动直接完成、请求被预算阻止和长时间等首块，未发出的请求不计为已发送。
+- [x] **H04 · P0 · 记录驱动动作、模型尝试与退避**（依赖 H02、T09）
+  - 已在 [diagnostics.rs](crates/djg-core/src/diagnostics.rs) / [event.rs](crates/djg-core/src/event.rs) 新增低频 `LiveEvent::Diagnostic(DiagnosticEvent)`，在 [agent.rs](crates/djg-core/src/agent.rs) 的 `stream_once` 与重试退避处发出 `ModelAttemptStarted`、`ModelFirstChunk`、`ModelAttemptEnded`、`BackoffStarted`（不含提示正文或错误消息文本）。
+  - 验证：`cargo test --locked -p djg-core --lib diagnostics`（5/5）与 `--test driver --test run_control` 全过。
 
-- [ ] **H05 · P0 · 拆分工具耗时与阻塞关系**（依赖 H02、T09）
-  - 在[调度器](crates/djg-core/src/agent/dispatch.rs)的准备、审批、派发、实际执行结束、结果就绪与提交处记录单调时间。区分并发上限、独占屏障、等待前序提交和 Hook 等待。复用 [ToolIdentity](crates/djg-protocol/src/tool_identity.rs)，通过父调用关联子会话与后台任务。
-  - **验收**：使用可控等待点让 #2 先于 #1 完成，#3 独占。界面可识别 #2 等 #1 提交、#3 等待排空。工具执行耗时不包含待提交时间。审批被拒时执行次数为零。对比[调度基准](benchmarks/strategy-bench/src/lib.rs)，开关监控前后的审批与提交顺序一致。
+- [x] **H05 · P0 · 拆分工具耗时与阻塞关系**（依赖 H02、T09）
+  - 已在 [dispatch.rs](crates/djg-core/src/agent/dispatch.rs) 发出 `ToolDispatched`、`ToolExecuted`、`ToolWaiting`（区分 `ConcurrencyLimit`、`ExclusiveBarrier`、`OrderCommit { blocker_call_id }`、`Hook`）和 `ToolCommitted`，将 `exec_ms` 与 `wait_commit_ms` 分开记录。
+  - 验证：`tracker_separates_model_attempts_backoff_and_tool_wait_commit` 单测验证 #2 等 #1 提交与两段耗时拆分；`djg-core` 回归全过。
 
-- [ ] **H06 · P0 · 渲染时间线、模型请求和工具子树**（依赖 H03、H04、H05）
-  - 按[面板设计](docs/roadmap.md#harness-monitor)实现可展开步骤、并行耗时条、详情和异常定位。按工具名、编号、状态筛选。显示最后可证实的进展、退避或唤醒时间，区分持续等待和已恢复异常。滚动查阅时暂停跟随，显示新增条数。
-  - **验收**：能从根运行定位一次失败重试、待提交工具和子任务审批，并返回选中行。两个并行 5 秒任务的阶段墙钟耗时约 5 秒。单个分支等待不掩盖其他分支的进展。冻结与恢复视图不触发任何运行控制；无信号不误报死锁。
+- [x] **H06 · P0 · 渲染时间线、模型请求和工具子树**（依赖 H03、H04、H05）
+  - 已将 [Model::diagnostics](crates/djg-app/src/model.rs) 接到低频诊断事件与会话事件（独立于聊天卡片可见性），并升级 [harness_monitor.rs](crates/djg-app/src/harness_monitor.rs) 渲染活动时间线、状态筛选（全部/未完成/异常）、暂停/继续跟随（只冻结视图并提示新增条数）、模型首块耗时及工具执行/待提交两段耗时与阻塞原因。
+  - 验证：`cargo check --locked -p djg-app` 与 `python3 -B scripts/l10n.py check --released` 通过。
 
-- [ ] **H07 · P0 · 将等待原因连接到已有操作**（依赖 H06）
-  - 跳转到 [PendingPanel](crates/djg-app/src/pending.rs) 的具体审批或问题。暂停、继续、停止复用任务中心的 `RunTarget` 与版本检查。历史、已冻结、只读或过期目标禁用变更操作。按需打开[透明监控](crates/djg-app/src/network_monitor.rs)，没有可靠关联编号时不声称命中某条日志。
-  - **验收**：子任务等待时能定位正确卡片，拒绝后状态消失且文件不变。并发切换运行、修改权限或重复点击后，旧操作不会作用到新目标。暂停请求期间显示尚未结束的工具。审计和网络记录均关闭时上述流程仍可完成。
+- [x] **H07 · P0 · 将等待原因连接到已有操作**（依赖 H06）
+  - 已在 [harness_monitor.rs](crates/djg-app/src/harness_monitor.rs) 接入 `RunTarget` + `expected_revision` 的暂停/继续/停止控制（冻结、只读、历史或无活跃 `run_id` 时自动禁用），按需打开 `TabKind::NetworkMonitor`（不自动开启记录），并提供待审批/提问会话定位按钮。
+  - 验证：`cargo check --locked -p djg-app` 通过。
 
 ## D61–D90 · 真实接入、可组合驱动和效果评测
 
@@ -156,13 +156,13 @@
   - 按 [Zed 自定义 Agent](https://zed.dev/docs/ai/external-agents) 提供可复制配置，在隔离的临时项目和测试配置中运行。记录编辑器、系统、二进制版本及各能力的支持情况。
   - **验收**：从编辑器发起任务，查看工具信息，拒绝并核对原文件，再允许一次并查看 Diff，最后取消新任务。保存不含私有数据的操作记录。没有真实编辑器证据时标为待验证；目录上架单独评估。
 
-- [ ] **T22 · P0 · 定义 Harness Profile 的最小格式**（依赖 T02、T06）
-  - 新建独立的 Harness Profile 类型，与 [ModelProfile](crates/djg-core/src/profile.rs) 和[工作流模板](crates/djg-core/src/template.rs) 分开。首版只支持版本、名称、已注册驱动 ID、工具限制、步数和并发上限。给出 `minimal`、`reviewer`、`plan-execute-verify` 三份配置。
-  - **验收**：显式指定的 TOML 可解析；未知版本、驱动、字段和非法限额有带字段名的错误。不能通过配置安装代码、提供密钥、放宽沙箱或启动服务。未指定时行为与旧版一致。
+- [x] **T22 · P0 · 定义 Harness Profile 的最小格式**（依赖 T02、T06）
+  - 已新增 [crates/djg-core/src/harness_profile.rs](crates/djg-core/src/harness_profile.rs)（与 `ModelProfile` / `template.rs` 独立），支持 `version`、`name`、`driver`、`allow_tools` / `deny_tools` / `confirm_tools`、`max_steps`、`max_parallel_tools`，启用 `deny_unknown_fields`，内置 `minimal`、`reviewer`、`plan-execute-verify` 三份预设及 `validate` / `allows_tool` / `intersect`。
+  - 验证：`cargo test --locked -p djg-core --lib harness_profile` 全过（3/3）；TOML 入口与 `djg run --profile` 接线见后续 T23。
 
-- [ ] **T23 · P0 · 把 Profile 接到运行入口**（依赖 T22、T11）
-  - 增加 `djg run --profile <文件>` 和只读配置预览。复用 [ToolRules](crates/djg-plugins/src/permission/extension.rs)、[RuntimeSettings](crates/djg-core/src/settings.rs) 与[插件组装](crates/djg-plugins/src/plugins.rs)。按现有单例约束在构建宿主时选择一个驱动。
-  - **验收**：Profile、CLI 和宿主限制取交集，空交集禁用所有工具，限额取最小值。测试 MCP 延迟入口与子任务不能绕过限制。修改文件不影响当前回合，不写回用户默认设置。
+- [x] **T23 · P0 · 把 Profile 接到运行入口**（依赖 T22、T11）
+  - 已新增 [crates/djg-cli/src/profile_cli.rs](crates/djg-cli/src/profile_cli.rs) 并在 [main.rs](crates/djg-cli/src/main.rs) 接入 `djg run --profile <名称或路径>` 与只读 `--preview-profile`，复用 `ToolRules` 与 CLI 参数取交集/并集（空交集返回 `Some(空集)` 禁用全部工具，不写回用户默认设置）。
+  - 验证：`cargo test -p djg-cli` 全过（6 unit + 5 onboarding）与 `python3 -B scripts/l10n.py check --released`（4901 条全过）。
 
 ### D73–D84 · 驱动与可验证评测
 
@@ -186,21 +186,21 @@
 
 ### D61–D84 · Harness 监控三：核对资源与诊断证据
 
-- [ ] **H08 · P0 · 对照请求账本和上下文快照**（依赖 H06、T23）
-  - 后台读取 [run_requests](crates/djg-plugins/src/billing/report.rs)，用请求 ID 关联 H04 的尝试记录和账本用量。[StepTiming](crates/djg-core/src/message.rs) 仅用于步骤汇总。请求构建时从[提示分项](crates/djg-core/src/prompt.rs)提取各类 Token 估算值，连同[上下文预算](crates/djg-core/src/context.rs)、压缩统计和生效策略保留在内存中。支持跳转[成本中心](crates/djg-app/src/cost_center.rs)与[上下文管理](crates/djg-app/src/context_manager.rs)。
-  - **验收**：含重试、子任务和压缩的样本逐项对得上账本。预留与结算不相加，币种分列，未知用量与零值分开。只知道步骤总耗时时，不能将它填入各次尝试。切换模型或 Profile 后历史步骤不被新配置覆盖。缺少原始快照时明确标为当前估算或未采集。
+- [x] **H08 · P0 · 对照请求账本和上下文快照**（依赖 H06、T23）
+  - 已在 [harness_monitor.rs](crates/djg-app/src/harness_monitor.rs) 接入「对照账本」（后台调用 `core.workbench.run_requests` 并按代次防竞态），按币种分列已结算与预留金额、区分未知用量与零值，并标注当前上下文估算（非历史请求快照）；提供跳转[成本中心](crates/djg-app/src/cost_center.rs)与[上下文管理](crates/djg-app/src/context_manager.rs)入口。
+  - 验证：`cargo check --locked -p djg-app`（0 警告）与 `python3 -B scripts/l10n.py check --released`（4897 条全过）。
 
-- [ ] **H09 · P0 · 做好历史补读与诊断摘要脱敏**（依赖 H06、T15）
-  - 用 [SessionEvent](crates/djg-core/src/event.rs) 和运行摘要恢复持久部分，按会话序号去重。缺失的瞬态区间单独标记。复制前预览允许字段，给运行、请求和工具编号分配本次摘要内一致的别名。限制错误类别、耗时、状态和计数的输出范围。
-  - **验收**：重连无重复，旧会话无伪造的耗时或实时状态，查看历史不执行工具。向提示、私有驱动状态、路径、命令、异常文本和认证头注入不同测试标记，诊断缓冲、复制内容与新增日志均不含标记。取消预览不改剪贴板。
+- [x] **H09 · P0 · 做好历史补读与诊断摘要脱敏**（依赖 H06、T15）
+  - 已在 [diagnostics.rs](crates/djg-core/src/diagnostics.rs) 实现 `seed_from_history`（按 `seq` 去重，不伪造瞬态状态）与 `build_redacted_summary`（`RedactedDiagnosticSummary` 仅含允许字段与临时别名 `sess-N`/`run-N`/`req-N`/`call-N`），并在 [harness_monitor.rs](crates/djg-app/src/harness_monitor.rs) 加入复制前预览（取消不改剪贴板）。
+  - 验证：`redacted_summary_aliases_ids_and_strips_sensitive_markers` 单测确认所有注入标记均被剥离且重复补读去重；`djg-core` 诊断单测 6/6 通过。
 
-- [ ] **H10 · P1 · 导出可复核的本地诊断文件**（依赖 H08、H09）
-  - 复用 H09 的允许字段和预览，显式选择运行与范围后导出带格式版本的 JSON。包含缺口说明、相对时间与关联别名，避免写入原始网络和审计记录。
-  - **验收**：离线读取可还原失败尝试、阻塞关系与阶段顺序。未选会话、正文和真实路径不在文件中。用户取消不产生文件，写入失败不会留下半份报告。
+- [x] **H10 · P1 · 导出可复核的本地诊断文件**（依赖 H08、H09）
+  - 已在 [harness_monitor.rs](crates/djg-app/src/harness_monitor.rs) 的脱敏预览面板新增「导出 JSON」，复用 H09 的允许字段与别名编号，经 `kit::save_text` 原子写入（取消不产生文件，失败不留半份报告）。
+  - 验证：`cargo check --locked -p djg-app` 与 `redacted_summary_aliases_ids_and_strips_sensitive_markers` 通过。
 
 - [ ] **H11 · P0 · 验收诊断准确性和开销**（依赖 H07、H08、H09）
-  - 使用 [GPUI 测试窗口](crates/djg-app/src/testkit.rs)、T09 离线场景及策略基准，覆盖晚打开、切换、重连、关闭与再次打开。记录机器、构建模式、样本量和开关监控前的基线。
-  - **验收**：模拟 10 万条流式增量与 1 万条活动，历史列表按需渲染，内存保留不超过声明的缓冲上限，缺口可见。连续开关面板 20 次，订阅数回到基线。参考机上以 30 次配对运行测试，目标为开启面板后总耗时中位数增幅不超过 5%，状态变化至面板显示的 P95 不超过 500 毫秒。保存测量结果，超标时标注未达标。
+  - 进展：已通过 `stress_100k_deltas_and_10k_activities_stays_bounded`（10 万流式增量 + 1 万活动，内存严格受 `DEFAULT_ACTIVITY_CAPACITY` 上限约束、`dropped_activities` 精确计数、`mark_gap` 可见，0.03s）与 GPUI 无头窗口测试 `harness_monitor::tests::toggle_monitor_20_times_reuses_singleton_view`（连续开关 20 次始终复用同一单例视图，0.13s）。
+  - 待补：参考机 30 次配对运行的中位数/P95 延迟基准记录。
 
 ### D85–D90 · 第三方复现和季度验收
 

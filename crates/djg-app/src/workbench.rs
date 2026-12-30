@@ -9,6 +9,7 @@ use crate::cost_center::CostCenter;
 use crate::deliverables::DeliverablesPanel;
 use crate::diffview::DiffView;
 use crate::editor::{AttachmentView, FileView};
+use crate::harness_monitor::HarnessMonitor;
 use crate::kit;
 use crate::model::{Model, file_name};
 use crate::network_monitor::NetworkMonitor;
@@ -28,6 +29,7 @@ pub struct Views {
     browsers: HashMap<TabId, Entity<BrowserView>>,
     cost_center: Option<Entity<CostCenter>>,
     network_monitor: Option<Entity<NetworkMonitor>>,
+    harness_monitor: Option<Entity<HarnessMonitor>>,
     deliverables: Option<Entity<DeliverablesPanel>>,
 }
 
@@ -178,6 +180,17 @@ pub fn network_monitor_view(model: &Entity<Model>, window: &mut Window, cx: &mut
     let model = model.clone();
     let view = cx.new(|cx| NetworkMonitor::new(model, window, cx));
     cx.global_mut::<Views>().network_monitor = Some(view.clone());
+    view
+}
+
+/// 运行监控标签页视图（单例复用，重复打开不产生重复订阅）。
+pub fn harness_monitor_view(model: &Entity<Model>, cx: &mut App) -> Entity<HarnessMonitor> {
+    if let Some(view) = cx.global::<Views>().harness_monitor.as_ref() {
+        return view.clone();
+    }
+    let model = model.clone();
+    let view = cx.new(|cx| HarnessMonitor::new(model, cx));
+    cx.global_mut::<Views>().harness_monitor = Some(view.clone());
     view
 }
 

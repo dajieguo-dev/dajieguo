@@ -16,6 +16,8 @@ use djg_plugins::{App, KeySource};
 mod account_cli;
 mod demo;
 mod plugins;
+mod profile_cli;
+mod serve;
 mod workspace;
 
 /// 命令行帮助里的一句话，说当前语言。
@@ -43,6 +45,8 @@ enum Cmd {
     Demo,
     #[command(about = ::djg_l10n::t!("输出可分享的 JSON 诊断摘要，省略路径、服务地址和密钥"))]
     Doctor,
+    #[command(about = ::djg_l10n::t!("启动按行 JSON-RPC 2.0 客户端服务（仅 stdio，默认不开网络端口）"))]
+    Serve(serve::ServeArgs),
     #[command(about = ::djg_l10n::t!("发送一条提示词，等待 Agent 完成"))]
     Run(RunArgs),
     #[command(about = ::djg_l10n::t!("无头自动化执行与代码审查（面向脚本 / CI）"))]
@@ -208,6 +212,10 @@ struct RunArgs {
     #[arg(help = ::djg_l10n::t!("思考强度：off | low | medium | high | xhigh | max"))]
     #[arg(long)]
     effort: Option<String>,
+    #[arg(long, help = ::djg_l10n::t!("指定 Harness Profile（minimal | reviewer | plan-execute-verify 或 JSON 文件路径）"))]
+    profile: Option<String>,
+    #[arg(long, help = ::djg_l10n::t!("只读预览生效后的 Profile 与工具规则，不启动模型或修改配置"))]
+    preview_profile: bool,
     #[arg(help = ::djg_l10n::t!("继续已有会话"))]
     #[arg(long)]
     resume: Option<String>,
@@ -242,6 +250,29 @@ fn main() -> Result<()> {
     if let Cmd::Workspace(args) = cli.cmd {
         return workspace::run(args);
     }
+    if let Cmd::Run(args) | Cmd::Exec(ExecArgs { action: ExecAction::Run(args) }) = &cli.cmd
+        && args.preview_profile
+    {
+        let spec = args.profile.as_deref().unwrap_or("minimal");
+        let profile = profile_cli::load_profile(spec)?;
+        let rules = profile_cli::merge_tool_rules(
+            &profile,
+            &args.access.allow_tool,
+            &args.access.deny_tool,
+            &args.access.confirm_tool,
+        );
+        let out = serde_json::json!({
+            "profile": profile,
+            "effective_only": rules.only,
+            "effective_deny": rules.deny,
+            "effective_confirm": rules.confirm,
+        });
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+    if let Cmd::Serve(args) = cli.cmd {
+        return serve::run_stdio(args);
+    }
     if let Cmd::Plugins { action } = cli.cmd {
         return plugins::run(action);
     }
@@ -268,7 +299,20 @@ fn main() -> Result<()> {
     }
     let mut plugins = djg_plugins::default_plugins();
     match &cli.cmd {
-        Cmd::Run(args) | Cmd::Exec(ExecArgs { action: ExecAction::Run(args) }) => args.access.apply(&mut plugins)?,
+        Cmd::Run(args) | Cmd::Exec(ExecArgs { action: ExecAction::Run(args) }) => {
+            if let Some(spec) = &args.profile {
+                let profile = profile_cli::load_profile(spec)?;
+                let rules = profile_cli::merge_tool_rules(
+                    &profile,
+                    &args.access.allow_tool,
+                    &args.access.deny_tool,
+                    &args.access.confirm_tool,
+                );
+                plugins.add(rules.plugin())?;
+            } else {
+                args.access.apply(&mut plugins)?;
+            }
+        }
         Cmd::Exec(ExecArgs { action: ExecAction::Review(args) }) => args.access.apply(&mut plugins)?,
         _ => {}
     }
@@ -277,7 +321,7 @@ fn main() -> Result<()> {
     let computer = app.computer.clone();
     let outcome = rt.block_on(async move {
         match cli.cmd {
-            Cmd::Demo | Cmd::Doctor | Cmd::Plugins { .. } | Cmd::Workspace(_) => unreachable!("handled before boot"),
+            Cmd::Demo | Cmd::Doctor | Cmd::Serve(_) | Cmd::Plugins { .. } | Cmd::Workspace(_) => unreachable!("handled before boot"),
             Cmd::Run(args) => run(app, args).await,
             Cmd::Exec(args) => exec(app, args).await,
             Cmd::Sessions => sessions(&app).map(|()| 0),
@@ -1252,6 +1296,8 @@ concrete fixes. If no material issues exist, state that plainly instead of inven
         no_tools: false,
         effort: args.effort,
         resume: None,
+        profile: None,
+        preview_profile: false,
         allow_history_transfer: false,
         no_memory: true,
         memory_read_only: false,

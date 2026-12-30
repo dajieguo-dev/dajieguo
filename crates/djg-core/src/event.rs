@@ -233,6 +233,8 @@ pub enum LiveEvent {
     },
     JobsChanged,
     RunControlChanged,
+    /// 结构化运行诊断事件（低频，不含提示/参数/密钥）。
+    Diagnostic(crate::diagnostics::DiagnosticEvent),
 }
 
 // Live 事件只在通道里搬运一次，拷贝比给每个 token 增量多一次堆分配便宜。

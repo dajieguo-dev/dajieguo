@@ -234,13 +234,25 @@ impl Render for MetricsBar {
                 .content(move |_, _, _| panel.clone())
         });
 
+        let open_monitor = {
+            let model = self.model.clone();
+            Button::new("metric-open-monitor")
+                .ghost()
+                .xsmall()
+                .icon(IconName::Activity)
+                .label(::djg_l10n::t!("运行监控"))
+                .on_click(move |_, _, cx| {
+                    model.update(cx, |m, cx| m.open_harness_monitor(None, cx));
+                })
+        };
+
         h_flex()
             .w_full()
             .max_w(px(COLUMN))
             .px_1()
             .gap_3()
             .items_center()
-            .child(h_flex().flex_shrink_0().gap_0p5().children(chips))
+            .child(h_flex().flex_shrink_0().gap_0p5().children(chips).child(open_monitor))
             .child(div().flex_1().min_w_0().flex().justify_end().child(disclaimer))
     }
 }

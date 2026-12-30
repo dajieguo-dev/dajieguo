@@ -1866,9 +1866,15 @@ impl Agent {
                     if err.retryable() && attempt < settings.max_retries {
                         attempt += 1;
                         let delay = err.retry_after().unwrap_or_else(|| backoff(attempt));
+                        let delay_ms = delay.as_millis() as u64;
+                        self.live(LiveEvent::Diagnostic(crate::diagnostics::DiagnosticEvent::BackoffStarted {
+                            run_id: self.run_id(),
+                            attempt,
+                            delay_ms,
+                        }));
                         self.live(LiveEvent::Retrying {
                             attempt,
-                            delay_ms: delay.as_millis() as u64,
+                            delay_ms,
                             message: err.to_string(),
                         });
                         tokio::select! {
@@ -2080,6 +2086,10 @@ impl Agent {
         }
     }
 
+    pub(super) fn run_id(&self) -> Option<uuid::Uuid> {
+        self.snapshot().map(|s| s.run_id)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn stream_once(
         &self,
@@ -2092,9 +2102,27 @@ impl Agent {
         validate: &(dyn Fn(&crate::ProviderConfig, &LlmRequest) -> Result<(), LlmError> + Sync),
     ) -> StreamEnd {
         let mut acc = StepAcc::default();
+        let req_started = Instant::now();
+        let request_id = crate::harness::new_id();
+        let run_id = self.run_id();
+        let mut saw_first_chunk = false;
+        self.live(LiveEvent::Diagnostic(crate::diagnostics::DiagnosticEvent::ModelAttemptStarted {
+            run_id,
+            attempt,
+            request_id: request_id.clone(),
+        }));
         let mut stream = tokio::select! {
             biased;
-            _ = cancel.cancelled() => return StreamEnd::Cancelled(acc),
+            _ = cancel.cancelled() => {
+                self.live(LiveEvent::Diagnostic(crate::diagnostics::DiagnosticEvent::ModelAttemptEnded {
+                    run_id,
+                    request_id,
+                    duration_ms: req_started.elapsed().as_millis() as u64,
+                    state: crate::diagnostics::ActivityState::Cancelled,
+                    failure: None,
+                }));
+                return StreamEnd::Cancelled(acc);
+            }
             s = self.0.harness.llm_stream_with_candidates(
                 &self.0.session,
                 model,
@@ -2110,21 +2138,75 @@ impl Agent {
                 validate,
             ) => match s {
                 Ok(s) => s,
-                Err(e) => return StreamEnd::Failed(e),
+                Err(e) => {
+                    let state = if e.retryable() {
+                        crate::diagnostics::ActivityState::Retrying
+                    } else {
+                        crate::diagnostics::ActivityState::Failed
+                    };
+                    self.live(LiveEvent::Diagnostic(crate::diagnostics::DiagnosticEvent::ModelAttemptEnded {
+                        run_id,
+                        request_id,
+                        duration_ms: req_started.elapsed().as_millis() as u64,
+                        state,
+                        failure: Some(crate::FailureKind::from_llm(&e)),
+                    }));
+                    return StreamEnd::Failed(e);
+                }
             },
         };
         let mut last_loop_check_bytes = 0usize;
         loop {
             let next = tokio::select! {
                 biased;
-                _ = cancel.cancelled() => return StreamEnd::Cancelled(acc),
+                _ = cancel.cancelled() => {
+                    self.live(LiveEvent::Diagnostic(crate::diagnostics::DiagnosticEvent::ModelAttemptEnded {
+                        run_id,
+                        request_id,
+                        duration_ms: req_started.elapsed().as_millis() as u64,
+                        state: crate::diagnostics::ActivityState::Cancelled,
+                        failure: None,
+                    }));
+                    return StreamEnd::Cancelled(acc);
+                }
                 n = tokio::time::timeout(idle, stream.next()) => n,
             };
             match next {
-                Err(_) => return StreamEnd::Failed(LlmError::IdleTimeout),
+                Err(_) => {
+                    self.live(LiveEvent::Diagnostic(crate::diagnostics::DiagnosticEvent::ModelAttemptEnded {
+                        run_id,
+                        request_id,
+                        duration_ms: req_started.elapsed().as_millis() as u64,
+                        state: crate::diagnostics::ActivityState::Failed,
+                        failure: Some(crate::FailureKind::from_llm(&LlmError::IdleTimeout)),
+                    }));
+                    return StreamEnd::Failed(LlmError::IdleTimeout);
+                }
                 Ok(None) => break,
-                Ok(Some(Err(e))) => return StreamEnd::Failed(e),
+                Ok(Some(Err(e))) => {
+                    let state = if e.retryable() {
+                        crate::diagnostics::ActivityState::Retrying
+                    } else {
+                        crate::diagnostics::ActivityState::Failed
+                    };
+                    self.live(LiveEvent::Diagnostic(crate::diagnostics::DiagnosticEvent::ModelAttemptEnded {
+                        run_id,
+                        request_id,
+                        duration_ms: req_started.elapsed().as_millis() as u64,
+                        state,
+                        failure: Some(crate::FailureKind::from_llm(&e)),
+                    }));
+                    return StreamEnd::Failed(e);
+                }
                 Ok(Some(Ok(chunk))) => {
+                    if !saw_first_chunk {
+                        saw_first_chunk = true;
+                        self.live(LiveEvent::Diagnostic(crate::diagnostics::DiagnosticEvent::ModelFirstChunk {
+                            run_id,
+                            request_id: request_id.clone(),
+                            ttft_ms: req_started.elapsed().as_millis() as u64,
+                        }));
+                    }
                     let tokens = self.apply_chunk(&mut acc, chunk);
                     if tokens > 0.0
                         && let Some((tps, tokens)) = acc.meter.record(Instant::now(), tokens)
@@ -2137,12 +2219,26 @@ impl Agent {
                         if detect_repetition_loop(&acc.text).is_some()
                             || detect_repetition_loop(&acc.reasoning).is_some()
                         {
+                            self.live(LiveEvent::Diagnostic(crate::diagnostics::DiagnosticEvent::ModelAttemptEnded {
+                                run_id,
+                                request_id,
+                                duration_ms: req_started.elapsed().as_millis() as u64,
+                                state: crate::diagnostics::ActivityState::Failed,
+                                failure: None,
+                            }));
                             return StreamEnd::LoopDetected(acc);
                         }
                     }
                 }
             }
         }
+        self.live(LiveEvent::Diagnostic(crate::diagnostics::DiagnosticEvent::ModelAttemptEnded {
+            run_id,
+            request_id,
+            duration_ms: req_started.elapsed().as_millis() as u64,
+            state: crate::diagnostics::ActivityState::Done,
+            failure: None,
+        }));
         StreamEnd::Done(acc)
     }
 

@@ -227,6 +227,7 @@ impl Render for RightPanel {
             Some((_, TabKind::NetworkMonitor)) => {
                 workbench::network_monitor_view(&self.model, window, cx).into_any_element()
             }
+            Some((_, TabKind::HarnessMonitor)) => workbench::harness_monitor_view(&self.model, cx).into_any_element(),
             Some((_, TabKind::Deliverables)) => workbench::deliverables_view(&self.model, cx).into_any_element(),
         };
         let theme = cx.theme();

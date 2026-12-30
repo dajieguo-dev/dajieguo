@@ -76,6 +76,12 @@ pub enum FinishReason {
 mod driver;
 pub use driver::*;
 
+pub mod client;
+pub use client::{
+    CLIENT_VERSION, ClientApprovalDecision, ClientError, ClientErrorCode, ClientNotification, ClientRequest,
+    ClientResponse, ClientRunTarget, SessionSummary, WireRevision,
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;

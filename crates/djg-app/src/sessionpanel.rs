@@ -64,6 +64,18 @@ impl Render for SessionPanel {
         let model = self.model.clone();
 
         let is_work = m.is_work_mode();
+        let open_monitor = {
+            let model = self.model.clone();
+            Button::new("session-open-monitor")
+                .small()
+                .outline()
+                .icon(IconName::Activity)
+                .label(::djg_l10n::t!("运行监控"))
+                .on_click(move |_, _, cx| {
+                    model.update(cx, |m, cx| m.open_harness_monitor(None, cx));
+                })
+        };
+
         let review_turn = if is_work {
             let model = self.model.clone();
             Button::new("session-deliverables")
@@ -412,6 +424,7 @@ impl Render for SessionPanel {
                         .child(context)
                         .child(usage_block)
                         .child(review_turn)
+                        .child(open_monitor)
                         .children(todos)
                         .children(jobs_block)
                         .children(subs_block)

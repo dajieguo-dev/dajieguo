@@ -15,6 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 djg-l10n.workspace = true
+djg-protocol.workspace = true
 djg-core.workspace = true
 djg-plugins.workspace = true
 

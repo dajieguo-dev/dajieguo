@@ -14,6 +14,7 @@ mod composer;
 mod context_manager;
 mod cost_center;
 mod deliverables;
+mod harness_monitor;
 mod demo;
 mod diffview;
 mod editor;

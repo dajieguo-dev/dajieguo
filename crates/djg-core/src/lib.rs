@@ -9,10 +9,12 @@ pub mod compaction;
 pub mod comparison;
 pub mod context;
 pub mod control;
+pub mod diagnostics;
 pub mod error;
 pub mod event;
 pub mod failure;
 pub mod harness;
+pub mod harness_profile;
 pub mod hook;
 pub mod interaction;
 pub mod job;
@@ -52,6 +54,11 @@ pub use control::{
     ControlResult, InteractionGuard, PolicySource, RunAction, RunControl, RunOwner, RunSnapshot, RunTarget,
     revision_hash,
 };
+pub use diagnostics::{
+    ActivityKey, ActivityKind, ActivityState, DEFAULT_ACTIVITY_CAPACITY, DataSource, DiagnosticEvent,
+    DiagnosticTracker, MonitorActivity, MonitorPhase, RedactedActivity, RedactedDiagnosticSummary,
+    RunDiagnosticSnapshot, ToolWaitReason, WaitTarget, classify_phase,
+};
 pub use error::{Error, Result};
 pub use event::{
     AgentStatus, ApprovalOutcome, BusReceiver, EventKind, FinishReason, HarnessEvent, LiveEvent, NoticeLevel,
@@ -59,6 +66,9 @@ pub use event::{
 };
 pub use failure::FailureKind;
 pub use harness::{Harness, HarnessBuilder, MessageSearchHit, SessionPatch, new_id};
+pub use harness_profile::{
+    HARNESS_PROFILE_VERSION, HarnessProfile, MAX_PROFILE_PARALLEL_TOOLS, MAX_PROFILE_STEPS, ProfileError,
+};
 pub use hook::{Hook, PendingToolCall, ToolGate, TurnVerdict};
 pub use interaction::{
     AllowScope, Answers, ApprovalDecision, ApprovalRequest, PendingInteraction, QuestionItem, QuestionOption,

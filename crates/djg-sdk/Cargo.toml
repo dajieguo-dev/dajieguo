@@ -1,0 +1,24 @@
+[package]
+name = "djg-sdk"
+description = "大结果 Harness 的轻量 Rust SDK 入口"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+
+[dependencies]
+djg-core.workspace = true
+djg-protocol.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+async-stream.workspace = true
+async-trait.workspace = true
+serde_json.workspace = true

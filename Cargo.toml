@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/djg-protocol", "crates/djg-l10n", "crates/djg-core", "crates/djg-plugins", "crates/djg-computer", "crates/djg-computer-helper", "crates/djg-cli", "crates/djg-app", "benchmarks/strategy-bench"]
+members = ["crates/djg-protocol", "crates/djg-l10n", "crates/djg-core", "crates/djg-sdk", "crates/djg-plugins", "crates/djg-computer", "crates/djg-computer-helper", "crates/djg-cli", "crates/djg-app", "benchmarks/strategy-bench"]
 default-members = ["crates/djg-app", "crates/djg-cli", "crates/djg-computer-helper"]
 
 [workspace.package]

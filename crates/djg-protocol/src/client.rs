@@ -1,0 +1,279 @@
+//! 客户端协议（T08）：面向 stdio / 本机 IPC / TS / Python SDK 的请求、响应、通知与结构化错误。
+//!
+//! 修订号等 `u64` 大整数统一使用十进制字符串传输（[`WireRevision`]），
+//! 避免超出 JavaScript 安全整数范围（`2^53 - 1`）时丢精度。
+//! 默认消息与错误不包含凭据、完整配置或内部推理文本。
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::{FinishReason, ProtocolVersion};
+
+/// 客户端协议版本（独立于驱动协议版本演进）。
+pub const CLIENT_VERSION: ProtocolVersion = ProtocolVersion { major: 1, minor: 0 };
+
+/// 大整数修订号的 JSON 安全表示：在 JS/TS 中以十进制字符串无损往返。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WireRevision(pub u64);
+
+impl Serialize for WireRevision {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for WireRevision {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        s.parse::<u64>().map(WireRevision).map_err(serde::de::Error::custom)
+    }
+}
+
+/// 客户端请求的目标运行绑定。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientRunTarget {
+    pub root_session_id: String,
+    pub run_id: String,
+    pub expected_revision: WireRevision,
+}
+
+/// 审批决策。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientApprovalDecision {
+    AllowOnce,
+    Deny {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        feedback: Option<String>,
+    },
+}
+
+/// 客户端发起的请求。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "method", content = "params", rename_all = "snake_case")]
+pub enum ClientRequest {
+    Initialize {
+        protocol_version: ProtocolVersion,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_name: Option<String>,
+    },
+    SessionCreate {
+        workspace: String,
+    },
+    SessionList,
+    SessionResume {
+        session_id: String,
+    },
+    RunStart {
+        session_id: String,
+        text: String,
+    },
+    RunCancel {
+        target: ClientRunTarget,
+    },
+    RunPause {
+        target: ClientRunTarget,
+    },
+    RunResume {
+        target: ClientRunTarget,
+    },
+    ApprovalResolve {
+        interaction_id: String,
+        call_id: String,
+        root_session_id: String,
+        policy_revision: WireRevision,
+        decision: ClientApprovalDecision,
+    },
+    QuestionResolve {
+        interaction_id: String,
+        call_id: String,
+        root_session_id: String,
+        /// `None` 表示用户取消回答。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answers: Option<Vec<Vec<String>>>,
+    },
+    EventSubscribe {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_seq: Option<WireRevision>,
+    },
+}
+
+/// 结构化错误码（中英文环境下机器字段保持一致）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientErrorCode {
+    InvalidRequest,
+    UnsupportedVersion,
+    NotFound,
+    StaleRevision,
+    ReadOnly,
+    Unauthorized,
+    NotSupported,
+    Internal,
+}
+
+/// 结构化错误载荷（禁止包含凭据、完整配置或内部推理）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientError {
+    pub code: ClientErrorCode,
+    pub message: String,
+}
+
+/// 客户端请求响应。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClientResponse {
+    Initialized {
+        protocol_version: ProtocolVersion,
+        capabilities: Vec<String>,
+    },
+    Session {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+    Sessions {
+        sessions: Vec<SessionSummary>,
+    },
+    RunAccepted {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
+    },
+    Control {
+        result: String,
+    },
+    Subscribed {
+        session_id: String,
+        watermark_seq: WireRevision,
+    },
+    Ok,
+    Error {
+        error: ClientError,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSummary {
+    pub session_id: String,
+    pub title: String,
+    pub last_seq: WireRevision,
+}
+
+/// 服务端推送的客户端事件通知。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum ClientNotification {
+    /// 已落盘的会话事件投影。
+    CommittedEvent {
+        session_id: String,
+        seq: WireRevision,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
+        kind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        payload: Option<Value>,
+    },
+    /// 瞬态流式文本增量（与已提交记录分开传递）。
+    LiveTextDelta { session_id: String, delta: String },
+    /// 重试时清空当前步骤临时流式内容。
+    LiveReset { session_id: String },
+    /// 需要用户审批的工具调用。
+    ApprovalRequested {
+        interaction_id: String,
+        session_id: String,
+        root_session_id: String,
+        call_id: String,
+        tool: String,
+        policy_revision: WireRevision,
+    },
+    /// 需要用户回答的问题。
+    QuestionRequested { interaction_id: String, session_id: String, root_session_id: String, call_id: String },
+    /// 运行终态。
+    RunFinished {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        finish_reason: Option<FinishReason>,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn wire_revision_roundtrips_above_js_safe_integer() {
+        let big = (1_u64 << 53) + 12345;
+        let max = u64::MAX;
+        for v in [0, 42, big, max] {
+            let encoded = serde_json::to_value(WireRevision(v)).unwrap();
+            assert_eq!(encoded, json!(v.to_string()), "must encode as decimal string for JS safety");
+            let decoded: WireRevision = serde_json::from_value(encoded).unwrap();
+            assert_eq!(decoded.0, v);
+        }
+    }
+
+    #[test]
+    fn client_requests_and_responses_roundtrip_without_sensitive_fields() {
+        let big_rev = WireRevision((1_u64 << 54) + 7);
+        let samples = vec![
+            ClientRequest::Initialize { protocol_version: CLIENT_VERSION, client_name: Some("test-ui".into()) },
+            ClientRequest::SessionCreate { workspace: "/tmp/ws".into() },
+            ClientRequest::SessionList,
+            ClientRequest::SessionResume { session_id: "s1".into() },
+            ClientRequest::RunStart { session_id: "s1".into(), text: "fix bug".into() },
+            ClientRequest::RunCancel {
+                target: ClientRunTarget {
+                    root_session_id: "s1".into(),
+                    run_id: "r1".into(),
+                    expected_revision: big_rev,
+                },
+            },
+            ClientRequest::ApprovalResolve {
+                interaction_id: "i1".into(),
+                call_id: "c1".into(),
+                root_session_id: "s1".into(),
+                policy_revision: big_rev,
+                decision: ClientApprovalDecision::AllowOnce,
+            },
+            ClientRequest::QuestionResolve {
+                interaction_id: "q1".into(),
+                call_id: "c2".into(),
+                root_session_id: "s1".into(),
+                answers: None,
+            },
+            ClientRequest::EventSubscribe { session_id: "s1".into(), after_seq: Some(big_rev) },
+        ];
+        for req in samples {
+            let wire = serde_json::to_value(&req).unwrap();
+            let text = wire.to_string();
+            for forbidden in ["api_key", "secret", "reasoning", "password"] {
+                assert!(!text.contains(forbidden), "unexpected sensitive key {forbidden} in {text}");
+            }
+            let back: ClientRequest = serde_json::from_value(wire).unwrap();
+            assert_eq!(back, req);
+        }
+
+        let err_resp = ClientResponse::Error {
+            error: ClientError { code: ClientErrorCode::StaleRevision, message: "revision changed".into() },
+        };
+        let wire = serde_json::to_value(&err_resp).unwrap();
+        assert_eq!(serde_json::from_value::<ClientResponse>(wire).unwrap(), err_resp);
+
+        let notif = ClientNotification::ApprovalRequested {
+            interaction_id: "i1".into(),
+            session_id: "child".into(),
+            root_session_id: "root".into(),
+            call_id: "c1".into(),
+            tool: "edit".into(),
+            policy_revision: big_rev,
+        };
+        let wire = serde_json::to_value(&notif).unwrap();
+        assert_eq!(serde_json::from_value::<ClientNotification>(wire).unwrap(), notif);
+    }
+}

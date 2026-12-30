@@ -1464,6 +1464,23 @@ impl TaskCenter {
         let digest = self.digest.as_ref().filter(|d| Some(&d.root) == row.root.as_ref() && Some(d.run) == row.run_id);
         let cost = row.run_id.and_then(|r| self.costs.by_run.get(&r.to_string()));
 
+        let monitor_btn = row.root.as_ref().map(|root_id| {
+            let model = model.clone();
+            let pin = crate::harness_monitor::MonitorPin {
+                root_session_id: root_id.clone(),
+                run_id: row.run_id,
+            };
+            Button::new("task-drawer-monitor")
+                .xsmall()
+                .outline()
+                .icon(IconName::Activity)
+                .label(::djg_l10n::t!("运行监控"))
+                .on_click(move |_, _, cx| {
+                    let pin = pin.clone();
+                    model.update(cx, |m, cx| m.open_harness_monitor(Some(pin), cx));
+                })
+        });
+
         let head = h_flex()
             .gap_2()
             .items_start()
@@ -1481,6 +1498,7 @@ impl TaskCenter {
                     .child(div().text_base().font_semibold().child(row.title.clone()))
                     .child(note(project_line(&row.project, &row.workspace), cx)),
             )
+            .children(monitor_btn)
             .child(kit::icon_button("task-drawer-close", IconName::X, ::djg_l10n::t!("关闭"), close));
 
         // 这一次运行现在允许的控制（暂停、继续、停止……）：窄窗里抽屉盖住了列表，不然得先关掉抽屉才能停

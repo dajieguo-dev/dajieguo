@@ -618,6 +618,7 @@ impl Transcript {
             LiveEvent::JobsChanged | LiveEvent::RunControlChanged => {
                 self.jobs_rev += 1;
             }
+            LiveEvent::Diagnostic(_) => {}
         }
     }
 

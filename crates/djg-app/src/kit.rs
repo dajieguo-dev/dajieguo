@@ -593,6 +593,7 @@ pub fn tab_icon(kind: &TabKind) -> IconName {
         TabKind::SideQuestion(_) => IconName::MessageSquarePlus,
         TabKind::CostCenter => IconName::Gauge,
         TabKind::NetworkMonitor => IconName::Server,
+        TabKind::HarnessMonitor => IconName::Activity,
         TabKind::Deliverables => IconName::FileCheck,
         TabKind::Attachment(target) => file_icon(std::path::Path::new(&target.name)),
     }

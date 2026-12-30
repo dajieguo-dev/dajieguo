@@ -23,12 +23,25 @@ impl Agent {
         let limit = settings.max_parallel_tools.max(1);
         let strategy = settings.tool_dispatch_strategy;
         let mut jobs = JoinSet::new();
-        let mut ready = BTreeMap::new();
+        let mut ready: BTreeMap<usize, (Completed, Instant)> = BTreeMap::new();
         let (mut next, mut commit) = (0, 0);
         let mut stopping = false;
         while commit < calls.len() {
-            while let Some(done) = ready.remove(&commit) {
+            while let Some((done, executed_at)) = ready.remove(&commit) {
+                let wait_commit_ms = executed_at.elapsed().as_millis() as u64;
+                let total_ms = done.started.elapsed().as_millis() as u64;
+                let call_id = done.call.id.clone();
+                let tool_name = done.call.name.clone();
+                let failed = done.out.is_error;
                 self.commit_call(done, cancel).await;
+                self.live(LiveEvent::Diagnostic(crate::diagnostics::DiagnosticEvent::ToolCommitted {
+                    run_id: self.run_id(),
+                    call_id,
+                    tool: tool_name,
+                    wait_commit_ms,
+                    total_ms,
+                    failed,
+                }));
                 commit += 1;
             }
             if commit == calls.len() {
@@ -78,27 +91,81 @@ impl Agent {
                     let index = next;
                     let call = calls[index].clone();
                     let definition = ts.definition(&call.name).cloned();
+                    self.live(LiveEvent::Diagnostic(crate::diagnostics::DiagnosticEvent::ToolDispatched {
+                        run_id: self.run_id(),
+                        call_id: call.id.clone(),
+                        tool: call.name.clone(),
+                        batch_index: index,
+                    }));
                     if command == Command::Prepare {
                         // 先按模型顺序完成审批。已派发的工具在等待审批期间仍能运行。
                         let body = self.prepare_call(call, cancel, definition).await;
-                        jobs.spawn(async move { (index, body.await) });
+                        jobs.spawn(async move { (index, body.await, Instant::now()) });
                     } else {
                         let agent = self.clone();
                         let token = cancel.clone();
-                        jobs.spawn(async move { (index, agent.prepare_call(call, &token, definition).await.await) });
+                        jobs.spawn(async move {
+                            let done = agent.prepare_call(call, &token, definition).await.await;
+                            (index, done, Instant::now())
+                        });
                     }
                     next += 1;
                 }
                 _ if !jobs.is_empty() => {
+                    if matches!(signal, Signal::Barrier) && next < calls.len() {
+                        self.live(LiveEvent::Diagnostic(crate::diagnostics::DiagnosticEvent::ToolWaiting {
+                            run_id: self.run_id(),
+                            call_id: calls[next].id.clone(),
+                            tool: calls[next].name.clone(),
+                            reason: crate::diagnostics::ToolWaitReason::ExclusiveBarrier,
+                        }));
+                    } else if matches!(signal, Signal::Saturated) && next < calls.len() {
+                        self.live(LiveEvent::Diagnostic(crate::diagnostics::DiagnosticEvent::ToolWaiting {
+                            run_id: self.run_id(),
+                            call_id: calls[next].id.clone(),
+                            tool: calls[next].name.clone(),
+                            reason: crate::diagnostics::ToolWaitReason::ConcurrencyLimit,
+                        }));
+                    }
                     while let Some(result) = jobs.join_next().await {
-                        let (index, done) = result.expect("tool worker failed");
-                        ready.insert(index, done);
+                        let (index, done, executed_at) = result.expect("tool worker failed");
+                        self.live(LiveEvent::Diagnostic(crate::diagnostics::DiagnosticEvent::ToolExecuted {
+                            run_id: self.run_id(),
+                            call_id: done.call.id.clone(),
+                            tool: done.call.name.clone(),
+                            exec_ms: executed_at.duration_since(done.started).as_millis() as u64,
+                            failed: done.out.is_error,
+                        }));
+                        if index > commit {
+                            self.live(LiveEvent::Diagnostic(crate::diagnostics::DiagnosticEvent::ToolWaiting {
+                                run_id: self.run_id(),
+                                call_id: done.call.id.clone(),
+                                tool: done.call.name.clone(),
+                                reason: crate::diagnostics::ToolWaitReason::OrderCommit {
+                                    blocker_call_id: calls[commit].id.clone(),
+                                },
+                            }));
+                        }
+                        ready.insert(index, (done, executed_at));
                         if command == Command::WaitAny || (command == Command::WaitHead && index == commit) {
                             break;
                         }
                         // 屏障排空时可逐项提交，避免等待后序长任务才让用户看到结果。
-                        while let Some(done) = ready.remove(&commit) {
+                        while let Some((done, executed_at)) = ready.remove(&commit) {
+                            let wait_commit_ms = executed_at.elapsed().as_millis() as u64;
+                            let total_ms = done.started.elapsed().as_millis() as u64;
+                            let call_id = done.call.id.clone();
+                            let tool_name = done.call.name.clone();
+                            let failed = done.out.is_error;
                             self.commit_call(done, cancel).await;
+                            self.live(LiveEvent::Diagnostic(crate::diagnostics::DiagnosticEvent::ToolCommitted {
+                                run_id: self.run_id(),
+                                call_id,
+                                tool: tool_name,
+                                wait_commit_ms,
+                                total_ms,
+                                failed,
+                            }));
                             commit += 1;
                         }
                     }

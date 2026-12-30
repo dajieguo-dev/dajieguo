@@ -321,6 +321,10 @@ pub struct Model {
     pub pending_browser_urls: std::collections::HashMap<u64, String>,
     /// 打开新附件标签时带入的内容（建好 `AttachmentView` 后取走）。
     pub pending_attachments: HashMap<AttachmentTarget, AttachmentContent>,
+    /// 运行监控面板的固定目标；为空时跟随当前选中的会话。
+    pub harness_monitor_pin: Option<crate::harness_monitor::MonitorPin>,
+    /// 各会话的有界诊断追踪器（独立于聊天视图可见性，不复制逐 Token 正文）。
+    pub diagnostics: HashMap<String, djg_core::DiagnosticTracker>,
     /// 工作目录探测代次：切换项目时丢弃旧项目的慢探测结果。
     worktree_probe_gen: u64,
     /// 工作目录未提交改动计数代次：连续开关时丢弃过期结果。
@@ -448,6 +452,8 @@ impl Model {
             next_browser_id: 1,
             pending_browser_urls: std::collections::HashMap::new(),
             pending_attachments: HashMap::new(),
+            harness_monitor_pin: None,
+            diagnostics: HashMap::new(),
             worktree_probe_gen: 0,
             worktree_pending_gen: 0,
             warned_instructions: HashSet::new(),
@@ -881,6 +887,14 @@ impl Model {
         for event in batch {
             match event {
                 HarnessEvent::Session { session_id, event } => {
+                    let tracker = self.diagnostics.entry(session_id.clone()).or_insert_with(|| {
+                        djg_core::DiagnosticTracker::new(
+                            session_id.clone(),
+                            event.run_id,
+                            djg_core::DEFAULT_ACTIVITY_CAPACITY,
+                        )
+                    });
+                    tracker.apply_session_event(&session_id, &event);
                     if let Some(view) = self.views.get_mut(&session_id)
                         && event.seq > view.last_seq
                     {
@@ -903,6 +917,21 @@ impl Model {
                             | LiveEvent::ToolProgress { .. }
                             | LiveEvent::Throughput { .. }
                     );
+                    if !is_stream_delta {
+                        let diag_root = match &event {
+                            LiveEvent::ApprovalRequested(r) => r.root_session_id.clone(),
+                            LiveEvent::QuestionRequested(q) => q.root_session_id.clone(),
+                            _ => session_id.clone(),
+                        };
+                        let tracker = self.diagnostics.entry(diag_root.clone()).or_insert_with(|| {
+                            djg_core::DiagnosticTracker::new(
+                                diag_root,
+                                None,
+                                djg_core::DEFAULT_ACTIVITY_CAPACITY,
+                            )
+                        });
+                        tracker.apply_live_event(&session_id, None, &event);
+                    }
                     // 不可见会话的增量没有对应的卡片。状态、审批、任务等全局变化仍需刷新。
                     if is_stream_delta && !self.views.contains_key(&session_id) {
                         continue;
@@ -1407,6 +1436,16 @@ impl Model {
         self.tabs_changed(before, cx);
     }
 
+    /// 打开「运行监控」标签。`pin` 为 `Some` 时固定到指定运行；为 `None` 时跟随当前会话。
+    pub fn open_harness_monitor(
+        &mut self,
+        pin: Option<crate::harness_monitor::MonitorPin>,
+        cx: &mut Context<Self>,
+    ) {
+        self.harness_monitor_pin = pin;
+        self.open_page(TabKind::HarnessMonitor, cx);
+    }
+
     /// 打开文件。`preview` 为真是预览标签（下一次预览会替换它）。
     /// 预览是点一下文件树的结果，焦点留在文件树上；正式打开（双击、新建……）才把光标交给编辑器。
     pub fn open_file(&mut self, path: PathBuf, preview: bool, cx: &mut Context<Self>) {
@@ -1616,6 +1655,7 @@ impl Model {
                 }
             }
             TabKind::NetworkMonitor => ::djg_l10n::t!("透明监控").into(),
+            TabKind::HarnessMonitor => ::djg_l10n::t!("运行监控").into(),
             TabKind::Deliverables => ::djg_l10n::t!("本次文件").into(),
             TabKind::Attachment(target) => target.name.clone().into(),
         }
@@ -1651,6 +1691,7 @@ impl Model {
                 TabKind::File(path) => ("file", path.display().to_string()),
                 TabKind::CostCenter => ("cost_center", String::new()),
                 TabKind::NetworkMonitor => ("network_monitor", String::new()),
+                TabKind::HarnessMonitor => ("harness_monitor", String::new()),
                 TabKind::Deliverables => ("deliverables", String::new()),
                 // Diff 看的是某一刻的改动，终端是活的进程，内置浏览器是活的页面，旁白提问与附件预览都是临时标签，都不跟着重启
                 TabKind::Diff(_)
@@ -3233,6 +3274,7 @@ fn restore_layout(ui: &UiSettings, alive: impl Fn(&str) -> bool) -> (Option<Stri
             "git" => TabKind::Git,
             "cost_center" => TabKind::CostCenter,
             "network_monitor" => TabKind::NetworkMonitor,
+            "harness_monitor" => TabKind::HarnessMonitor,
             "deliverables" => TabKind::Deliverables,
             "file" if Path::new(&state.target).is_file() => TabKind::File(PathBuf::from(&state.target)),
             _ => continue,
