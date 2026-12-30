@@ -15,6 +15,7 @@ use djg_plugins::{App, KeySource};
 
 mod account_cli;
 mod demo;
+mod plugins;
 mod workspace;
 
 /// 命令行帮助里的一句话，说当前语言。
@@ -33,8 +34,11 @@ struct Cli {
 enum Cmd {
     #[command(about=::djg_l10n::t!("管理多目录工作区和独立的 workspace.md 记忆"))]
     Workspace(workspace::WorkspaceArgs),
-    #[command(about = ::djg_l10n::t!("按安装顺序列出默认插件，不启动模型或外部服务"))]
-    Plugins,
+    #[command(about = ::djg_l10n::t!("查看主版本插件安装顺序或管理社区插件"))]
+    Plugins {
+        #[command(subcommand)]
+        action: Option<plugins::Command>,
+    },
     #[command(about = ::djg_l10n::t!("离线体验拒绝、批准和恢复文件，无需密钥"))]
     Demo,
     #[command(about = ::djg_l10n::t!("输出可分享的 JSON 诊断摘要，省略路径、服务地址和密钥"))]
@@ -238,11 +242,8 @@ fn main() -> Result<()> {
     if let Cmd::Workspace(args) = cli.cmd {
         return workspace::run(args);
     }
-    if matches!(cli.cmd, Cmd::Plugins) {
-        for id in djg_plugins::default_plugins().order()? {
-            println!("{id}");
-        }
-        return Ok(());
+    if let Cmd::Plugins { action } = cli.cmd {
+        return plugins::run(action);
     }
     // 诊断不启动主程序，避免触发已配置的 MCP 服务及日志清理。
     if matches!(cli.cmd, Cmd::Doctor) {
@@ -276,7 +277,7 @@ fn main() -> Result<()> {
     let computer = app.computer.clone();
     let outcome = rt.block_on(async move {
         match cli.cmd {
-            Cmd::Demo | Cmd::Doctor | Cmd::Plugins | Cmd::Workspace(_) => unreachable!("handled before boot"),
+            Cmd::Demo | Cmd::Doctor | Cmd::Plugins { .. } | Cmd::Workspace(_) => unreachable!("handled before boot"),
             Cmd::Run(args) => run(app, args).await,
             Cmd::Exec(args) => exec(app, args).await,
             Cmd::Sessions => sessions(&app).map(|()| 0),

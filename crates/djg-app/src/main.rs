@@ -97,6 +97,9 @@ fn main() {
             .expect("failed to create the async runtime"),
     ));
     let core = djg_plugins::boot(runtime.handle().clone());
+    if let Some(center) = &core.community {
+        runtime.spawn(djg_plugins::community::Center::monitor(std::sync::Arc::downgrade(center)));
+    }
     core.sync.start();
     if core.config.get().network.disable_background_requests {
         log::info!("已开启「禁止后台自动联网」，跳过启动时的价格库自动刷新");

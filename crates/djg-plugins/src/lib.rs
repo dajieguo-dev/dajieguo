@@ -7,6 +7,7 @@ pub mod auditlog;
 pub mod billing;
 pub mod boot;
 pub mod browser;
+pub mod community;
 pub mod config;
 pub mod credentials;
 pub mod demo;

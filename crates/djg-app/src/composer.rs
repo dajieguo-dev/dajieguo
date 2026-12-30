@@ -1580,6 +1580,52 @@ fn tool_mode_picker(model: &Entity<Model>, current: djg_core::ToolMode, compact:
                     .on_click(move |_, _, cx| model.update(cx, |m, cx| m.set_tool_mode(mode, cx))),
             );
         }
+        // 已安装的工作流可以直接切换；新插件先去中心审阅。
+        if let Some(center) = model.read(cx).core.community.clone() {
+            use djg_plugins::community::{Action, Kind};
+            let state = center.snapshot();
+            menu = menu.separator();
+            let installed = state.installed.iter().filter(|i| i.package.kind == Kind::Harness);
+            let active = state.active();
+            let builtin = installed.clone().next().map(|_| {
+                (::djg_l10n::t!("主版本"), active.is_none(), Action::Disable, active.map_or("", |p| p.id.as_str()))
+            });
+            for (name, checked, action, id) in builtin
+                .into_iter()
+                .chain(installed.map(|i| (i.package.name.as_str(), i.enabled, Action::Enable, i.package.id.as_str())))
+            {
+                let center = center.clone();
+                let id = id.to_owned();
+                let shown = state.clone();
+                let model = model.clone();
+                let label = ::djg_l10n::t!("本机工作流 · {}", name);
+                menu = menu.item(PopupMenuItem::new(label).checked(checked).on_click(move |_, window, cx| {
+                    if checked {
+                        return;
+                    }
+                    let handle = window.window_handle();
+                    let (center, shown, id, model) = (center.clone(), shown.clone(), id.clone(), model.clone());
+                    cx.spawn(async move |cx| {
+                        let result =
+                            cx.background_executor().spawn(async move { center.apply(&shown, action, &id) }).await;
+                        let _ = handle.update(cx, |_, window, cx| match result {
+                            Ok(()) => {
+                                model.update(cx, |m, cx| m.config_changed(cx));
+                                kit::ok(window, cx, ::djg_l10n::t!("已保存，从下一轮开始生效。"));
+                            }
+                            Err(e) => kit::fail(window, cx, e),
+                        });
+                    })
+                    .detach();
+                }));
+            }
+            let model = model.clone();
+            menu = menu.item(PopupMenuItem::new(::djg_l10n::t!("插件中心")).icon(IconName::Blocks).on_click(
+                move |_, _, cx| {
+                    model.update(cx, |m, cx| m.show_settings_tab(crate::settings::SettingsTab::Community, cx))
+                },
+            ));
+        }
         menu
     })
 }

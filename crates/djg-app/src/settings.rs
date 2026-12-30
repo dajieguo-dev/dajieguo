@@ -38,6 +38,7 @@ use crate::theme::{self, Appearance, Tone};
 use crate::updates;
 
 mod account;
+mod community;
 mod mcp;
 mod mcp_form;
 mod pricing;
@@ -59,6 +60,7 @@ pub enum SettingsTab {
     Computer,
     Schedules,
     Agent,
+    Community,
     Skills,
     Mcp,
     NetworkMonitor,
@@ -68,7 +70,7 @@ pub enum SettingsTab {
 }
 
 impl SettingsTab {
-    const ALL: [SettingsTab; 13] = [
+    const ALL: [SettingsTab; 14] = [
         SettingsTab::Models,
         SettingsTab::Pricing,
         SettingsTab::General,
@@ -76,6 +78,7 @@ impl SettingsTab {
         SettingsTab::Computer,
         SettingsTab::Schedules,
         SettingsTab::Agent,
+        SettingsTab::Community,
         SettingsTab::Skills,
         SettingsTab::Mcp,
         SettingsTab::NetworkMonitor,
@@ -93,6 +96,7 @@ impl SettingsTab {
             SettingsTab::Computer => ::djg_l10n::t!("电脑操作"),
             SettingsTab::Schedules => ::djg_l10n::t!("定时任务"),
             SettingsTab::Agent => "Agent",
+            SettingsTab::Community => ::djg_l10n::t!("插件中心"),
             SettingsTab::Skills => ::djg_l10n::t!("技能"),
             SettingsTab::Mcp => "MCP",
             SettingsTab::NetworkMonitor => ::djg_l10n::t!("透明监控"),
@@ -111,6 +115,7 @@ impl SettingsTab {
             SettingsTab::Computer => IconName::MousePointerClick,
             SettingsTab::Schedules => IconName::Clock,
             SettingsTab::Agent => IconName::Bot,
+            SettingsTab::Community => IconName::Blocks,
             SettingsTab::Skills => IconName::Package,
             SettingsTab::Mcp => IconName::Plug,
             SettingsTab::NetworkMonitor => IconName::Server,
@@ -188,12 +193,14 @@ pub struct SettingsView {
     storage: storage::StoragePanel,
     pricing: pricing::PricingPanel,
     skills: skills::SkillsPanel,
+    community: community::Panel,
     mcp: mcp::McpPanel,
     netmon: Option<Entity<NetworkMonitor>>,
     account: account::AccountPanel,
     _sync_watch: Task<()>,
     /// MCP 服务的连接状态一变就重画（连上了、断了、工具清单更新了）。
     _mcp_watch: Task<()>,
+    _community_watch: Option<Task<()>>,
     _subs: Vec<Subscription>,
 }
 
@@ -244,6 +251,16 @@ impl SettingsView {
             }),
         ];
         let mcp_watch = mcp::watch(&model, cx);
+        let community_watch = model.read(cx).core.community.as_ref().map(|center| center.subscribe());
+        let community_watch = community_watch.map(|mut changes| {
+            cx.spawn(async move |this, cx| {
+                while changes.changed().await.is_ok() {
+                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            })
+        });
         let sync_watch = account::watch(&model, cx);
         let initial_account_url = model.read(cx).core.sync.custom_server_url();
         let mut view = Self {
@@ -265,11 +282,13 @@ impl SettingsView {
             storage: Default::default(),
             pricing: pricing::PricingPanel::new(window, cx),
             skills: skills::SkillsPanel::new(window, cx),
+            community: Default::default(),
             mcp: Default::default(),
             netmon: None,
             account: account::AccountPanel::new(initial_account_url.as_deref(), window, cx),
             _sync_watch: sync_watch,
             _mcp_watch: mcp_watch,
+            _community_watch: community_watch,
             _subs: subs,
         };
         view.refresh_detected_keys(cx);
@@ -2890,6 +2909,7 @@ impl Render for SettingsView {
             SettingsTab::Computer => self.computer_tab(cx),
             SettingsTab::Schedules => schedules::tab(&self.model, cx),
             SettingsTab::Agent => self.agent_tab(cx),
+            SettingsTab::Community => self.community_tab(cx),
             SettingsTab::Skills => self.skills_tab(cx),
             SettingsTab::Mcp => self.mcp_tab(cx),
             SettingsTab::NetworkMonitor => self.netmon.as_ref().unwrap().clone().into_any_element(),
@@ -2906,6 +2926,8 @@ impl Render for SettingsView {
             .relative()
             .child(
                 v_flex()
+                    .id("settings-navigation")
+                    .overflow_y_scroll()
                     .w(px(210.))
                     .h_full()
                     .flex_shrink_0()
@@ -2921,6 +2943,7 @@ impl Render for SettingsView {
                         let this = this.clone();
                         h_flex()
                             .id(("settings-tab", t as usize))
+                            .flex_shrink_0()
                             .gap_2()
                             .px_2p5()
                             .py_2()

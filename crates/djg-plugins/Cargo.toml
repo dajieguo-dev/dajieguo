@@ -30,6 +30,7 @@ serde_json.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 uuid.workspace = true
+wasmi = { version = "2.0.6", default-features = false, features = ["stable", "std", "validate", "portable-dispatch"] }
 
 # 端到端加密同步：Argon2id 派生密钥与 XChaCha20-Poly1305 信封加密
 argon2 = "0.5"

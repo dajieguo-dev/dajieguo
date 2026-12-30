@@ -383,6 +383,7 @@ struct StepMsgCache {
 #[derive(Default)]
 struct TurnState {
     steps: u32,
+    workflow: Option<Box<dyn crate::plugin::WorkflowTurn>>,
     last_failure: Option<String>,
     failures: u32,
     last_read: Option<(String, Vec<String>)>,
@@ -1093,7 +1094,10 @@ impl Agent {
             .role
             .and_then(|role| role.max_steps)
             .map_or(settings.max_steps, |steps| steps.min(settings.max_steps));
-        let mut ts = TurnState::default();
+        let mut ts = TurnState {
+            workflow: self.0.harness.workflow().map(|workflow| workflow.begin(&self.0.session.meta())),
+            ..TurnState::default()
+        };
         let mut interrupted = false;
         let mut failure = None;
         loop {
@@ -1777,6 +1781,15 @@ impl Agent {
                 .get(&c.name)
                 .is_some_and(|tool| matches!(tool.kind(), ToolKind::Read | ToolKind::Search | ToolKind::Fetch))
         });
+        let edits: Vec<_> = if ts.workflow.is_some() {
+            tool_calls
+                .iter()
+                .filter(|c| h.tools().get(&c.name).is_some_and(|t| t.kind() == ToolKind::Edit))
+                .map(|c| c.id.clone())
+                .collect()
+        } else {
+            vec![]
+        };
         self.execute_calls(tool_calls, cancel).await;
         if cancel.is_cancelled() {
             return StepOutcome::Interrupted;
@@ -1810,7 +1823,23 @@ impl Agent {
             );
             return StepOutcome::Failed(crate::FailureKind::Loop);
         }
-        if session.last_batch_failed(count) {
+        let failed = session.last_batch_failed(count);
+        if let Some(workflow) = &ts.workflow {
+            let edited = !edits.is_empty()
+                && session.with_events(|events| {
+                    events
+                        .iter()
+                        .rev()
+                        .filter_map(|e| match &e.kind {
+                            EventKind::ToolResult { call_id, is_error, .. } => Some((call_id, is_error)),
+                            _ => None,
+                        })
+                        .take(count)
+                        .any(|(id, error)| !error && edits.contains(id))
+                });
+            workflow.after_tools(failed, ts.unchanged_reads > 1, edited);
+        }
+        if failed {
             if ts.last_failure.as_ref() != Some(&fingerprint) {
                 ts.failures = 0;
             }
@@ -1991,7 +2020,7 @@ impl Agent {
 
     async fn execute_calls(&self, calls: Vec<ToolCall>, cancel: &CancellationToken) {
         let h = &self.0.harness;
-        let max_par = h.settings().max_parallel_tools.max(1);
+        let max_par = h.settings_for(&self.0.session.meta()).max_parallel_tools.max(1);
         let safe: Vec<bool> =
             calls.iter().map(|c| h.tools().get(&c.name).map(|t| t.concurrency_safe()).unwrap_or(false)).collect();
         let mut i = 0;

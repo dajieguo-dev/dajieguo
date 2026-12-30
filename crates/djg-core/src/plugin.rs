@@ -1,5 +1,22 @@
-//! 启动期插件。先验证依赖图，再按稳定顺序移交构建器。运行时不查全局容器。
+//! 启动时验证插件依赖图并按稳定顺序组装。运行中的工作流按回合取得快照。
 use crate::{Error, HarnessBuilder, Result};
+
+/// 运行时插件在回合边界取得快照。即便任务取消或超时，丢弃守卫也必须释放快照。
+pub trait Workflow: Send + Sync {
+    fn begin(&self, meta: &crate::SessionMeta) -> Box<dyn WorkflowTurn>;
+    fn limits(&self, meta: &crate::SessionMeta) -> WorkflowLimits;
+}
+
+pub trait WorkflowTurn: Send + Sync {
+    /// 只提供状态，避免把私有正文和工具参数传给插件。
+    fn after_tools(&self, failed: bool, repeated_read: bool, edited: bool);
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct WorkflowLimits {
+    pub parallel: Option<usize>,
+    pub output_chars: Option<usize>,
+}
 
 type Install<C> = Box<dyn FnOnce(HarnessBuilder, &mut C) -> Result<HarnessBuilder> + Send>;
 
@@ -38,7 +55,11 @@ impl<C> Default for PluginSet<C> {
 impl<C> PluginSet<C> {
     pub fn add(&mut self, plugin: Plugin<C>) -> Result<()> {
         let id = plugin.id;
-        if id.trim().is_empty() || id.trim() != id || self.entries.iter().any(|p| p.id == id) {
+        if id.trim().is_empty()
+            || id.trim() != id
+            || id.contains(char::is_control)
+            || self.entries.iter().any(|p| p.id == id)
+        {
             return Err(Error::msg(::djg_l10n::t!("插件名称无效或重复：{}", id)));
         }
         self.entries.push(plugin);
@@ -126,6 +147,7 @@ mod tests {
         set.add(marker("base")).unwrap();
         set.add(marker("late")).unwrap();
         assert!(set.add(marker("base")).is_err());
+        assert!(set.add(marker("bad\nid")).is_err());
         assert!(set.replace(marker("unknown")).is_err());
         assert!(set.remove("typo").is_err());
         set.replace(Plugin::new("base", |b, v: &mut Vec<_>| {

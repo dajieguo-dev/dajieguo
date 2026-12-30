@@ -1,15 +1,16 @@
 # 大结果插件开发指南
 
-适用于大结果 0.23.0 源码。先确定扩展要在哪里运行，再选仓库。下文假设各仓库位于同一父目录，互为独立的 Git 仓库。
+适用于包含插件中心的 main 分支源码。先确定扩展要在哪里运行，再选仓库。下文假设各仓库位于同一父目录，互为独立的 Git 仓库。
 
 | 要做的事 | 提交位置 | 用户怎样启用 |
 | --- | --- | --- |
 | 随主版本发布的模型协议、工具组、存储等 | `dajieguo/crates/djg-plugins` | 桌面与 CLI 共用 `default_plugins()` |
+| 可热更新的工作流、提示、工具限制 | [dajieguo-plugins](https://github.com/dajieguo-dev/dajieguo-plugins) | 设置 → 插件中心，按 ID 选用 Rust 编译的 Wasm |
 | 自定义工具、模型适配器、提示片段、权限限制等 Rust 实现 | [dajieguo-plugins](https://github.com/dajieguo-dev/dajieguo-plugins) | 宿主选择 Cargo feature，编译后在启动时组装 |
-| 独立进程或 HTTP 服务提供工具 | `dajieguo-mcp` | 设置 → MCP，选择开放项目并确认服务 |
-| 可复用的操作步骤和参考材料 | `dajieguo-skills` | 安装选中的 `SKILL.md` 目录，在设置 → 技能管理 |
+| 独立进程或 HTTP 服务提供工具 | [dajieguo-mcp](https://github.com/dajieguo-dev/dajieguo-mcp) | 设置 → MCP，选择开放项目并确认服务 |
+| 可复用的操作步骤和参考材料 | [dajieguo-skills](https://github.com/dajieguo-dev/dajieguo-skills) | 安装选中的 `SKILL.md` 目录，在设置 → 技能管理 |
 
-给已安装的桌面应用增加一个外部工具，优先选 MCP。只需要教模型怎样完成一项任务，选技能。需要访问引擎接口，才引入进程内 Rust 代码。当前没有 Rust 动态库扫描、热加载或通用的桌面 UI 插槽。把社区仓库放在旁边不会改变官方发行版。
+给已安装的桌面应用增加一个外部工具，优先选 MCP。只需要教模型怎样完成一项任务，选技能。需要访问引擎接口，才引入进程内 Rust 代码。工作流使用下述 Wasm 接口热加载。宿主不扫描原生动态库，也未开放通用的桌面 UI 插槽。把社区仓库放在旁边不会改变官方发行版。
 
 ## 1. 跑通第一轮
 
@@ -31,7 +32,39 @@
 
 第一条命令只解析主版本的安装顺序，不启动服务。社区示例会实际启动隔离的内核，输出应额外出现 `community.evidence` 和 `community.no-exec`。去掉 `--features evidence,no-exec` 再运行，两个 ID 应消失。`djg plugins` 不列出运行时的 MCP 工具或技能。
 
-## 2. 增加一个社区 Rust 插件
+### 1.1 通过插件中心切换工作流
+
+「设置 → 插件中心」先展示离线清单。点击「刷新清单」获取 [main/catalog.json](https://github.com/dajieguo-dev/dajieguo-plugins/blob/main/catalog.json)。展开卡片检查版本、摘要和发送给模型的提示。首次选「安装并启用」，之后可在输入区工具菜单切换到已安装的工作流或主版本。工作流互斥，切换时保留附加插件。设置中的「停用全部社区插件」也会解除附加限制。
+
+以下命令供 Agent 在隔离目录中验证。只有 refresh 访问 GitHub。无参数的 `djg plugins` 保留原有输出，子命令返回社区清单 JSON。
+
+```sh
+(
+  set -eu
+  root=$(mktemp -d)
+  trap 'rm -r -- "$root"' EXIT
+  export DAJIEGUO_HOME="$root/home"
+  djg plugins list
+  djg plugins refresh
+  djg plugins enable codex
+  djg plugins enable no-exec
+  djg plugins enable dsh
+  djg plugins disable codex
+  djg plugins remove codex
+  djg plugins default
+)
+```
+
+刷新只更新候选版本。清单有更高版本时执行 `djg plugins update dsh`，用 `djg plugins rollback dsh` 退回上一个安装版本。移除会清除本地安装和回退副本。状态仅限本机，影响该数据目录下的所有会话。正在运行的回合继续使用原版本。在其运行期间启动的子回合继承该版本。桌面端每秒检查本地状态变化。
+
+### 1.2 发布可热更新的 Rust 插件
+
+1. 参考 [Codex 示例](https://github.com/dajieguo-dev/dajieguo-plugins/tree/main/plugins/codex) 和 [ABI 定义](https://github.com/dajieguo-dev/dajieguo-plugins/blob/main/live_abi.rs)，在社区仓库新增 `plugins/<id>/live.rs` 和 `live.json`。使用小写 ASCII 字母、数字和连字符命名。工作流用 `harness`，可组合的附加能力用 `addon`。提供中英文说明、版本数组及模型提示列表。
+2. 实现 `decide(state: u32) -> u32`。最低四位依次表示上一批工具全失败、重复读取相同结果、本轮已有成功编辑、当前规划模式。用 `policy` 返回提示序号、并发上限、输出上限（单位为 1024 字符）和工具限制。前三项的零值分别代表不追加提示、不限并发和不限输出。非零上限与宿主限制取较小值。工具限制在全部状态必须一致。
+3. 在社区仓库执行 `rustup target add wasm32-unknown-unknown`、`python3 -B build_catalog.py`、`cargo test --all-features`，将源码和生成的 `catalog.json` 一起提交。已有 ID 不得换类型或复用版本发布不同内容。每次改动递增版本。整个清单最多 48 项、512 KiB。更新主版本离线副本时将已审查的清单复制到 [bundled.json](../crates/djg-plugins/src/community/bundled.json)，并运行 `cargo test -p djg-plugins --lib community::`。
+4. [宿主](../crates/djg-plugins/src/community/runtime.rs) 校验模块摘要、拒绝导入，在独立实例中以 128 KiB 内存和一万燃料为上限预演每个输入。模块拿不到消息、文件或网络，所选提示仍会发往模型。清单依赖 HTTPS 与仓库维护者，摘要无法独立认证作者。请审阅提示和源码。不要把工具过滤作为系统沙箱使用。
+
+## 2. 增加编译进宿主的社区 Rust 插件
 
 以提示片段为例，目标是让模型在交付时区分已验证的结果和待验证项。以下代码可放在社区仓库的 `plugins/evidence/mod.rs`。新插件请换一个独立的目录和 ID。
 
@@ -98,7 +131,7 @@ fn start(paths: djg_plugins::AppPaths, rt: tokio::runtime::Handle)
 
 ## 3. 理解安装和运行边界
 
-- [PluginSet](../crates/djg-core/src/plugin.rs) 接收 `add`、`replace` 和 `remove`。ID 区分大小写，不能为空、重复或带首尾空白。替换保留位置，必须重新声明依赖。缺失依赖和环在执行安装器前报错。每步选最早注册且依赖已满足的插件。
+- [PluginSet](../crates/djg-core/src/plugin.rs) 接收 `add`、`replace` 和 `remove`。ID 区分大小写，不能为空、重复、含控制字符或带首尾空白。替换保留位置，必须重新声明依赖。缺失依赖和环在执行安装器前报错。每步选最早注册且依赖已满足的插件。
 - [AppPlugin](../crates/djg-plugins/src/plugins.rs) 是 `Plugin<Services>`。安装闭包只执行一次，接收 `HarnessBuilder` 和 `&mut Services`，返回 `Result<HarnessBuilder>`。需要运行时访问配置等资源时克隆对应的 `Arc`。安装失败没有事务回滚，避免安装时联网、写用户文件或启动常驻线程。
 - [HarnessBuilder](../crates/djg-core/src/harness/mod.rs) 在 `try_build` 检查静态工具名、协议、钩子名和提示片段 ID。插件 ID 与组件名称独立。`requires` 决定插件安装顺序，提示片段按 `order()` 排列，钩子按 `priority()` 排列。示例中的 25 位于默认 `tools` 和 `custom` 之间。
 - [boot_with_plugins](../crates/djg-plugins/src/boot.rs) 在安装后绑定账本、权限版本和 `permission` 钩子。随后启动记录器，并按配置启动 MCP。使用真实数据目录可能启动已确认的服务。调试时务必隔离数据。
@@ -116,7 +149,7 @@ fn start(paths: djg_plugins::AppPaths, rt: tokio::runtime::Handle)
 
 ### 权限审查
 
-Rust 插件与宿主同权。审查源码、构建脚本和依赖后再构建。工具审批约束引擎发起的调用，无法隔离任意原生代码。
+原生 Rust 插件与宿主同权。审查源码、构建脚本和依赖后再构建。工具审批约束引擎发起的调用，无法隔离任意原生代码。
 
 - 如实选择 `ToolKind`。内置策略对 `Other`、`Think`、`Agent` 默认放行，不要把文件、命令或网络操作归入这些类别。仅设置类别也不会自动实现沙箱或恢复点。
 - 文件工具在 `intent` 给出真实路径和副作用，实现 `context_paths`。遍历目录时实现 `lists_tree` 并主动跳过排除路径。处理取消、超时和输出上限。涉及写入的操作优先复用现有工具。

@@ -16,6 +16,8 @@ use crate::{AppPlugins, Services, default_plugins, shell_env};
 #[derive(Clone)]
 pub struct App {
     pub harness: Harness,
+    /// 演示或定制宿主可不加载社区插件。
+    pub community: Option<Arc<crate::community::Center>>,
     pub config: Arc<ConfigStore>,
     pub paths: AppPaths,
     /// 电脑操作辅助进程的客户端（设置页的授权、状态也走它）。
@@ -81,6 +83,7 @@ pub fn boot_with_plugins(paths: AppPaths, rt: tokio::runtime::Handle, plugins: A
         computer: computer.clone(),
         browser: browser.clone(),
         mcp: mcp.clone(),
+        community: None,
         policies: vec![],
     };
     let builder = plugins.install(builder, &mut services)?;
@@ -124,6 +127,7 @@ pub fn boot_with_plugins(paths: AppPaths, rt: tokio::runtime::Handle, plugins: A
         mcp.reconcile();
     }
     Ok(App {
+        community: services.community,
         harness,
         config,
         paths,

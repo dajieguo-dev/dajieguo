@@ -19,6 +19,7 @@ pub struct Services {
     pub computer: Arc<ComputerHost>,
     pub browser: Arc<crate::browser::BrowserHost>,
     pub mcp: Arc<crate::mcp::McpHost>,
+    pub(crate) community: Option<Arc<crate::community::Center>>,
     pub(crate) policies: Vec<Arc<dyn PermissionPolicy>>,
 }
 
@@ -99,6 +100,12 @@ pub fn default_plugins() -> AppPlugins {
     }));
     add(AppPlugin::new("prompts", |mut b, s| {
         prompts::register(&mut b, s.config.clone(), s.paths.clone());
+        Ok(b)
+    }));
+    add(AppPlugin::new("community", |b, s| {
+        let center = crate::community::Center::open(&s.paths);
+        let b = center.register(b);
+        s.community = Some(center);
         Ok(b)
     }));
     set

@@ -271,6 +271,7 @@ pub fn boot(rt: tokio::runtime::Handle) -> io::Result<(App, Demo)> {
     );
     Ok((
         App {
+            community: None,
             harness,
             config,
             paths,

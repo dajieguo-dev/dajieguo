@@ -219,6 +219,7 @@ pub(crate) fn sensitive_paths(app_home: &Path) -> Vec<PathBuf> {
         "config",
         "config.toml",
         "config.lock",
+        "plugins",
         "config.toml.v1.bak",
         "sessions",
         "computer",

@@ -154,6 +154,7 @@ struct Inner {
     tool_sources: Vec<Arc<dyn ToolSource>>,
     plugins: Vec<&'static str>,
     filters: Vec<Arc<dyn crate::tool::ToolFilter>>,
+    workflow: Option<Arc<dyn crate::plugin::Workflow>>,
     retention: Arc<dyn crate::compaction::RetentionPolicy>,
     hooks: Vec<Arc<dyn Hook>>,
     sections: Vec<Arc<dyn PromptSection>>,
@@ -219,6 +220,7 @@ pub struct HarnessBuilder {
     tool_sources: Vec<Arc<dyn ToolSource>>,
     plugins: Vec<&'static str>,
     filters: Vec<Arc<dyn crate::tool::ToolFilter>>,
+    workflow: Option<Arc<dyn crate::plugin::Workflow>>,
     retention: Arc<dyn crate::compaction::RetentionPolicy>,
     hooks: Vec<Arc<dyn Hook>>,
     sections: Vec<Arc<dyn PromptSection>>,
@@ -388,6 +390,11 @@ impl HarnessBuilder {
         self
     }
 
+    pub fn workflow(mut self, workflow: Arc<dyn crate::plugin::Workflow>) -> Self {
+        self.workflow = Some(workflow);
+        self
+    }
+
     pub fn retention_policy(mut self, policy: Arc<dyn crate::compaction::RetentionPolicy>) -> Self {
         self.retention = policy;
         self
@@ -443,7 +450,7 @@ impl HarnessBuilder {
         fn unique<'a>(kind: &str, ids: impl Iterator<Item = &'a str>) -> Result<()> {
             let mut seen = std::collections::HashSet::new();
             for id in ids {
-                if id.trim().is_empty() || id.trim() != id || !seen.insert(id) {
+                if id.trim().is_empty() || id.trim() != id || id.contains(char::is_control) || !seen.insert(id) {
                     return Err(Error::msg(::djg_l10n::t!("组件名称无效或重复：{} / {}", kind, id)));
                 }
             }
@@ -477,6 +484,7 @@ impl HarnessBuilder {
             tool_sources: self.tool_sources,
             plugins: self.plugins,
             filters: self.filters,
+            workflow: self.workflow,
             retention: self.retention,
             hooks: self.hooks,
             sections: self.sections,
@@ -527,6 +535,7 @@ impl Harness {
             tool_sources: Vec::new(),
             plugins: Vec::new(),
             filters: Vec::new(),
+            workflow: None,
             retention: Arc::new(crate::compaction::AdaptiveRetention),
             hooks: Vec::new(),
             sections: Vec::new(),
@@ -556,6 +565,10 @@ impl Harness {
 
     pub(crate) fn workspace_source(&self) -> Option<&dyn crate::workspace::WorkspaceSource> {
         self.0.workspace_source.as_deref()
+    }
+
+    pub(crate) fn workflow(&self) -> Option<&dyn crate::plugin::Workflow> {
+        self.0.workflow.as_deref()
     }
 
     pub fn retention_policy(&self) -> &dyn crate::compaction::RetentionPolicy {
@@ -605,6 +618,15 @@ impl Harness {
                 && let Some(policy) = project.and_then(|id| lookup(&id))
             {
                 policy.apply(&mut settings);
+            }
+        }
+        if let Some(workflow) = self.workflow() {
+            let limits = workflow.limits(meta);
+            if let Some(cap) = limits.parallel {
+                settings.max_parallel_tools = settings.max_parallel_tools.min(cap.max(1));
+            }
+            if let Some(cap) = limits.output_chars {
+                settings.tool_output_limit = settings.tool_output_limit.min(cap.max(512));
             }
         }
         settings
