@@ -48,7 +48,7 @@ toml_edit = { version = "0.22", features = ["serde"] }
 calamine = "0.40"
 pdf-extract = "0.12"
 quick-xml = "0.41"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 office_oxide = "0.1.17"
 # 命令切词(按命令前缀记住「始终允许」)
 
