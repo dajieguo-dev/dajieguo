@@ -2057,6 +2057,7 @@ dependencies = [
  "djg-core",
  "djg-l10n",
  "djg-plugins",
+ "djg-protocol",
  "env_logger",
  "serde_json",
  "tokio",
@@ -2177,6 +2178,19 @@ dependencies = [
  "async-trait",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "djg-sdk"
+version = "0.24.0"
+dependencies = [
+ "async-stream",
+ "async-trait",
+ "djg-core",
+ "djg-protocol",
+ "serde_json",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
