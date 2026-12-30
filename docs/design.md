@@ -109,6 +109,8 @@
 
 ### 4.1 消息与事件
 
+`djg run --json` 保留原有流式增量格式。收到根会话的 `reset` 时，消费者应按 `session_id` 清掉当前步骤已展示的文字和思考增量，保留已提交的历史消息。
+
 `Message { role, parts, reasoning, tool_calls, tool_call_id }`，其中 `reasoning` 是 DeepSeek 的 `reasoning_content`，
 对声明了 `send_reasoning` 的 Provider 原样回传（否则 400）。消息内容 `Part` 有 `Text`、`Image`（内联 base64）和 `ImageRef`（指向 artifacts 里的文件）；
 日志里只存 `ImageRef`，发给模型前再把**最近 3 张**读成 base64（模型不支持图片时一张都不发，换成一句文字说明），避免上下文被旧截图撑满。

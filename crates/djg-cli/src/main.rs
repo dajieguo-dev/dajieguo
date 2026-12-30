@@ -674,34 +674,25 @@ async fn run(app: App, args: RunArgs) -> Result<i32> {
             }
             HarnessEvent::Live { session_id, event } => {
                 let Some(depth) = session_depth(&h, &session_id, &root) else { continue };
+                if args.json
+                    && depth == 0
+                    && let Some(line) = stream_json(&session_id, &event, args.verbose)
+                {
+                    println!("{line}");
+                    continue;
+                }
                 match event {
-                    LiveEvent::TextDelta(t) if depth == 0 => {
-                        if args.json {
-                            println!(
-                                "{}",
-                                serde_json::json!({"type": "text_delta", "session_id": session_id, "delta": t})
-                            );
-                        } else {
-                            print!("{t}");
-                            let _ = std::io::stdout().flush();
-                            streamed_text = true;
-                        }
+                    LiveEvent::TextDelta(t) if depth == 0 && !args.json => {
+                        print!("{t}");
+                        let _ = std::io::stdout().flush();
+                        streamed_text = true;
                     }
-                    LiveEvent::ReasoningDelta(t) if depth == 0 && args.verbose => {
-                        if args.json {
-                            println!(
-                                "{}",
-                                serde_json::json!({"type": "reasoning_delta", "session_id": session_id, "delta": t})
-                            );
-                        } else {
-                            eprint!("{}", style.dim(&t));
-                        }
+                    LiveEvent::ReasoningDelta(t) if depth == 0 && args.verbose && !args.json => {
+                        eprint!("{}", style.dim(&t));
                     }
-                    LiveEvent::Reset if !args.json => {
-                        if streamed_text {
-                            println!();
-                            streamed_text = false;
-                        }
+                    LiveEvent::Reset if !args.json && depth == 0 && streamed_text => {
+                        println!();
+                        streamed_text = false;
                     }
                     LiveEvent::Retrying { attempt, delay_ms, message } => {
                         if args.json {
@@ -811,6 +802,17 @@ async fn run(app: App, args: RunArgs) -> Result<i32> {
         djg_core::schedule::RunStatus::Interrupted => Ok(130),
         _ => bail!("{message}"),
     }
+}
+
+/// 重试会清空整步增量，订阅者需要和桌面端一样丢弃先前展示的片段。
+fn stream_json(session_id: &str, event: &LiveEvent, verbose: bool) -> Option<serde_json::Value> {
+    let (kind, delta) = match event {
+        LiveEvent::TextDelta(t) => ("text_delta", t),
+        LiveEvent::ReasoningDelta(t) if verbose => ("reasoning_delta", t),
+        LiveEvent::Reset => return Some(serde_json::json!({"type":"reset","session_id":session_id})),
+        _ => return None,
+    };
+    Some(serde_json::json!({"type":kind,"session_id":session_id,"delta":delta}))
 }
 
 /// 事件属于本次运行的根会话时返回嵌套深度（0 = 根会话），否则 None。
@@ -1318,5 +1320,20 @@ mod review_tests {
         assert!(!scope.diff_block.contains("excluded-by-rule-marker"), "excluded file must be skipped");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+    #[test]
+    fn 旧增量格式保持不变且支持重试重置() {
+        let line = |e| stream_json("s", &e, false);
+        assert_eq!(
+            line(LiveEvent::TextDelta("a".into())).unwrap(),
+            serde_json::json!({"type":"text_delta","session_id":"s","delta":"a"})
+        );
+        assert_eq!(line(LiveEvent::Reset).unwrap(), serde_json::json!({"type":"reset","session_id":"s"}));
+        assert!(line(LiveEvent::ReasoningDelta("private".into())).is_none());
     }
 }
