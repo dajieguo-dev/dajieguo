@@ -3550,6 +3550,26 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn 插件中心逐个展开上游版本列表(cx: &mut TestAppContext) {
+        let (_rig, core) = boot(&[]);
+        cx.update(gpui_kit::init);
+        let center = core.community.clone().unwrap();
+        center.apply(&center.snapshot(), djg_plugins::community::Action::Enable, "codex").unwrap();
+        let model = cx.update(|cx| cx.new(|cx| Model::new(core, cx)));
+        let (window, view) = open(cx, |window, cx| cx.new(|cx| SettingsView::new(model.clone(), window, cx)));
+        for id in ["codex", "dsh", "pi"] {
+            view.update(cx, |view, cx| {
+                view.select(SettingsTab::Community, cx);
+                view.community.expanded = Some(id.into());
+                cx.notify();
+            });
+            draw(cx, window);
+            cx.run_until_parked();
+            draw(cx, window);
+        }
+    }
+
+    #[gpui_kit::test]
     fn 账号页已登录待配对与已配对状态都能画出来且不触发网络请求(cx: &mut TestAppContext) {
         let (_rig, core) = boot(&[]);
         core.config.credentials().set("account:refresh_token", "fake-local-session-for-ui-test").unwrap();

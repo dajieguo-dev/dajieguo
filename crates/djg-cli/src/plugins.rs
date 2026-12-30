@@ -11,7 +11,11 @@ pub enum Command {
     #[command(about = ::djg_l10n::t!("从 GitHub 刷新插件清单"))]
     Refresh,
     #[command(about = ::djg_l10n::t!("安装并启用插件，或切换到已安装的版本"))]
-    Enable { id: String },
+    Enable {
+        id: String,
+        #[arg(long,help = ::djg_l10n::t!("同步并切换到指定上游版本或完整标签"))]
+        upstream: Option<String>,
+    },
     #[command(about = ::djg_l10n::t!("停用插件"))]
     Disable { id: String },
     #[command(about = ::djg_l10n::t!("更新已安装的插件"))]
@@ -41,7 +45,9 @@ pub fn run(action: Option<Command>) -> Result<()> {
     match action {
         Command::List => Ok(()),
         Command::Refresh => tokio::runtime::Runtime::new()?.block_on(center.refresh(ConfigStore::open(paths))),
-        Command::Enable { id } => apply(Action::Enable, &id),
+        Command::Enable { id, upstream: None } => apply(Action::Enable, &id),
+        Command::Enable { id, upstream: Some(version) } => tokio::runtime::Runtime::new()?
+            .block_on(center.sync_release(snapshot.clone(), ConfigStore::open(paths), &id, &version)),
         Command::Disable { id } => apply(Action::Disable, &id),
         Command::Update { id } => apply(Action::Update, &id),
         Command::Rollback { id } => apply(Action::Rollback, &id),
@@ -61,6 +67,10 @@ pub fn run(action: Option<Command>) -> Result<()> {
                 "enabled": local.is_some_and(|item| item.enabled),
                 "installed": local.map(|item| item.package.version_text()),
                 "previous": local.and_then(|item| item.previous.as_ref()).map(|p| p.version_text()),
+                "upstream":local.and_then(|i|i.package.upstream.as_ref()),
+                "previous_upstream":local.and_then(|i|i.previous.as_ref()).and_then(|p|p.upstream.as_ref()),
+                "releases":state.releases(&package.id).map(|p|serde_json::json!({"upstream":p.upstream,"sha256":p.sha256,"prompts":p.prompts})).collect::<Vec<_>>(),
+                "installed_sha256":local.map(|i|&i.package.sha256),
                 "sha256": package.sha256, "prompts": package.prompts,
             })
         })

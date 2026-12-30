@@ -1,4 +1,6 @@
 //! 启动时验证插件依赖图并按稳定顺序组装。运行中的工作流按回合取得快照。
+pub mod driver;
+
 use crate::{Error, HarnessBuilder, Result};
 
 /// 运行时插件在回合边界取得快照。即便任务取消或超时，丢弃守卫也必须释放快照。
@@ -8,6 +10,11 @@ pub trait Workflow: Send + Sync {
 }
 
 pub trait WorkflowTurn: Send + Sync {
+    /// 未实现驱动的原生插件和 v1 工作流沿用主版本循环。
+    fn drive(&mut self, _signal: driver::Signal) -> driver::Command {
+        driver::Command::Inherit
+    }
+
     /// 只提供状态，避免把私有正文和工具参数传给插件。
     fn after_tools(&self, failed: bool, repeated_read: bool, edited: bool);
 }

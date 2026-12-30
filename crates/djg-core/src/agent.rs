@@ -19,10 +19,14 @@ use crate::harness::Harness;
 use crate::hook::{PendingToolCall, ToolGate, TurnVerdict};
 use crate::llm::{LlmError, LlmRequest, ModelRef, ReasoningEffort, StreamChunk};
 use crate::message::{Message, Part, StepTiming, ToolCall, Usage};
+use crate::plugin::driver::{Command, Signal};
 use crate::schedule::RunStatus;
 use crate::session::{Session, SessionMeta, is_default_title};
 use crate::settings::SendMode;
 use crate::tool::{FileObserver, ToolContext, ToolImage, ToolImageData, ToolKind, ToolOutput, limit_text};
+
+mod dispatch;
+mod history;
 
 /// 发给 Agent 的输入。
 #[derive(Clone, Debug)]
@@ -182,6 +186,7 @@ struct ActiveSleep {
 }
 
 struct TurnStart {
+    workflow: Option<Box<dyn crate::plugin::WorkflowTurn>>,
     compact: Option<(String, bool)>,
     sleep: Option<ActiveSleep>,
     model: Option<ModelRef>,
@@ -383,6 +388,7 @@ struct StepMsgCache {
 #[derive(Default)]
 struct TurnState {
     steps: u32,
+    history_floor: u64,
     workflow: Option<Box<dyn crate::plugin::WorkflowTurn>>,
     last_failure: Option<String>,
     failures: u32,
@@ -395,6 +401,12 @@ struct TurnState {
     length_continuations: u8,
     /// 下一步需要临时附加不落盘的续写引导提示。
     pending_continuation: bool,
+}
+
+impl TurnState {
+    fn drive(&mut self, signal: Signal) -> Command {
+        self.workflow.as_mut().map_or(Command::Inherit, |w| w.drive(signal))
+    }
 }
 
 impl Agent {
@@ -649,7 +661,12 @@ impl Agent {
         };
         let cancel = self.new_turn_token();
         let skip = self.new_sleep_skip_token();
-        TurnStart { compact, sleep, model, cancel, skip }
+        let workflow = if sleep.is_none() && compact.is_none() {
+            self.0.harness.workflow().map(|workflow| workflow.begin(&meta))
+        } else {
+            None
+        };
+        TurnStart { compact, sleep, model, cancel, skip, workflow }
     }
 
     /// 运行控制版本加一：新运行、控制状态变化、队列暂停切换、权限变化时调用。
@@ -882,13 +899,13 @@ impl Agent {
 
         let mut guard = DriveGuard { agent: self.clone(), active: true };
         let mut next = Some(first);
-        while let Some(TurnStart { compact, sleep, model, cancel, skip }) = next {
+        while let Some(TurnStart { compact, sleep, model, cancel, skip, workflow }) = next {
             if let Some(active) = sleep {
                 // `/sleep` 倒计时不受单轮超时限制，且按真实系统时钟校验（支持机器休眠唤醒后准时继续）。
                 self.run_sleep(active, cancel, skip).await;
             } else {
                 let timeout = self.0.harness.settings().turn_timeout_secs;
-                let run = self.run_turn(compact, model, cancel.clone());
+                let run = self.run_turn(compact, model, cancel.clone(), workflow);
                 tokio::pin!(run);
                 if timeout == 0 {
                     run.await;
@@ -1072,7 +1089,13 @@ impl Agent {
         Some(out)
     }
 
-    async fn run_turn(&self, compact: Option<(String, bool)>, turn_model: Option<ModelRef>, cancel: CancellationToken) {
+    async fn run_turn(
+        &self,
+        compact: Option<(String, bool)>,
+        turn_model: Option<ModelRef>,
+        cancel: CancellationToken,
+        workflow: Option<Box<dyn crate::plugin::WorkflowTurn>>,
+    ) {
         if let Some((focus, local)) = compact {
             if !self.before_dispatch(&cancel).await {
                 return;
@@ -1095,7 +1118,8 @@ impl Agent {
             .and_then(|role| role.max_steps)
             .map_or(settings.max_steps, |steps| steps.min(settings.max_steps));
         let mut ts = TurnState {
-            workflow: self.0.harness.workflow().map(|workflow| workflow.begin(&self.0.session.meta())),
+            history_floor: self.0.session.with_active_events(|events| events.first().map_or(0, |e| e.seq)),
+            workflow,
             ..TurnState::default()
         };
         let mut interrupted = false;
@@ -1123,6 +1147,12 @@ impl Agent {
             match self.run_step(&cancel, &mut ts, turn_model.as_ref()).await {
                 StepOutcome::ToolsRan => continue,
                 StepOutcome::Finished => {
+                    // 只收系统引导，用户排队的下一轮、定时等待和手动压缩保持原有顺序。
+                    let mail = self.0.control.lock().inbox.iter().any(|e| matches!(e.msg, Inbound::Injected(_)));
+                    let decision = ts.drive(if mail { Signal::Mail } else { Signal::Stop });
+                    if decision == Command::TakeMail && mail {
+                        continue;
+                    }
                     let mut again: Option<String> = None;
                     for hook in self.0.harness.hooks() {
                         if let TurnVerdict::Continue(msg) = hook.turn_stopping(self).await {
@@ -1135,7 +1165,12 @@ impl Agent {
                             self.append_inbound(Inbound::Injected(msg));
                             continue;
                         }
-                        None => break,
+                        None => {
+                            if decision == Command::InstallReady && !cancel.is_cancelled() {
+                                self.install_ready_summary(&cancel).await;
+                            }
+                            break;
+                        }
                     }
                 }
                 StepOutcome::Interrupted => {
@@ -1159,6 +1194,22 @@ impl Agent {
             (status == crate::schedule::RunStatus::Failed).then(|| failure.unwrap_or(crate::FailureKind::Unknown));
         self.0.session.append_for_run(EventKind::TurnFinished { status, message, failure }, run_id);
         self.after_turn();
+    }
+
+    // 仅提交已完成且仍适用的候选，不延迟交付，不发起新的计费请求。
+    async fn install_ready_summary(&self, cancel: &CancellationToken) {
+        let settings = self.0.harness.settings_for(&self.0.session.meta());
+        if !settings.auto_compact || !settings.compact_background {
+            return;
+        }
+        let task = self.0.background_compaction.lock().take_if(|task| task.is_finished());
+        if let Some(task) = task
+            && let Ok(Ok(candidate)) = task.await
+            && let Ok(report) = self.0.harness.context_report(&self.0.session)
+            && report.estimated_total() >= report.budget.budget
+        {
+            let _ = candidate.install(self, cancel, compaction::CompactionTrigger::Threshold);
+        }
     }
 
     fn after_turn(&self) {
@@ -1346,7 +1397,8 @@ impl Agent {
             } else {
                 self.set_status(AgentStatus::Compacting);
                 let keep = h.retention_policy().keep_tokens(&settings, context_budget, growth, overhead);
-                let result = if settings.adaptive_compaction
+                let result = if ts.drive(Signal::Pressure) != Command::Summarize
+                    && settings.adaptive_compaction
                     && compaction::prune_tool_outputs(self, &model, &rules, context_budget, growth, context, cancel)
                 {
                     self.abort_background_compaction();
@@ -1391,6 +1443,8 @@ impl Agent {
             base_messages: messages,
         };
         let mut emergency = 0;
+        let mut pruned = false;
+        let mut fail_truncated = false;
         let mut regenerate = false;
         let mut loop_retry = false;
         let continue_truncated = std::mem::take(&mut ts.pending_continuation);
@@ -1445,6 +1499,16 @@ impl Agent {
             }
             let mut built_rev = msg_cache.events_rev;
             let mut messages = msg_cache.base_messages.clone();
+            if emergency == 0
+                && !pruned
+                && rules.exclusions().is_empty()
+                && ts.drive(Signal::History) == Command::RetainUsers
+            {
+                history::retain_users(session, &mut messages, ts.history_floor, budget.saturating_sub(overhead));
+            }
+            if pruned {
+                history::prune_observations(&mut messages);
+            }
             let mut estimated_now = compaction::estimate_tokens(&messages) + overhead;
             if emergency > 0 || estimated_now > input_capacity {
                 if messages.first().is_some_and(|msg| {
@@ -1459,7 +1523,16 @@ impl Agent {
                     }
                 }
                 if settings.overflow_recovery != crate::settings::OverflowRecovery::Stop {
-                    compaction::emergency_trim(&mut messages, emergency);
+                    if emergency == 0
+                        && !pruned
+                        && ts.drive(Signal::Overflow) == Command::PruneRetry
+                        && history::prune_observations(&mut messages)
+                    {
+                        pruned = true;
+                    }
+                    if !pruned || emergency > 0 || compaction::estimate_tokens(&messages) + overhead > input_capacity {
+                        compaction::emergency_trim(&mut messages, emergency);
+                    }
                 }
                 estimated_now = compaction::estimate_tokens(&messages) + overhead;
                 if estimated_now > input_capacity {
@@ -1622,6 +1695,20 @@ impl Agent {
                                         .any(|k| args.get(k).is_none_or(Value::is_null))
                                 })
                         });
+                    if has_calls
+                        && !acc.invalid_batch
+                        && acc.finish == Some(FinishReason::Length)
+                        && acc.calls.iter().all(|c| !c.name.trim().is_empty())
+                        && ts.drive(Signal::TruncatedCalls) == Command::FailCalls
+                    {
+                        // 不信任任何一项的参数，私有供应商数据也可能携带截断的参数。
+                        for call in &mut acc.calls {
+                            call.args.clear();
+                        }
+                        acc.provider_data = None;
+                        fail_truncated = true;
+                        break acc;
+                    }
                     if has_calls && (malformed || acc.finish != Some(FinishReason::ToolCalls)) {
                         self.live(LiveEvent::Reset);
                         if attempt == 0
@@ -1681,6 +1768,19 @@ impl Agent {
                         && emergency < 2
                         && settings.overflow_recovery != crate::settings::OverflowRecovery::Stop
                     {
+                        // 服务端实际拒绝后的同一步重试。只有请求正文真的变短才值得重发。
+                        if ts.drive(Signal::Overflow) == Command::PruneRetry
+                            && !pruned
+                            && emergency == 0
+                            && history::prune_observations(&mut msg_cache.base_messages)
+                        {
+                            pruned = true;
+                            self.notice(
+                                NoticeLevel::Info,
+                                ::djg_l10n::t!("上下文超限，已保留工具输出首尾，正在重试。"),
+                            );
+                            continue;
+                        }
                         emergency += 1;
                         self.notice(NoticeLevel::Info, ::djg_l10n::t!("上下文超出模型限制，正在压缩后重试…"));
                         self.set_status(AgentStatus::Compacting);
@@ -1746,7 +1846,11 @@ impl Agent {
         if tool_calls.is_empty() {
             match finish {
                 FinishReason::Length => {
-                    if !text.trim().is_empty() && ts.length_continuations < 1 && !cancel.is_cancelled() {
+                    if ts.drive(Signal::TruncatedText) != Command::Finish
+                        && !text.trim().is_empty()
+                        && ts.length_continuations < 1
+                        && !cancel.is_cancelled()
+                    {
                         ts.length_continuations += 1;
                         ts.pending_continuation = true;
                         self.notice(NoticeLevel::Info, ::djg_l10n::t!("输出达到单次长度上限，正在自动续写剩余内容…"));
@@ -1790,7 +1894,19 @@ impl Agent {
         } else {
             vec![]
         };
-        self.execute_calls(tool_calls, cancel).await;
+        if fail_truncated {
+            for call in tool_calls {
+                self.record_result(
+                    &call,
+                    ToolOutput::err(::djg_l10n::t!("模型输出被截断，整批工具均未执行。请重新提交完整的调用。")),
+                    Instant::now(),
+                    cancel,
+                )
+                .await;
+            }
+        } else {
+            self.execute_calls(tool_calls, cancel, ts).await;
+        }
         if cancel.is_cancelled() {
             return StepOutcome::Interrupted;
         }
@@ -1863,7 +1979,11 @@ impl Agent {
         if cancel.is_cancelled() {
             return StepOutcome::Interrupted;
         }
-        StepOutcome::ToolsRan
+        if ts.drive(if failed { Signal::ToolsFailed } else { Signal::ToolsDone }) == Command::Checkpoint {
+            StepOutcome::Finished
+        } else {
+            StepOutcome::ToolsRan
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2018,45 +2138,6 @@ impl Agent {
 
     // ---- 工具执行 ----
 
-    async fn execute_calls(&self, calls: Vec<ToolCall>, cancel: &CancellationToken) {
-        let h = &self.0.harness;
-        let max_par = h.settings_for(&self.0.session.meta()).max_parallel_tools.max(1);
-        let safe: Vec<bool> =
-            calls.iter().map(|c| h.tools().get(&c.name).map(|t| t.concurrency_safe()).unwrap_or(false)).collect();
-        let mut i = 0;
-        while i < calls.len() {
-            if !self.before_dispatch(cancel).await {
-                let kinds = calls[i..]
-                    .iter()
-                    .map(|c| EventKind::ToolResult {
-                        call_id: c.id.clone(),
-                        name: c.name.clone(),
-                        content: ::djg_l10n::t!("[已中断：该工具调用没有执行]").to_string(),
-                        is_error: true,
-                        status: Some(RunStatus::Interrupted),
-                        display: None,
-                        duration_ms: 0,
-                        images: Vec::new(),
-                    })
-                    .collect();
-                self.0.session.append_many(kinds);
-                return;
-            }
-            if safe[i] {
-                let mut j = i + 1;
-                while j < calls.len() && safe[j] && j - i < max_par {
-                    j += 1;
-                }
-                let futs = calls[i..j].iter().cloned().map(|c| async move { self.run_tool_call(c, cancel).await });
-                futures::future::join_all(futs).await;
-                i = j;
-            } else {
-                self.run_tool_call(calls[i].clone(), cancel).await;
-                i += 1;
-            }
-        }
-    }
-
     async fn record_result(&self, call: &ToolCall, out: ToolOutput, started: Instant, cancel: &CancellationToken) {
         let content = self.finalize_text(call, &out.text);
         let images = self.save_images(&call.id, out.images);
@@ -2134,160 +2215,6 @@ impl Agent {
         } else {
             shown
         }
-    }
-
-    async fn run_tool_call(&self, call: ToolCall, cancel: &CancellationToken) {
-        let started = Instant::now();
-        let mut recorded_call = call.clone();
-        let concealed = crate::memory::omit_memory_argument(&mut recorded_call);
-        let h = &self.0.harness;
-        let session = &self.0.session;
-        let meta = session.meta();
-
-        let tool = h.session_tool(&call.name, &meta).filter(|t| h.tool_visible(t.as_ref(), &meta));
-        let Some(tool) = tool else {
-            let names: Vec<String> = h.visible_tools(&meta).iter().map(|t| t.name().to_string()).collect();
-            session
-                .append_async(EventKind::ToolCall {
-                    call_id: call.id.clone(),
-                    name: call.name.clone(),
-                    arguments: recorded_call.arguments.clone(),
-                    tool_kind: ToolKind::Other,
-                    summary: call.name.clone(),
-                })
-                .await;
-            self.record_result(
-                &call,
-                ToolOutput::err(::djg_l10n::t!(
-                    "工具「{}」不存在，或在当前模式下不可用。可用工具：{}",
-                    call.name,
-                    names.join(", ")
-                )),
-                started,
-                cancel,
-            )
-            .await;
-            return;
-        };
-        let kind = tool.kind();
-
-        if call.args_invalid() {
-            session
-                .append_async(EventKind::ToolCall {
-                    call_id: call.id.clone(),
-                    name: call.name.clone(),
-                    arguments: recorded_call.arguments.clone(),
-                    tool_kind: kind,
-                    summary: call.name.clone(),
-                })
-                .await;
-            let raw = recorded_call.arguments.as_str().unwrap_or_default();
-            let preview: String = raw.chars().take(200).collect();
-            self.record_result(
-                &call,
-                ToolOutput::err(
-                    ::djg_l10n::t!("工具参数不是合法的 JSON（输出可能被截断）：{preview}\n请重新生成完整且合法的 JSON 参数。"; preview: preview)),
-                started,cancel,
-            )
-            .await;
-            return;
-        }
-
-        // 项目上下文的排除规则：碰到被排除的路径就不执行，也不去读它的内容（连审批预览都不生成）
-        if let Some(reason) = h.context_refusal(tool.as_ref(), &call.arguments, &meta.workspace) {
-            session
-                .append_async(EventKind::ToolCall {
-                    call_id: call.id.clone(),
-                    name: call.name.clone(),
-                    arguments: recorded_call.arguments.clone(),
-                    tool_kind: kind,
-                    summary: call.name.clone(),
-                })
-                .await;
-            self.record_result(&call, ToolOutput::err(reason), started, cancel).await;
-            return;
-        }
-
-        let cx = ToolContext {
-            harness: h.clone(),
-            session: session.clone(),
-            call_id: call.id.clone(),
-            cancel: cancel.clone(),
-            workspace: meta.workspace.clone(),
-            observer: self.0.observer.clone(),
-            depth: meta.depth(),
-            root_run_id: meta
-                .parent
-                .as_ref()
-                .and_then(|parent| parent.root_run_id)
-                .or_else(|| self.0.control.lock().run_id),
-        };
-        let intent = tool.intent(if concealed { &recorded_call.arguments } else { &call.arguments }, &cx);
-        session
-            .append_async(EventKind::ToolCall {
-                call_id: call.id.clone(),
-                name: call.name.clone(),
-                arguments: recorded_call.arguments.clone(),
-                tool_kind: kind,
-                summary: intent.summary.clone(),
-            })
-            .await;
-        let edit_paths = if kind == ToolKind::Edit {
-            intent.paths.iter().map(|path| path.canonicalize().ok()).collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
-        let pending = PendingToolCall { call: call.clone(), kind, intent };
-
-        let mut denied: Option<String> = None;
-        for hook in h.hooks() {
-            if let ToolGate::Deny(reason) = hook.pre_tool(&pending, &cx).await {
-                denied = Some(reason);
-                break;
-            }
-        }
-
-        let mut out = match denied {
-            Some(reason) => ToolOutput::err(reason),
-            None if cancel.is_cancelled() => ToolOutput::err(::djg_l10n::t!("任务已中断。")),
-            None if kind == ToolKind::Edit
-                && (pending
-                    .intent
-                    .paths
-                    .iter()
-                    .zip(edit_paths)
-                    .any(|(path, original)| original != path.canonicalize().ok())
-                    || tool.intent(&call.arguments, &cx).detail != pending.intent.detail) =>
-            {
-                ToolOutput::err(::djg_l10n::t!("文件在审批期间发生变化，请重新读取并申请修改。"))
-            }
-            None if matches!(
-                kind,
-                ToolKind::Edit | ToolKind::Execute | ToolKind::Computer | ToolKind::Browser | ToolKind::Mcp
-            ) && session.save_error().is_some() =>
-            {
-                ToolOutput::err(::djg_l10n::t!("会话记录尚未保存，已暂停会产生改动的操作。"))
-            }
-            None => {
-                let exec = tool.execute(call.arguments.clone(), cx.clone());
-                tokio::pin!(exec);
-                tokio::select! {
-                    out = &mut exec => out,
-                    _ = cancel.cancelled() => {
-                        // 给工具 3 秒做清理（杀子进程等），之后强行丢弃。
-                        match tokio::time::timeout(Duration::from_secs(3), &mut exec).await {
-                            Ok(out) => out,
-                            Err(_) => ToolOutput::err(::djg_l10n::t!("[已中断]")),
-                        }
-                    }
-                }
-            }
-        };
-
-        for hook in h.hooks() {
-            hook.post_tool(&pending, &cx, &mut out).await;
-        }
-        self.record_result(&call, out, started, cancel).await;
     }
 
     // ---- 标题 ----

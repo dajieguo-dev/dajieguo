@@ -11,13 +11,14 @@ use crate::theme::Tone;
 #[derive(Default)]
 pub(super) struct Panel {
     busy: bool,
-    expanded: Option<String>,
+    pub(super) expanded: Option<String>,
     error: Option<String>,
 }
 
 enum Job {
     Refresh,
     Recover,
+    Sync(Arc<Snapshot>, String, String),
     Change(Arc<Snapshot>, Action, String),
 }
 
@@ -37,6 +38,7 @@ impl SettingsView {
         let task = runtime.spawn(async move {
             match job {
                 Job::Refresh => center.refresh(config).await,
+                Job::Sync(snapshot, id, tag) => center.sync_release(snapshot, config, &id, &tag).await,
                 Job::Recover => tokio::task::spawn_blocking(move || center.recover())
                     .await
                     .unwrap_or_else(|_| Err(::djg_l10n::t!("插件操作失败。").into())),
@@ -76,7 +78,7 @@ impl SettingsView {
         let local = state.local(&candidate.id);
         let current = local.map_or(candidate, |i| &i.package);
         let enabled = local.is_some_and(|i| i.enabled);
-        let new = current.version < candidate.version;
+        let update = state.update_for(&candidate.id);
         let expanded = self.community.expanded.as_ref() == Some(&candidate.id);
         let key = |suffix: &str| SharedString::from(format!("plugin-{}-{suffix}", candidate.id));
         let action = |name: &str, label: String, action: Action| {
@@ -95,10 +97,9 @@ impl SettingsView {
             action("install", ::djg_l10n::t!("安装并启用").into(), Action::Enable).outline()
         };
         let mut controls = h_flex().gap_2().flex_wrap().child(toggle);
-        if new {
-            controls = controls.child(
-                action("update", ::djg_l10n::t!("更新至 {}", candidate.version_text()), Action::Update).primary(),
-            );
+        if let Some(update) = update {
+            controls = controls
+                .child(action("update", ::djg_l10n::t!("更新至 {}", update.release_text()), Action::Update).primary());
         }
         let id = candidate.id.clone();
         let this = cx.entity();
@@ -113,7 +114,7 @@ impl SettingsView {
                             .gap_2()
                             .flex_wrap()
                             .child(div().font_semibold().child(current.name.clone()))
-                            .child(note(format!("v{}", current.version_text()), cx))
+                            .child(note(format!("v{}", current.release_text()), cx))
                             .when(enabled, |row| row.child(tag(Tone::Good, ::djg_l10n::t!("已启用"), cx)))
                             .when(!enabled && local.is_some(), |row| {
                                 row.child(tag(Tone::Quiet, ::djg_l10n::t!("已停用"), cx))
@@ -144,7 +145,7 @@ impl SettingsView {
                     )
                     .when_some(local.and_then(|i| i.previous.as_ref()), |row, previous| {
                         row.child(
-                            action("rollback", ::djg_l10n::t!("回退至 {}", previous.version_text()), Action::Rollback)
+                            action("rollback", ::djg_l10n::t!("回退至 {}", previous.release_text()), Action::Rollback)
                                 .ghost(),
                         )
                     })
@@ -153,7 +154,50 @@ impl SettingsView {
                     }),
             );
         if expanded {
-            for p in std::iter::once(current).chain(new.then_some(candidate)) {
+            if state.releases(&candidate.id).next().is_some() {
+                block = block.child(hint(
+                    ::djg_l10n::t!("选择上游版本。切换前会联网核对 GitHub 标签与提交，使用本地 Rust 适配包。"),
+                    cx,
+                ));
+            }
+            for variant in state.releases(&candidate.id) {
+                let Some(source) = &variant.upstream else { continue };
+                let view = cx.entity();
+                let shown = state.clone();
+                let tag = source.tag.clone();
+                let id = variant.id.clone();
+                let url = format!("https://github.com/{}/commit/{}", source.repo, source.commit);
+                block = block.child(
+                    h_flex()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(
+                            Button::new(key(&format!("source-{tag}")))
+                                .small()
+                                .ghost()
+                                .label(format!("{} · {} · {}", source.repo, tag, &source.commit[..10]))
+                                .on_click(move |_, _, cx| cx.open_url(&url)),
+                        )
+                        .child(
+                            Button::new(key(&format!("sync-{tag}")))
+                                .small()
+                                .outline()
+                                .label(::djg_l10n::t!("同步并切换"))
+                                .disabled(self.community.busy)
+                                .on_click(move |_, window, cx| {
+                                    view.update(cx, |v, cx| {
+                                        v.plugin_job(Job::Sync(shown.clone(), id.clone(), tag.clone()), window, cx)
+                                    })
+                                }),
+                        ),
+                );
+                if variant.prompts != current.prompts {
+                    for prompt in &variant.prompts {
+                        block = block.child(hint(prompt.clone(), cx));
+                    }
+                }
+            }
+            for p in std::iter::once(current).chain(update) {
                 block =
                     block.child(note(format!("{} · v{} · SHA-256 {}…", p.id, p.version_text(), &p.sha256[..12]), cx));
                 if p.version != current.version {
@@ -216,7 +260,7 @@ impl SettingsView {
                     )),
             )
             .child(hint(
-                ::djg_l10n::t!("社区插件可以向模型添加指令、限制工具和调整执行预算。请先审阅提示，只启用信任的版本。"),
+                ::djg_l10n::t!("社区插件可以控制工具调度、上下文恢复和回合结束方式。请先审阅提示，只启用信任的版本。"),
                 cx,
             ))
             .when_some(self.community.error.clone().or_else(|| center.problem()), |body, message| {

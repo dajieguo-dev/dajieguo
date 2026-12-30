@@ -1598,6 +1598,10 @@ fn tool_mode_picker(model: &Entity<Model>, current: djg_core::ToolMode, compact:
                 let id = id.to_owned();
                 let shown = state.clone();
                 let model = model.clone();
+                let name = state
+                    .local(&id)
+                    .and_then(|i| i.package.upstream.as_ref())
+                    .map_or_else(|| name.to_string(), |u| format!("{name} {}", u.version()));
                 let label = ::djg_l10n::t!("本机工作流 · {}", name);
                 menu = menu.item(PopupMenuItem::new(label).checked(checked).on_click(move |_, window, cx| {
                     if checked {

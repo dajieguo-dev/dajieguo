@@ -4774,10 +4774,18 @@
   "附加插件 · 可以组合使用": "Add-ons · Combine as needed",
   "安装并启用": "Install and enable",
   "处理中…": "Working…",
-  "社区插件可以向模型添加指令、限制工具和调整执行预算。请先审阅提示，只启用信任的版本。": "Community plugins can add model instructions, restrict tools and adjust execution budgets. Review the prompts and enable only versions you trust.",
+  "社区插件可以控制工具调度、上下文恢复和回合结束方式。请先审阅提示，只启用信任的版本。": "Community plugins can control tool scheduling, context recovery and turn completion. Review the prompts and enable only versions you trust.",
   "重置": "Reset",
   "回退至 {}": "Roll back to {}",
   "更新至 {}": "Update to {}",
   "插件清单已刷新。": "Plugin catalog refreshed.",
-  "本机工作流 · {}": "Local workflow · {}"
+  "本机工作流 · {}": "Local workflow · {}",
+  "上下文超限，已保留工具输出首尾，正在重试。": "Context limit reached. Retrying with the start and end of tool outputs.",
+  "模型输出被截断，整批工具均未执行。请重新提交完整的调用。": "The response was truncated. No tools in this batch ran. Please submit complete calls again.",
+  "同步并切换到指定上游版本或完整标签": "Sync and switch to an upstream version or full tag",
+  "上游标签与适配包的提交不一致，已取消切换。": "The upstream tag no longer matches the adapter commit. Switch canceled.",
+  "未找到对应的上游版本，请刷新清单并选择已适配的版本。": "Upstream version unavailable. Refresh the list and select a supported release.",
+  "无法核对上游标签，请检查网络或 GitHub 请求限额。": "Could not verify the upstream tag. Check your connection or GitHub rate limit.",
+  "选择上游版本。切换前会联网核对 GitHub 标签与提交，使用本地 Rust 适配包。": "Select an upstream version. The app verifies the GitHub tag and commit online before activating the local Rust adapter.",
+  "同步并切换": "Sync and switch"
 }

@@ -1,0 +1,318 @@
+//! 受控调度。工作流只决定何时准备、派发和排空，不能提权或越过独占屏障。
+use super::*;
+use futures::future::BoxFuture;
+use std::collections::BTreeMap;
+use tokio::task::JoinSet;
+
+struct Completed {
+    call: ToolCall,
+    out: ToolOutput,
+    post: Option<(PendingToolCall, ToolContext)>,
+    started: Instant,
+}
+
+type Body = BoxFuture<'static, Completed>;
+
+fn rejected(call: ToolCall, out: ToolOutput, started: Instant) -> Body {
+    Box::pin(std::future::ready(Completed { call, out, post: None, started }))
+}
+
+impl Agent {
+    fn safe_call(&self, call: &ToolCall) -> bool {
+        // 动态工具可以在查询后被替换，只允许稳定注册的工具并行。
+        self.0.harness.tools().get(&call.name).is_some_and(|t| t.concurrency_safe())
+    }
+
+    pub(super) async fn execute_calls(&self, calls: Vec<ToolCall>, cancel: &CancellationToken, ts: &mut TurnState) {
+        let limit = self.0.harness.settings_for(&self.0.session.meta()).max_parallel_tools.max(1);
+        let mut jobs = JoinSet::new();
+        let mut ready = BTreeMap::new();
+        let (mut next, mut commit) = (0, 0);
+        let mut stopping = false;
+        while commit < calls.len() {
+            while let Some(done) = ready.remove(&commit) {
+                self.commit_call(done, cancel).await;
+                commit += 1;
+            }
+            if commit == calls.len() {
+                return;
+            }
+            if next < calls.len() && !stopping && jobs.len() < limit {
+                // 暂停先让已开始的工作结算，再等待恢复。
+                if jobs.is_empty() {
+                    stopping = !self.before_dispatch(cancel).await;
+                } else if cancel.is_cancelled() {
+                    stopping = true;
+                }
+            }
+            let signal = if next == calls.len()
+                || stopping
+                || (!jobs.is_empty() && *self.0.run_control.borrow() != RunControl::Running)
+            {
+                if jobs.is_empty() {
+                    self.interrupt_remaining(&calls[next..]);
+                    return;
+                }
+                Signal::Flush
+            } else if !self.safe_call(&calls[next]) {
+                if jobs.is_empty() { Signal::Exclusive } else { Signal::Barrier }
+            } else if jobs.len() >= limit {
+                Signal::Saturated
+            } else if jobs.is_empty() {
+                Signal::ParallelIdle
+            } else {
+                Signal::ParallelBusy
+            };
+            let command = ts.drive(signal);
+            match command {
+                Command::Inherit if next == 0 => {
+                    self.execute_legacy(calls, cancel).await;
+                    return;
+                }
+                Command::Serial if jobs.is_empty() => {
+                    self.run_tool_call(calls[next].clone(), cancel).await;
+                    commit += 1;
+                    next += 1;
+                }
+                Command::Spawn | Command::Prepare if matches!(signal, Signal::ParallelIdle | Signal::ParallelBusy) => {
+                    let index = next;
+                    let call = calls[index].clone();
+                    if command == Command::Prepare {
+                        // 先按模型顺序完成审批。已派发的工具在等待审批期间仍能运行。
+                        let body = self.prepare_call(call, cancel).await;
+                        jobs.spawn(async move { (index, body.await) });
+                    } else {
+                        let agent = self.clone();
+                        let token = cancel.clone();
+                        jobs.spawn(async move { (index, agent.prepare_call(call, &token).await.await) });
+                    }
+                    next += 1;
+                }
+                _ if !jobs.is_empty() => {
+                    while let Some(result) = jobs.join_next().await {
+                        let (index, done) = result.expect("tool worker failed");
+                        ready.insert(index, done);
+                        if command == Command::WaitAny || (command == Command::WaitHead && index == commit) {
+                            break;
+                        }
+                        // 屏障排空时可逐项提交，避免等待后序长任务才让用户看到结果。
+                        while let Some(done) = ready.remove(&commit) {
+                            self.commit_call(done, cancel).await;
+                            commit += 1;
+                        }
+                    }
+                }
+                _ => {
+                    // 原生扩展给出无效动作时也不能越过边界。
+                    self.interrupt_remaining(&calls[next..]);
+                    return;
+                }
+            }
+        }
+    }
+
+    async fn run_tool_call(&self, call: ToolCall, cancel: &CancellationToken) {
+        let done = self.prepare_call(call, cancel).await.await;
+        self.commit_call(done, cancel).await;
+    }
+
+    async fn commit_call(&self, mut done: Completed, cancel: &CancellationToken) {
+        if let Some((pending, cx)) = done.post {
+            for hook in self.0.harness.hooks() {
+                hook.post_tool(&pending, &cx, &mut done.out).await;
+            }
+        }
+        self.record_result(&done.call, done.out, done.started, cancel).await;
+    }
+    fn interrupt_remaining(&self, calls: &[ToolCall]) {
+        let kinds = calls
+            .iter()
+            .map(|c| EventKind::ToolResult {
+                call_id: c.id.clone(),
+                name: c.name.clone(),
+                content: ::djg_l10n::t!("[已中断：该工具调用没有执行]").to_string(),
+                is_error: true,
+                status: Some(RunStatus::Interrupted),
+                display: None,
+                duration_ms: 0,
+                images: Vec::new(),
+            })
+            .collect();
+        self.0.session.append_many(kinds);
+    }
+    async fn execute_legacy(&self, calls: Vec<ToolCall>, cancel: &CancellationToken) {
+        let h = &self.0.harness;
+        let max_par = h.settings_for(&self.0.session.meta()).max_parallel_tools.max(1);
+        let safe: Vec<bool> =
+            calls.iter().map(|c| h.tools().get(&c.name).map(|t| t.concurrency_safe()).unwrap_or(false)).collect();
+        let mut i = 0;
+        while i < calls.len() {
+            if !self.before_dispatch(cancel).await {
+                self.interrupt_remaining(&calls[i..]);
+                return;
+            }
+            if safe[i] {
+                let mut j = i + 1;
+                while j < calls.len() && safe[j] && j - i < max_par {
+                    j += 1;
+                }
+                let futs = calls[i..j].iter().cloned().map(|c| async move { self.run_tool_call(c, cancel).await });
+                futures::future::join_all(futs).await;
+                i = j;
+            } else {
+                self.run_tool_call(calls[i].clone(), cancel).await;
+                i += 1;
+            }
+        }
+    }
+
+    async fn prepare_call(&self, call: ToolCall, cancel: &CancellationToken) -> Body {
+        let started = Instant::now();
+        let mut recorded_call = call.clone();
+        let concealed = crate::memory::omit_memory_argument(&mut recorded_call);
+        let h = &self.0.harness;
+        let session = &self.0.session;
+        let meta = session.meta();
+
+        let tool = h.session_tool(&call.name, &meta).filter(|t| h.tool_visible(t.as_ref(), &meta));
+        let Some(tool) = tool else {
+            let names: Vec<String> = h.visible_tools(&meta).iter().map(|t| t.name().to_string()).collect();
+            session
+                .append_async(EventKind::ToolCall {
+                    call_id: call.id.clone(),
+                    name: call.name.clone(),
+                    arguments: recorded_call.arguments.clone(),
+                    tool_kind: ToolKind::Other,
+                    summary: call.name.clone(),
+                })
+                .await;
+            return rejected(
+                call.clone(),
+                ToolOutput::err(::djg_l10n::t!(
+                    "工具「{}」不存在，或在当前模式下不可用。可用工具：{}",
+                    call.name,
+                    names.join(", ")
+                )),
+                started,
+            );
+        };
+        let kind = tool.kind();
+
+        if call.args_invalid() {
+            session
+                .append_async(EventKind::ToolCall {
+                    call_id: call.id.clone(),
+                    name: call.name.clone(),
+                    arguments: recorded_call.arguments.clone(),
+                    tool_kind: kind,
+                    summary: call.name.clone(),
+                })
+                .await;
+            let raw = recorded_call.arguments.as_str().unwrap_or_default();
+            let preview: String = raw.chars().take(200).collect();
+            return rejected(
+                call,
+                ToolOutput::err(
+                    ::djg_l10n::t!("工具参数不是合法的 JSON（输出可能被截断）：{preview}\n请重新生成完整且合法的 JSON 参数。"; preview: preview),
+                ),
+                started,
+            );
+        }
+
+        // 项目上下文的排除规则：碰到被排除的路径就不执行，也不去读它的内容（连审批预览都不生成）
+        if let Some(reason) = h.context_refusal(tool.as_ref(), &call.arguments, &meta.workspace) {
+            session
+                .append_async(EventKind::ToolCall {
+                    call_id: call.id.clone(),
+                    name: call.name.clone(),
+                    arguments: recorded_call.arguments.clone(),
+                    tool_kind: kind,
+                    summary: call.name.clone(),
+                })
+                .await;
+            return rejected(call, ToolOutput::err(reason), started);
+        }
+
+        let cx = ToolContext {
+            harness: h.clone(),
+            session: session.clone(),
+            call_id: call.id.clone(),
+            cancel: cancel.clone(),
+            workspace: meta.workspace.clone(),
+            observer: self.0.observer.clone(),
+            depth: meta.depth(),
+            root_run_id: meta
+                .parent
+                .as_ref()
+                .and_then(|parent| parent.root_run_id)
+                .or_else(|| self.0.control.lock().run_id),
+        };
+        let intent = tool.intent(if concealed { &recorded_call.arguments } else { &call.arguments }, &cx);
+        session
+            .append_async(EventKind::ToolCall {
+                call_id: call.id.clone(),
+                name: call.name.clone(),
+                arguments: recorded_call.arguments.clone(),
+                tool_kind: kind,
+                summary: intent.summary.clone(),
+            })
+            .await;
+        let edit_paths = if kind == ToolKind::Edit {
+            intent.paths.iter().map(|path| path.canonicalize().ok()).collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let pending = PendingToolCall { call: call.clone(), kind, intent };
+
+        let mut denied: Option<String> = None;
+        for hook in h.hooks() {
+            if let ToolGate::Deny(reason) = hook.pre_tool(&pending, &cx).await {
+                denied = Some(reason);
+                break;
+            }
+        }
+
+        let cancel = cancel.clone();
+        let session = session.clone();
+        Box::pin(async move {
+            let out = match denied {
+                Some(reason) => ToolOutput::err(reason),
+                None if cancel.is_cancelled() => ToolOutput::err(::djg_l10n::t!("任务已中断。")),
+                None if kind == ToolKind::Edit
+                    && (pending
+                        .intent
+                        .paths
+                        .iter()
+                        .zip(edit_paths)
+                        .any(|(path, original)| original != path.canonicalize().ok())
+                        || tool.intent(&call.arguments, &cx).detail != pending.intent.detail) =>
+                {
+                    ToolOutput::err(::djg_l10n::t!("文件在审批期间发生变化，请重新读取并申请修改。"))
+                }
+                None if matches!(
+                    kind,
+                    ToolKind::Edit | ToolKind::Execute | ToolKind::Computer | ToolKind::Browser | ToolKind::Mcp
+                ) && session.save_error().is_some() =>
+                {
+                    ToolOutput::err(::djg_l10n::t!("会话记录尚未保存，已暂停会产生改动的操作。"))
+                }
+                None => {
+                    let exec = tool.execute(call.arguments.clone(), cx.clone());
+                    tokio::pin!(exec);
+                    tokio::select! {
+                        out = &mut exec => out,
+                        _ = cancel.cancelled() => {
+                            // 给工具 3 秒做清理（杀子进程等），之后强行丢弃。
+                            match tokio::time::timeout(Duration::from_secs(3), &mut exec).await {
+                                Ok(out) => out,
+                                Err(_) => ToolOutput::err(::djg_l10n::t!("[已中断]")),
+                            }
+                        }
+                    }
+                }
+            };
+
+            Completed { call, out, post: Some((pending, cx)), started }
+        })
+    }
+}

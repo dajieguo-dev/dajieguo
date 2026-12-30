@@ -19,7 +19,7 @@ use crate::{AppPaths, ConfigStore, atomic};
 use runtime::{Profile, Runtime};
 
 pub const REPOSITORY: &str = "https://github.com/dajieguo-dev/dajieguo-plugins";
-const URL: &str = "https://raw.githubusercontent.com/dajieguo-dev/dajieguo-plugins/main/catalog.json";
+const URL: &str = "https://raw.githubusercontent.com/dajieguo-dev/dajieguo-plugins/main/catalog-v2.json";
 const BUNDLED: &[u8] = include_bytes!("bundled.json");
 const MAX_CATALOG: usize = 512 * 1024;
 const MAX_STATE: usize = 4 * MAX_CATALOG;
@@ -41,11 +41,41 @@ pub enum Kind {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
+pub struct Upstream {
+    pub repo: String,
+    pub tag: String,
+    pub commit: String,
+}
+
+impl Upstream {
+    fn valid(&self) -> bool {
+        let component = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 100
+                && s != "."
+                && s != ".."
+                && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        };
+        self.repo.split_once('/').is_some_and(|(owner, repo)| component(owner) && component(repo))
+            && component(&self.tag)
+            && self.commit.len() == 40
+            && self.commit.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+
+    pub fn version(&self) -> &str {
+        self.tag.rsplit_once("-v").map(|(_, v)| v).unwrap_or_else(|| self.tag.strip_prefix('v').unwrap_or(&self.tag))
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Package {
     pub id: String,
     pub name: String,
     pub kind: Kind,
     pub version: [u16; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<Upstream>,
     zh: String,
     en: String,
     pub prompts: Vec<String>,
@@ -59,13 +89,35 @@ impl Package {
         format!("{a}.{b}.{c}")
     }
 
+    pub fn release_text(&self) -> String {
+        let version = self.version_text();
+        self.upstream.as_ref().map_or_else(|| version.clone(), |u| format!("{version} · {}", u.tag))
+    }
+
+    fn tag(&self) -> Option<&str> {
+        self.upstream.as_ref().map(|u| u.tag.as_str())
+    }
+
+    fn compatible(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && match (&self.upstream, &other.upstream) {
+                (Some(a), Some(b)) => {
+                    a.repo == b.repo
+                        && (a.tag != b.tag
+                            || (a.commit == b.commit && (self.version != other.version || self == other)))
+                }
+                _ => self.version != other.version || self == other,
+            }
+    }
+
     pub fn description(&self) -> &str {
         if djg_l10n::code().starts_with("zh") { &self.zh } else { &self.en }
     }
 
     fn compile(&self, profile: &mut Profile) -> Result<(), String> {
         let text_ok = |s: &str, max: usize| !s.trim().is_empty() && s.len() <= max && !s.chars().any(char::is_control);
-        if self.id.is_empty()
+        if self.upstream.as_ref().is_some_and(|u| self.kind != Kind::Harness || !u.valid())
+            || self.id.is_empty()
             || self.id.len() > 48
             || !self.id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
             || !text_ok(&self.name, 64)
@@ -90,6 +142,8 @@ impl Package {
 struct Catalog {
     schema: u32,
     plugins: Vec<Package>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    variants: Vec<Package>,
 }
 
 impl Catalog {
@@ -99,14 +153,32 @@ impl Catalog {
         }
         let catalog: Self = serde_json::from_slice(bytes).map_err(|_| invalid())?;
         let mut ids = BTreeSet::new();
-        if catalog.schema != 1 || catalog.plugins.is_empty() || catalog.plugins.len() > 48 {
+        if !matches!(catalog.schema, 1 | 2) || catalog.plugins.is_empty() || catalog.plugins.len() > 48 {
+            return Err(invalid());
+        }
+        let mut versions = BTreeSet::new();
+        if catalog.variants.len() > 96 || (catalog.schema == 1 && !catalog.variants.is_empty()) {
             return Err(invalid());
         }
         for package in &catalog.plugins {
             if !ids.insert(&package.id) {
                 return Err(invalid());
             }
-            package.compile(&mut Profile::default())?;
+        }
+        for package in catalog.plugins.iter().chain(&catalog.variants) {
+            let base = catalog.plugins.iter().find(|p| p.id == package.id).ok_or_else(invalid)?;
+            if base.version != package.version
+                || base.kind != package.kind
+                || base.upstream.as_ref().map(|u| &u.repo) != package.upstream.as_ref().map(|u| &u.repo)
+                || !versions.insert((&package.id, package.upstream.as_ref().map(Upstream::version)))
+            {
+                return Err(invalid());
+            }
+            let mut profile = Profile::default();
+            package.compile(&mut profile)?;
+            if package.kind == Kind::Harness && (catalog.schema == 2) != profile.has_driver() {
+                return Err(invalid());
+            }
         }
         Ok(catalog)
     }
@@ -150,6 +222,27 @@ impl Snapshot {
         self.catalog.plugins.iter().find(|p| p.id == id)
     }
 
+    pub fn releases<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a Package> {
+        self.catalog.plugins.iter().chain(&self.catalog.variants).filter(move |p| p.id == id && p.upstream.is_some())
+    }
+
+    fn release(&self, id: &str, version: &str) -> Option<&Package> {
+        self.catalog
+            .plugins
+            .iter()
+            .chain(&self.catalog.variants)
+            .find(|p| p.id == id && p.upstream.as_ref().is_some_and(|u| u.tag == version || u.version() == version))
+    }
+
+    pub fn update_for(&self, id: &str) -> Option<&Package> {
+        let local = &self.local(id)?.package;
+        let target = match local.tag() {
+            Some(tag) => self.release(id, tag)?,
+            None => self.available(id)?,
+        };
+        (target.version > local.version).then_some(target)
+    }
+
     pub fn local(&self, id: &str) -> Option<&Installed> {
         self.installed.iter().find(|i| i.package.id == id)
     }
@@ -176,13 +269,18 @@ impl Snapshot {
                 }
                 harness = true;
             }
-            if let Some(candidate) = self.available(&p.id)
-                && (p.kind != candidate.kind || (p.version == candidate.version && p != candidate))
+            if self.available(&p.id).is_some_and(|candidate| !p.compatible(candidate))
+                || self.releases(&p.id).any(|candidate| !p.compatible(candidate))
             {
                 return Err(invalid());
             }
             if let Some(old) = &item.previous {
-                if old.id != p.id || old.kind != p.kind || old.version >= p.version {
+                if old.id != p.id
+                    || !old.compatible(p)
+                    || old.version > p.version
+                    || old == p
+                    || self.releases(&p.id).any(|candidate| !old.compatible(candidate))
+                {
                     return Err(invalid());
                 }
                 old.compile(&mut Profile::default())?;
@@ -220,11 +318,9 @@ impl Snapshot {
                 self.installed.remove(index.ok_or_else(missing)?);
             }
             Action::Update => {
-                let candidate = self.available(id).ok_or_else(missing)?.clone();
+                let candidate =
+                    self.update_for(id).ok_or_else(|| ::djg_l10n::t!("没有可用的更高版本。").to_string())?.clone();
                 let item = &mut self.installed[index.ok_or_else(missing)?];
-                if candidate.version <= item.package.version || candidate.kind != item.package.kind {
-                    return Err(::djg_l10n::t!("没有可用的更高版本。").into());
-                }
                 item.previous = Some(std::mem::replace(&mut item.package, candidate));
             }
             Action::Rollback => {
@@ -414,11 +510,12 @@ impl Center {
     pub fn import_catalog(&self, snapshot: &Arc<Snapshot>, bytes: &[u8]) -> Result<(), String> {
         let catalog = Catalog::parse(bytes)?;
         self.change(snapshot, |s| {
-            for package in &catalog.plugins {
-                if let Some(old) = s.available(&package.id)
-                    && (old.version > package.version
-                        || old.kind != package.kind
-                        || old.version == package.version && old != package)
+            if catalog.schema < s.catalog.schema {
+                return Err(invalid());
+            }
+            for package in catalog.plugins.iter().chain(&catalog.variants) {
+                if s.available(&package.id).is_some_and(|old| old.version > package.version || !old.compatible(package))
+                    || s.releases(&package.id).any(|old| !old.compatible(package))
                 {
                     return Err(invalid());
                 }
@@ -429,19 +526,110 @@ impl Center {
         })
     }
 
+    fn activate_verified(&self, shown: &Arc<Snapshot>, package: &Package, commit: &str) -> Result<(), String> {
+        if package.upstream.as_ref().is_none_or(|u| u.commit != commit) {
+            return Err(::djg_l10n::t!("上游标签与适配包的提交不一致，已取消切换。").into());
+        }
+        self.change(shown, |state| {
+            state.apply(Action::Enable, &package.id)?;
+            let item = state.installed.iter_mut().find(|i| i.package.id == package.id).ok_or_else(invalid)?;
+            if item.package.version > package.version {
+                return Err(invalid());
+            }
+            if item.package != *package {
+                let previous = std::mem::replace(&mut item.package, package.clone());
+                item.previous = shown.local(&package.id).map(|_| previous);
+            }
+            Ok(())
+        })
+    }
+
+    pub async fn sync_release(
+        self: &Arc<Self>,
+        shown: Arc<Snapshot>,
+        config: Arc<ConfigStore>,
+        id: &str,
+        version: &str,
+    ) -> Result<(), String> {
+        let package = shown
+            .release(id, version)
+            .ok_or_else(|| ::djg_l10n::t!("未找到对应的上游版本，请刷新清单并选择已适配的版本。"))?
+            .clone();
+        let source = package.upstream.as_ref().filter(|u| u.valid()).ok_or_else(invalid)?;
+        let bytes = fetch(config, Some(source)).await?;
+        let commit = resolve_tag(&bytes, &source.tag)
+            .ok_or_else(|| ::djg_l10n::t!("无法核对上游标签，请检查网络或 GitHub 请求限额。"))?
+            .to_owned();
+        let center = self.clone();
+        tokio::task::spawn_blocking(move || center.activate_verified(&shown, &package, &commit))
+            .await
+            .map_err(|_| invalid())?
+    }
+
     pub async fn refresh(self: &Arc<Self>, config: Arc<ConfigStore>) -> Result<(), String> {
         let snapshot = self.snapshot();
-        let bytes = fetch(config).await?;
+        let bytes = fetch(config, None).await?;
         let center = self.clone();
         tokio::task::spawn_blocking(move || center.import_catalog(&snapshot, &bytes)).await.map_err(|_| invalid())?
     }
 }
 
-async fn fetch(config: Arc<ConfigStore>) -> Result<Vec<u8>, String> {
-    let network = || ::djg_l10n::t!("无法获取 GitHub 插件清单，请检查网络或代理设置。").to_string();
+// Git 协议 v2 的只读 ls-refs。仅请求单个标签前缀，不下载仓库，不需要本机 Git 或 API 凭据。
+fn tag_query(tag: &str) -> String {
+    let prefix = format!("ref-prefix refs/tags/{tag}\n");
+    format!("0014command=ls-refs\n00010009peel\n{:04x}{prefix}0000", prefix.len() + 4)
+}
+
+fn resolve_tag<'a>(mut bytes: &'a [u8], tag: &str) -> Option<&'a str> {
+    let expected = format!("refs/tags/{tag}");
+    let mut found = None;
+    while bytes != b"0000" {
+        let size = usize::from_str_radix(std::str::from_utf8(bytes.get(..4)?).ok()?, 16).ok()?;
+        let line = std::str::from_utf8(bytes.get(4..size)?).ok()?;
+        bytes = bytes.get(size..)?;
+        let mut fields = line.split_ascii_whitespace();
+        let object = fields.next()?;
+        if fields.next()? == expected {
+            if found.is_some() {
+                return None;
+            }
+            // 带注释标签的首列是标签对象，需取 peeled 对应的提交。
+            let commit = fields.find_map(|f| f.strip_prefix("peeled:")).unwrap_or(object);
+            if commit.len() != 40 || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            found = Some(commit);
+        }
+    }
+    found
+}
+
+async fn fetch(config: Arc<ConfigStore>, upstream: Option<&Upstream>) -> Result<Vec<u8>, String> {
+    let network = || {
+        if upstream.is_some() {
+            ::djg_l10n::t!("无法核对上游标签，请检查网络或 GitHub 请求限额。").to_string()
+        } else {
+            ::djg_l10n::t!("无法获取 GitHub 插件清单，请检查网络或代理设置。").to_string()
+        }
+    };
     let client = crate::llm_http::Http::new(config).client().map_err(|_| network())?;
-    let request = client.get(URL).timeout(Duration::from_secs(25)).build().map_err(|_| network())?;
-    let mut monitor = crate::netlog::begin_reqwest(crate::netlog::NetworkSource::Update, "plugin_catalog", &request);
+    let request = if let Some(source) = upstream {
+        client
+            .post(format!("https://github.com/{}.git/git-upload-pack", source.repo))
+            .header("Git-Protocol", "version=2")
+            .header("Content-Type", "application/x-git-upload-pack-request")
+            .header("Accept", "application/x-git-upload-pack-result")
+            .body(tag_query(&source.tag))
+    } else {
+        client.get(URL)
+    }
+    .header("User-Agent", "Dajieguo");
+    let request = request.timeout(Duration::from_secs(25)).build().map_err(|_| network())?;
+    let mut monitor = crate::netlog::begin_reqwest(
+        crate::netlog::NetworkSource::Update,
+        if upstream.is_some() { "plugin_release" } else { "plugin_catalog" },
+        &request,
+    );
     let result = async {
         let mut response = client.execute(request).await.map_err(|_| network())?;
         if let Some(log) = &mut monitor {
