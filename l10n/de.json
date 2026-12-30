@@ -3406,5 +3406,10 @@
  "按需检索（推荐）": "Bei Bedarf suchen (Empfohlen)",
  "全部列出": "Alle auflisten",
  "技能加载方式": "Ladeweg für Skills",
- "按需检索时，技能较多（默认超过 24 个或清单超 4000 字符）只内联项目技能，其余由 AI 通过 skill_search 按任务搜索后加载，节省上下文 Token；全部列出适合技能较少的场景。": "Bei der Suche bei Bedarf werden bei vielen Skills (standardmäßig über 24 oder über 4000 Zeichen Liste) nur Projekt-Skills eingebettet. Die KI findet den Rest über skill_search und lädt ihn bei Bedarf, was Kontext-Tokens spart. „Alle auflisten“ eignet sich für wenige Skills."
+ "按需检索时，技能较多（默认超过 24 个或清单超 4000 字符）只内联项目技能，其余由 AI 通过 skill_search 按任务搜索后加载，节省上下文 Token；全部列出适合技能较少的场景。": "Bei der Suche bei Bedarf werden bei vielen Skills (standardmäßig über 24 oder über 4000 Zeichen Liste) nur Projekt-Skills eingebettet. Die KI findet den Rest über skill_search und lädt ihn bei Bedarf, was Kontext-Tokens spart. „Alle auflisten“ eignet sich für wenige Skills.",
+ "不支持回合驱动 {} 要求的协议版本。": "Die vom Agententreiber {} benötigte Protokollversion wird nicht unterstützt.",
+ "回合驱动返回了无效动作。": "Der Agententreiber hat eine ungültige Aktion zurückgegeben.",
+ "回合驱动执行失败。": "Der Agententreiber ist fehlgeschlagen.",
+ "回合驱动不能切换到此模型。": "Der Agententreiber kann nicht zu diesem Modell wechseln.",
+ "工具定义已变化，请重新发起调用。": "Die Werkzeugdefinition hat sich geändert. Bitte rufen Sie das Werkzeug erneut auf."
 }

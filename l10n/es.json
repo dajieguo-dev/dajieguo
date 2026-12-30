@@ -3406,5 +3406,10 @@
  "按需检索（推荐）": "Buscar bajo demanda (Recomendado)",
  "全部列出": "Listar todas",
  "技能加载方式": "Modo de carga de habilidades",
- "按需检索时，技能较多（默认超过 24 个或清单超 4000 字符）只内联项目技能，其余由 AI 通过 skill_search 按任务搜索后加载，节省上下文 Token；全部列出适合技能较少的场景。": "Con búsqueda bajo demanda, si hay muchas habilidades (más de 24 por defecto o más de 4000 caracteres de lista), solo se muestran las del proyecto y la IA busca el resto con skill_search y las carga según la tarea, ahorrando tokens de contexto. Listar todas conviene cuando tienes pocas habilidades."
+ "按需检索时，技能较多（默认超过 24 个或清单超 4000 字符）只内联项目技能，其余由 AI 通过 skill_search 按任务搜索后加载，节省上下文 Token；全部列出适合技能较少的场景。": "Con búsqueda bajo demanda, si hay muchas habilidades (más de 24 por defecto o más de 4000 caracteres de lista), solo se muestran las del proyecto y la IA busca el resto con skill_search y las carga según la tarea, ahorrando tokens de contexto. Listar todas conviene cuando tienes pocas habilidades.",
+ "不支持回合驱动 {} 要求的协议版本。": "La versión del protocolo que requiere el controlador del agente {} no es compatible.",
+ "回合驱动返回了无效动作。": "El controlador del agente devolvió una acción no válida.",
+ "回合驱动执行失败。": "Falló la ejecución del controlador del agente.",
+ "回合驱动不能切换到此模型。": "El controlador del agente no puede cambiar a este modelo.",
+ "工具定义已变化，请重新发起调用。": "La definición de la herramienta ha cambiado. Vuelve a solicitar la llamada."
 }

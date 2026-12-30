@@ -3406,5 +3406,10 @@
  "按需检索（推荐）": "Recherche à la demande (Recommandé)",
  "全部列出": "Tout afficher",
  "技能加载方式": "Mode de chargement des compétences",
- "按需检索时，技能较多（默认超过 24 个或清单超 4000 字符）只内联项目技能，其余由 AI 通过 skill_search 按任务搜索后加载，节省上下文 Token；全部列出适合技能较少的场景。": "En mode à la demande, lorsqu'il y a beaucoup de compétences (plus de 24 par défaut ou plus de 4 000 caractères de liste), seules les compétences du projet sont intégrées et l'IA trouve les autres via skill_search pour les charger, ce qui économise des tokens. Tout afficher convient à peu de compétences."
+ "按需检索时，技能较多（默认超过 24 个或清单超 4000 字符）只内联项目技能，其余由 AI 通过 skill_search 按任务搜索后加载，节省上下文 Token；全部列出适合技能较少的场景。": "En mode à la demande, lorsqu'il y a beaucoup de compétences (plus de 24 par défaut ou plus de 4 000 caractères de liste), seules les compétences du projet sont intégrées et l'IA trouve les autres via skill_search pour les charger, ce qui économise des tokens. Tout afficher convient à peu de compétences.",
+ "不支持回合驱动 {} 要求的协议版本。": "La version du protocole requise par le pilote d’agent {} n’est pas prise en charge.",
+ "回合驱动返回了无效动作。": "Le pilote d’agent a renvoyé une action non valide.",
+ "回合驱动执行失败。": "L’exécution du pilote d’agent a échoué.",
+ "回合驱动不能切换到此模型。": "Le pilote d’agent ne peut pas basculer vers ce modèle.",
+ "工具定义已变化，请重新发起调用。": "La définition de l’outil a changé. Veuillez relancer l’appel."
 }
