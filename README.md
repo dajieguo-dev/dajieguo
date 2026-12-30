@@ -53,7 +53,7 @@ Most AI coding tools force you to choose between a heavy Electron wrapper, a ter
 
 **Desktop** — [Download for macOS, Windows, or Linux](https://dajieguo.dev/en/download), then open **Settings → About → Offline demo**. Send the example request, deny the first edit, retry and allow it once, then restore the file.
 
-**From source (CLI)** — With Rust 1.97+ and a [native build toolchain](CONTRIBUTING.md), run from the repository root:
+**From source (CLI)** — With Rust 1.100+ and a [native build toolchain](CONTRIBUTING.md), run from the repository root:
 
 ```sh
 cargo run --locked -p djg-cli -- demo

@@ -34,6 +34,7 @@ pub fn platform() -> String {
 
 /// 取官网上这个平台的最新版本。`proxy` 是设置里的代理地址，没有就按环境变量走。
 pub async fn latest(platform: &str, proxy: Option<&str>) -> Result<Release, String> {
+    crate::llm_http::ensure_tls_provider();
     let mut builder = reqwest::Client::builder()
         .https_only(true)
         .connect_timeout(Duration::from_secs(10))

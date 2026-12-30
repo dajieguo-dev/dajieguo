@@ -190,7 +190,7 @@ pub struct StepTiming {
 impl StepTiming {
     /// 每秒生成的 token 数。流太短（不到 0.3 秒，或不到 8 个 token）时误差大过数字本身，不给。
     pub fn tps(&self) -> Option<f32> {
-        (self.gen_ms >= 300 && self.tokens >= 8).then(|| self.tokens as f32 * 1000.0 / self.gen_ms as f32)
+        (self.gen_ms >= 300 && self.tokens >= 8).then_some(self.tokens as f32 * 1000.0 / self.gen_ms as f32)
     }
 }
 

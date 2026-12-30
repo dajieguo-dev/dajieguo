@@ -7,10 +7,7 @@ use chrono::{Local, NaiveTime, TimeDelta, TimeZone};
 use djg_core::schedule::{RunRecord, RunStatus, Schedule, Task, WorkflowMember};
 use djg_plugins::{App as Core, AppPaths};
 use gpui_kit::component::WindowExt as _;
-use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Bounds, Entity, Point, Render, TestAppContext, Window, WindowBounds,
-    WindowOptions, px, size,
-};
+use gpui_kit::{AnyWindowHandle, App, AppContext as _, Entity, Render, TestAppContext, Window, px, size};
 
 /// 临时数据目录和它上面的引擎运行时；离开作用域就清掉。
 pub struct Rig {
@@ -86,15 +83,14 @@ pub fn open<V: Render>(
     cx: &mut TestAppContext,
     build: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
 ) -> (AnyWindowHandle, Entity<V>) {
-    cx.update(|cx| {
-        let bounds = Bounds { origin: Point::default(), size: size(px(900.), px(700.)) };
-        gpui_kit::open_window(
-            WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() },
-            cx,
-            build,
-        )
-        .expect("open a test window")
-    })
+    // gpui_kit::open_window 改为异步且要求 'static 闭包；测试里沿用同步窗口并包同一层 Base Root。
+    let mut content = None;
+    let window = cx.open_window(size(px(900.), px(700.)), |window, cx| {
+        let view = build(window, cx);
+        content = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+    (window.into(), content.expect("open a test window"))
 }
 
 /// 把窗口完整地画一帧：布局、绘制里有 panic 会在这里暴露。

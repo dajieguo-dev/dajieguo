@@ -678,6 +678,7 @@ async fn respond(socket: &mut TcpStream, status: u16, headers: &[(&str, &str)], 
 
 /// 和应用里用的一样：不跟随重定向。
 fn http_client() -> reqwest::Client {
+    crate::llm_http::ensure_tls_provider();
     reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap()
 }
 

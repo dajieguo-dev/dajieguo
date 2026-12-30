@@ -894,7 +894,7 @@ impl Telemetry {
 
     pub fn avg_tps(&self) -> Option<f32> {
         (self.gen_ms_sum > 0 && self.gen_output_tokens > 0)
-            .then(|| self.gen_output_tokens as f32 * 1000. / self.gen_ms_sum as f32)
+            .then_some(self.gen_output_tokens as f32 * 1000. / self.gen_ms_sum as f32)
     }
 
     pub fn cache_hit_ratio(&self) -> Option<f32> {
@@ -968,6 +968,6 @@ impl ModelTelemetry {
 
     pub fn avg_tps(&self) -> Option<f32> {
         (self.gen_ms_sum > 0 && self.gen_output_tokens > 0)
-            .then(|| self.gen_output_tokens as f32 * 1000. / self.gen_ms_sum as f32)
+            .then_some(self.gen_output_tokens as f32 * 1000. / self.gen_ms_sum as f32)
     }
 }

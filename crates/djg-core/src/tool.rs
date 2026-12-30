@@ -546,8 +546,7 @@ impl FileObserver {
 }
 
 pub fn content_digest(content: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    format!("{:x}", Sha256::digest(content))
+    crate::sha256_hex(content)
 }
 
 static SAVE_PATH_LOCKS: std::sync::LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> =

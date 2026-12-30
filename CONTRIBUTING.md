@@ -19,9 +19,9 @@ For broad changes describe the user task, constraints and acceptance test first.
 
 ## Build locally · 本地构建
 
-Use stable Rust ≥ 1.97 with Cargo. CI uses 1.99.1. Python 3 runs repository and localization checks. The optional account Worker needs Node 22.6+ and pnpm. No signing credentials or production services are needed.
+Use stable Rust ≥ 1.100 with Cargo. CI uses 1.101.0. Python 3 runs repository and localization checks. The optional account Worker needs Node 22.6+ and pnpm. No signing credentials or production services are needed.
 
-使用 Rust 1.97 或更新版，CI 采用 1.99.1。仓库检查与多语言校验使用 Python 3。可选账号服务需要 Node 22.6+ 和 pnpm。本地开发无需签名凭据或生产服务。
+使用 Rust 1.100 或更新版，CI 采用 1.101.0。仓库检查与多语言校验使用 Python 3。可选账号服务需要 Node 22.6+ 和 pnpm。本地开发无需签名凭据或生产服务。
 
 - **macOS** · Xcode command line tools, plus the Metal compiler for the GUI. 桌面端还需 Metal 编译器。
 - **Linux** · See the [Ubuntu build dependencies](scripts/linux/Dockerfile). With Docker, run `bash scripts/linux/build.sh --arch x64 --test`. ARM64 可改用 `--arch arm64`。

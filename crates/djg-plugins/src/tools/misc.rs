@@ -271,6 +271,7 @@ impl WebFetchTool {
             }
             attempt.follow()
         });
+        crate::llm_http::ensure_tls_provider();
         let mut builder = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .user_agent(concat!(

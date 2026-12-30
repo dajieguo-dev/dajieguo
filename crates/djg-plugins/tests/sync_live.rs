@@ -112,6 +112,7 @@ async fn 真实服务端上的后台自动同步_权限隔离与端到端密钥�
         return;
     };
     let rt = tokio::runtime::Handle::current();
+    djg_plugins::ensure_tls_provider();
     let http = reqwest::Client::new();
 
     let dir_a = TempHome(std::env::temp_dir().join(format!("djg-live-a-{}", djg_core::new_id())));

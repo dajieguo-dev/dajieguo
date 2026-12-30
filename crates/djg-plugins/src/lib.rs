@@ -16,6 +16,7 @@ pub mod file_parse;
 pub mod gemini;
 pub mod git;
 mod llm_http;
+pub use llm_http::ensure_tls_provider;
 pub mod mcp;
 pub mod netlog;
 pub mod openai_chat;

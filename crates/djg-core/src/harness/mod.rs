@@ -867,12 +867,8 @@ impl Harness {
             return false;
         }
         // 提出记忆草稿要等用户确认：子任务和无人值守的定时任务身边没有人，全局任务没有项目，都不给这个工具
-        if tool.name() == PROPOSE_MEMORY_TOOL
-            && (depth > 0 || meta.is_scheduled() || !self.project_memory_mode(meta).proposes())
-        {
-            return false;
-        }
-        true
+        !(tool.name() == PROPOSE_MEMORY_TOOL
+            && (depth > 0 || meta.is_scheduled() || !self.project_memory_mode(meta).proposes()))
     }
 
     /// 这个会话名下的全部工具（还没按模式和角色筛）：全局注册的，加上各个动态来源只给它的那些。
@@ -2446,7 +2442,7 @@ pub(crate) fn model_recipient(provider: &ProviderConfig) -> String {
     digest.update(provider.protocol.as_bytes());
     digest.update([0]);
     digest.update(provider.base_url.trim().trim_end_matches('/').as_bytes());
-    format!("{:x}", digest.finalize())
+    crate::hex_lower(&digest.finalize())
 }
 
 pub(crate) struct UsageReceipt {

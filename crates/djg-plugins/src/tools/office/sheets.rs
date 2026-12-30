@@ -839,7 +839,7 @@ fn resolve_part_path(base_part: &str, target: &str) -> String {
     raw.join("/")
 }
 
-fn xml_attr_value(e: &quick_xml::events::BytesStart<'_>, key: &[u8]) -> Option<String> {
+fn xml_attr_value(e: &quick_xml::events::BytesStart<'_>, key: &str) -> Option<String> {
     for attr in e.attributes().flatten() {
         if attr.key.as_ref() == key
             && let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
@@ -858,9 +858,9 @@ fn worksheet_part_paths<R: Read + std::io::Seek>(archive: &mut ZipArchive<R>) ->
         reader.config_mut().trim_text(true);
         loop {
             match reader.read_event() {
-                Ok(XmlEvent::Start(e)) | Ok(XmlEvent::Empty(e)) if e.local_name().as_ref() == b"Relationship" => {
-                    let is_office_doc = xml_attr_value(&e, b"Type").is_some_and(|t| t.ends_with("/officeDocument"));
-                    if is_office_doc && let Some(target) = xml_attr_value(&e, b"Target") {
+                Ok(XmlEvent::Start(e)) | Ok(XmlEvent::Empty(e)) if e.local_name().as_ref() == "Relationship" => {
+                    let is_office_doc = xml_attr_value(&e, "Type").is_some_and(|t| t.ends_with("/officeDocument"));
+                    if is_office_doc && let Some(target) = xml_attr_value(&e, "Target") {
                         workbook_part = resolve_part_path("", &target);
                     }
                 }
@@ -878,11 +878,11 @@ fn worksheet_part_paths<R: Read + std::io::Seek>(archive: &mut ZipArchive<R>) ->
     reader.config_mut().trim_text(true);
     loop {
         match reader.read_event() {
-            Ok(XmlEvent::Start(e)) | Ok(XmlEvent::Empty(e)) if e.local_name().as_ref() == b"sheet" => {
+            Ok(XmlEvent::Start(e)) | Ok(XmlEvent::Empty(e)) if e.local_name().as_ref() == "sheet" => {
                 let mut rid = None;
                 for attr in e.attributes().flatten() {
                     let key = attr.key.as_ref();
-                    if key == b"r:id" || key == b"id" {
+                    if key == "r:id" || key == "id" {
                         rid = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0).ok().map(|v| v.into_owned());
                     }
                 }
@@ -906,8 +906,8 @@ fn worksheet_part_paths<R: Read + std::io::Seek>(archive: &mut ZipArchive<R>) ->
     reader.config_mut().trim_text(true);
     loop {
         match reader.read_event() {
-            Ok(XmlEvent::Start(e)) | Ok(XmlEvent::Empty(e)) if e.local_name().as_ref() == b"Relationship" => {
-                if let (Some(id), Some(target)) = (xml_attr_value(&e, b"Id"), xml_attr_value(&e, b"Target")) {
+            Ok(XmlEvent::Start(e)) | Ok(XmlEvent::Empty(e)) if e.local_name().as_ref() == "Relationship" => {
+                if let (Some(id), Some(target)) = (xml_attr_value(&e, "Id"), xml_attr_value(&e, "Target")) {
                     rid_target.insert(id, resolve_part_path(&workbook_part, &target));
                 }
             }
@@ -1075,7 +1075,7 @@ fn apply_xlsx_formulas(package: &[u8], formulas: &[(usize, String, String)]) -> 
     let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
     for i in 0..archive.len() {
         let file = archive.by_index(i).map_err(|e| ::djg_l10n::t!("读取压缩包条目失败：{}", e))?;
-        let name = file.name().to_string();
+        let name = file.name().map_err(|e| ::djg_l10n::t!("读取压缩包条目失败：{}", e))?.into_owned();
         if let Some(bytes) = replaced.get(&name) {
             let opts = SimpleFileOptions::default().compression_method(file.compression());
             writer.start_file(&name, opts).map_err(|e| ::djg_l10n::t!("写入压缩包条目 {} 失败：{}", name, e))?;
@@ -1429,7 +1429,7 @@ mod tests {
         let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
         for i in 0..archive.len() {
             let mut f = archive.by_index(i).unwrap();
-            let name = f.name().to_string();
+            let name = f.name().unwrap().into_owned();
             if name == "xl/_rels/workbook.xml.rels" || name == old_part {
                 let mut bytes = Vec::new();
                 f.read_to_end(&mut bytes).unwrap();

@@ -3,8 +3,7 @@
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use chacha20poly1305::aead::rand_core::RngCore;
-use chacha20poly1305::aead::{Aead, OsRng, Payload};
+use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
 use serde_json::{Value, json};
 use zeroize::{Zeroize, Zeroizing};
@@ -18,10 +17,10 @@ fn dek_wrap_aad(user_id: &str) -> String {
     format!("djg-dek-wrap-v2:{user_id}")
 }
 
-/// 用操作系统 CSPRNG（OsRng）填充任意长度数组。
+/// 用操作系统 CSPRNG（getrandom）填充任意长度数组。
 pub fn random_bytes<const N: usize>() -> [u8; N] {
     let mut out = [0u8; N];
-    OsRng.fill_bytes(&mut out);
+    getrandom::fill(&mut out).expect("OS CSPRNG failed");
     out
 }
 
@@ -82,7 +81,7 @@ fn seal(key: &[u8; 32], aad: &[u8], plain: &[u8]) -> String {
     let cipher = XChaCha20Poly1305::new_from_slice(key).expect("32-byte key is valid");
     let nonce = random_bytes::<24>();
     let ct = cipher
-        .encrypt(XNonce::from_slice(&nonce), Payload { msg: plain, aad })
+        .encrypt(&XNonce::from(nonce), Payload { msg: plain, aad })
         .expect("encryption of bounded in-memory payload succeeds");
     let mut packed = Vec::with_capacity(24 + ct.len());
     packed.extend_from_slice(&nonce);
@@ -96,8 +95,9 @@ fn open(key: &[u8; 32], aad: &[u8], packed_b64: &str) -> Option<Vec<u8>> {
         return None;
     }
     let (nonce, ct) = packed.split_at(24);
+    let nonce: [u8; 24] = nonce.try_into().ok()?;
     let cipher = XChaCha20Poly1305::new_from_slice(key).ok()?;
-    cipher.decrypt(XNonce::from_slice(nonce), Payload { msg: ct, aad }).ok()
+    cipher.decrypt(&XNonce::from(nonce), Payload { msg: ct, aad }).ok()
 }
 
 pub fn wrap_dek(kek: &[u8; 32], dek: &[u8; 32], user_id: &str) -> String {

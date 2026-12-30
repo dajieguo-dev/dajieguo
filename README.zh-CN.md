@@ -52,7 +52,7 @@
 
 **桌面端** — [下载 macOS、Windows 或 Linux 版](https://dajieguo.dev/download)，打开 **设置 → 关于 → 离线演示**。发送示例请求，先拒绝第一次编辑，再重试并允许一次，最后体验从恢复点还原。
 
-**从源码运行（命令行）** — 准备好 Rust 1.97+ 和[本机编译环境](CONTRIBUTING.md)，在仓库根目录执行：
+**从源码运行（命令行）** — 准备好 Rust 1.100+ 和[本机编译环境](CONTRIBUTING.md)，在仓库根目录执行：
 
 ```sh
 cargo run --locked -p djg-cli -- demo

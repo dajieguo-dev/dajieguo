@@ -4,7 +4,7 @@ AI 助手与开发者的操作指南：开发、发布与踩坑记录。架构�
 
 ## 1. 项目速览
 
-大结果（Dajieguo）：本地编程 Agent 桌面应用（Rust 2024 workspace，GPUI `gpui-kit =0.9.1`），支持 macOS、Windows、Linux（macOS 独有能力见第 6 节）。
+大结果（Dajieguo）：本地编程 Agent 桌面应用（Rust 2024 workspace，GPUI `gpui-kit =1.2.0`），支持 macOS、Windows、Linux（macOS 独有能力见第 6 节）。
 
 | 目录 | 内容 |
 | --- | --- |
@@ -24,7 +24,7 @@ AI 助手与开发者的操作指南：开发、发布与踩坑记录。架构�
 
 ## 2. 日常开发
 
-依赖：macOS + Xcode CLI 工具（Metal 编译器）、Rust ≥ 1.97；账号服务本地测试需 Node 22.6+ 与 `pnpm`；校验脚本需 `python3`；许可清单需 `cargo install cargo-about --locked`；发 Linux 需 Docker（Desktop/OrbStack）；发 Windows 需 `gh`（`brew install gh && gh auth login`）；Mac 上类型检查 Windows 需 `cargo install cargo-xwin --locked && rustup target add x86_64-pc-windows-msvc`。
+依赖：macOS + Xcode CLI 工具（Metal 编译器）、Rust ≥ 1.100；账号服务本地测试需 Node 22.6+ 与 `pnpm`；校验脚本需 `python3`；许可清单需 `cargo install cargo-about --locked`；发 Linux 需 Docker（Desktop/OrbStack）；发 Windows 需 `gh`（`brew install gh && gh auth login`）；Mac 上类型检查 Windows 需 `cargo install cargo-xwin --locked && rustup target add x86_64-pc-windows-msvc`。
 
 ```bash
 cargo run -p djg-app                 # 桌面应用

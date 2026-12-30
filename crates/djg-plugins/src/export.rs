@@ -2010,7 +2010,7 @@ mod answer_zip_tests {
         let mut archive = zip::ZipArchive::new(fs::File::open(&zip_path).unwrap()).unwrap();
         let mut names = Vec::new();
         for i in 0..archive.len() {
-            names.push(archive.by_index(i).unwrap().name().to_owned());
+            names.push(archive.by_index(i).unwrap().name().unwrap().into_owned());
         }
         let unique: HashSet<_> = names.iter().collect();
         assert_eq!(unique.len(), names.len(), "ZIP 内不能有重名条目：{names:?}");

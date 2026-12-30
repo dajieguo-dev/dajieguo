@@ -22,7 +22,7 @@
 | --- | --- | --- | --- | --- |
 | **DeepSeek Harness（dsh）** | MIT | TS | **主参考（架构与语义）** | 抄「设计」不抄代码：事件溯源、turn/step 生命周期、工具契约与描述、权限/沙箱三档、压缩、技能、子 Agent、DeepSeek 协议细节（`reasoning_content` 回传、缓存命中统计、错误分类） |
 | **Codex CLI** | Apache-2.0 | Rust | **主参考（Rust 实现模式 + 沙箱）** | macOS Seatbelt 策略（`sandbox-exec` + deny-default SBPL）按其思路重写并保留署名；审批/升级（escalation）语义；SSE 重试策略。不整包引入：它与 OpenAI Responses API、100+ crate 深度耦合 |
-| **gpui-component / gpui-kit** | Apache-2.0 | Rust | **直接依赖（UI）** | `gpui-kit =0.9.1`（内含 gpui-pre 0.3.12 + gpui-component 0.9.1）。与本机 `tokening`、`ir-desktop` 同版本，样式与用法直接对齐 |
+| **gpui-component / gpui-kit** | Apache-2.0 | Rust | **直接依赖（UI）** | `gpui-kit =1.2.0`（内含 gpui 0.3.0 + gpui-component 1.2.0）。与本机 `tokening`、`ir-desktop` 同版本，样式与用法直接对齐 |
 | **Goose** | Apache-2.0 | Rust | 次参考 | Provider 流式解析的边界情况、扩展（MCP-first）的组织方式；v0.5 接 MCP 时重点看 |
 | **OpenHands** | MIT | Py/TS | 次参考（v0.6） | 事件流 + 每会话 Docker 沙箱 + ACP；等做容器沙箱时再深入 |
 | **OpenCode** | MIT | TS | 次参考 | Plan/Build 双模式的交互手感；models.dev 模型元数据（上下文窗口等）思路 |

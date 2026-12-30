@@ -634,6 +634,7 @@ impl PriceCatalog {
         let weak: Weak<Self> = Arc::downgrade(self);
         rt.spawn(async move {
             let fetched = tokio::time::timeout(Duration::from_secs(60), async {
+                crate::llm_http::ensure_tls_provider();
                 let client = reqwest::Client::builder()
                     .timeout(Duration::from_secs(45))
                     .user_agent(format!("dajieguo/{}", env!("CARGO_PKG_VERSION")))

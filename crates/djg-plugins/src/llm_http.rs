@@ -12,6 +12,13 @@ use serde_json::Value;
 
 use crate::config::{ConfigStore, guess_model_info, output_limit};
 
+/// 确保 rustls 全局加密提供程序已安装（reqwest 0.13 使用 rustls-no-provider 时必须先调用一次）。
+/// 保留 ring 以避免在五平台构建中引入 aws-lc-sys 的 CMake 构建与额外许可。
+#[allow(deprecated)]
+pub fn ensure_tls_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 /// 按代理设置缓存的 HTTP 客户端。每个适配器各持一份。
 pub struct Http {
     config: Arc<ConfigStore>,
@@ -41,6 +48,7 @@ impl Http {
     }
 
     pub fn client(&self) -> Result<reqwest::Client, LlmError> {
+        ensure_tls_provider();
         let proxy = self.config.get().network.proxy.clone().filter(|p| !p.trim().is_empty());
         let key = proxy.clone().unwrap_or_default();
         if let Some(c) = self.clients.read().get(&key) {
@@ -632,6 +640,7 @@ mod tests {
 
     #[test]
     fn 默认请求头带应用标识_openrouter_额外带专属头() {
+        super::ensure_tls_provider();
         let client = reqwest::Client::new();
 
         let ordinary = test_provider("https://api.openai.com/v1", IndexMap::new());
@@ -655,6 +664,7 @@ mod tests {
 
     #[test]
     fn 用户自定义请求头可以覆盖默认应用标识() {
+        super::ensure_tls_provider();
         let client = reqwest::Client::new();
         let mut custom = IndexMap::new();
         custom.insert("HTTP-Referer".into(), "https://custom.example".into());
@@ -705,6 +715,7 @@ mod tests {
 
     #[test]
     fn 按模型覆盖请求头忽略大小写优先于服务商请求头() {
+        super::ensure_tls_provider();
         let client = reqwest::Client::new();
         let mut headers = IndexMap::new();
         headers.insert("X-Custom".into(), "provider-val".into());

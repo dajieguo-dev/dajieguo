@@ -38,7 +38,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   # 和本机、ci.yml、windows.yml、Linux 编译环境用同一个版本
-  RUST_VERSION: "1.99.1"
+  RUST_VERSION: "1.101.0"
 
 jobs:
   prepare:
@@ -157,7 +157,7 @@ jobs:
       - name: 编译发布版
         run: bash scripts/macos/build.sh --arch "${{ matrix.arch }}"
 
-      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2
+      - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
         with:
           tool: cargo-about
 
@@ -281,7 +281,7 @@ jobs:
           [ "$(printf "%s\n" "${glibc#GLIBC_}" 2.35 | sort -V | tail -1)" = 2.35 ] \
             || { echo "error: 依赖了比 2.35 更新的 glibc，老一点的发行版跑不起来" >&2; exit 1; }
 
-      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2
+      - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
         with:
           tool: cargo-about
 

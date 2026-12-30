@@ -1232,13 +1232,6 @@ struct ScrollChainGuard {
     handle: ScrollHandle,
 }
 
-impl IntoElement for ScrollChainGuard {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for ScrollChainGuard {
     type RequestLayoutState = ();
     type PrepaintState = Hitbox;

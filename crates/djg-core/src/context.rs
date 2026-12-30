@@ -21,7 +21,6 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use crate::compaction::{estimate_text_tokens, estimate_tokens};
 use crate::event::{EventKind, SessionEvent};
@@ -48,7 +47,7 @@ fn slash(path: &Path) -> String {
 }
 
 fn digest_hex(text: &str) -> String {
-    format!("{:x}", Sha256::digest(text.as_bytes()))
+    crate::sha256_hex(text.as_bytes())
 }
 
 // ---------------------------------------------------------------- 固定的文件

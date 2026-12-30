@@ -44,6 +44,7 @@ impl WebSearchTool {
             }
             attempt.follow()
         });
+        crate::llm_http::ensure_tls_provider();
         let mut builder =
             reqwest::Client::builder().timeout(Duration::from_secs(20)).user_agent(USER_AGENT).redirect(redirect);
         let proxy =

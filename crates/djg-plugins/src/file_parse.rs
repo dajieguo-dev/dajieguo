@@ -851,9 +851,10 @@ fn parse_pptx(bytes: &[u8]) -> Result<String, String> {
     let mut slides: Vec<(usize, String)> = archive
         .file_names()
         .filter_map(|name| {
+            let name = name.ok()?;
             let rest = name.strip_prefix("ppt/slides/slide")?.strip_suffix(".xml")?;
             let index = rest.parse::<usize>().ok()?;
-            Some((index, name.to_string()))
+            Some((index, name.into_owned()))
         })
         .collect();
     slides.sort_by_key(|(idx, _)| *idx);
@@ -927,46 +928,47 @@ fn extract_xml_text(
     loop {
         match reader.read_event() {
             Ok(XmlEvent::Start(e)) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
-                if text_tags.contains(&name.as_str()) {
+                let name = e.name();
+                let name = name.as_ref();
+                if text_tags.contains(&name) {
                     in_text += 1;
-                } else if tab_tags.contains(&name.as_str()) {
+                } else if tab_tags.contains(&name) {
                     if !out.ends_with('\n') && !out.is_empty() && !out.ends_with('\t') {
                         out.push('\t');
                     }
-                } else if br_tags.contains(&name.as_str()) {
+                } else if br_tags.contains(&name) {
                     out.push('\n');
                 }
             }
             Ok(XmlEvent::Empty(e)) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
-                if tab_tags.contains(&name.as_str()) {
+                let name = e.name();
+                let name = name.as_ref();
+                if tab_tags.contains(&name) {
                     if !out.ends_with('\n') && !out.is_empty() && !out.ends_with('\t') {
                         out.push('\t');
                     }
-                } else if br_tags.contains(&name.as_str()) {
+                } else if br_tags.contains(&name) {
                     out.push('\n');
                 }
             }
             Ok(XmlEvent::End(e)) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
-                if text_tags.contains(&name.as_str()) {
+                let name = e.name();
+                let name = name.as_ref();
+                if text_tags.contains(&name) {
                     in_text = in_text.saturating_sub(1);
                 }
-                if para_tags.contains(&name.as_str()) && !out.is_empty() && !out.ends_with('\n') {
+                if para_tags.contains(&name) && !out.is_empty() && !out.ends_with('\n') {
                     out.push('\n');
                 }
             }
             Ok(XmlEvent::Text(t)) if in_text > 0 => {
-                if let Ok(decoded) = t.decode() {
-                    out.push_str(&decoded);
-                }
+                out.push_str(&t);
             }
             Ok(XmlEvent::GeneralRef(r)) if in_text > 0 => {
                 if let Ok(Some(ch)) = r.resolve_char_ref() {
                     out.push(ch);
-                } else if let Ok(name) = r.decode() {
-                    match name.as_ref() {
+                } else {
+                    match &*r {
                         "amp" => out.push('&'),
                         "lt" => out.push('<'),
                         "gt" => out.push('>'),

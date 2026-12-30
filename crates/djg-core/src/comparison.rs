@@ -646,7 +646,7 @@ fn digest_of(messages: &[Message]) -> String {
     digest.update(SYSTEM_PROMPT.as_bytes());
     digest.update([0]);
     digest.update(serde_json::to_vec(messages).unwrap_or_default());
-    format!("{:x}", digest.finalize())
+    crate::hex_lower(&digest.finalize())
 }
 
 impl Harness {

@@ -1214,7 +1214,7 @@ const MIN_SIZE: (f32, f32) = (900., 560.);
 /// 上次退出时窗口的样子；没有记录，或者记下的位置在主屏上已经够不着了（换了分辨率、拔了显示器）时，
 /// 退回居中的默认大小。窗口位置是相对所在屏幕的，而启动时窗口总是先出现在主屏，所以只对照主屏。
 fn restored_bounds(model: &Entity<Model>, cx: &App) -> WindowBounds {
-    let default = WindowBounds::centered(size(px(DEFAULT_SIZE.0), px(DEFAULT_SIZE.1)), cx);
+    let default = WindowBounds::centered(None, size(px(DEFAULT_SIZE.0), px(DEFAULT_SIZE.1)), cx);
     let Some(saved) = model.read(cx).core.config.get().ui.window else { return default };
     let bounds = Bounds {
         origin: point(px(saved.x as f32), px(saved.y as f32)),
@@ -1268,33 +1268,32 @@ pub fn open(model: Entity<Model>, cx: &mut App) {
     let opened = gpui_kit::open_window(options, cx, move |window, cx| {
         theme::apply(appearance, Some(window), cx);
         for_shell.update(cx, |model, _| model.show_active());
+        // 点红色关闭按钮：有任务在跑就问一声
+        window.on_window_should_close(cx, move |window, cx| {
+            // 窗口一关应用就可能结束，到退出那一步窗口已经没了，所以关窗时就要记
+            remember_window(&model, window, cx);
+            model.read(cx).save_ui();
+            let leave = leave_of(&model, cx);
+            // 只关窗口时，任务继续在后台跑，用不着问；退出才要问有没有任务在跑
+            let quiet = match leave {
+                Leave::Quit => model.read(cx).busy_count() == 0 && running_commands(cx) == 0,
+                Leave::Window => running_commands(cx) == 0,
+            };
+            if quiet && workbench::unsaved_names(&model, cx).is_empty() {
+                return true;
+            }
+            confirm_leave(&model, leave, window, cx);
+            false
+        });
         cx.new(|cx| Shell::new(for_shell, window, cx))
     });
-    match opened {
-        Ok((handle, _)) => {
-            // 点红色关闭按钮：有任务在跑就问一声
-            let _ = handle.update(cx, move |_, window, cx| {
-                window.on_window_should_close(cx, move |window, cx| {
-                    // 窗口一关应用就可能结束，到退出那一步窗口已经没了，所以关窗时就要记
-                    remember_window(&model, window, cx);
-                    model.read(cx).save_ui();
-                    let leave = leave_of(&model, cx);
-                    // 只关窗口时，任务继续在后台跑，用不着问；退出才要问有没有任务在跑
-                    let quiet = match leave {
-                        Leave::Quit => model.read(cx).busy_count() == 0 && running_commands(cx) == 0,
-                        Leave::Window => running_commands(cx) == 0,
-                    };
-                    if quiet && workbench::unsaved_names(&model, cx).is_empty() {
-                        return true;
-                    }
-                    confirm_leave(&model, leave, window, cx);
-                    false
-                });
-            });
-            cx.activate(true);
+    cx.spawn(async move |cx| match opened.await {
+        Ok(_) => {
+            cx.update(|cx| cx.activate(true));
         }
         Err(e) => log::error!("打不开窗口：{e}"),
-    }
+    })
+    .detach();
 }
 
 /// 应用菜单（Dock 栏、「帮助」菜单）。换语言之后要重新设一遍，菜单上的字才会跟着换。
