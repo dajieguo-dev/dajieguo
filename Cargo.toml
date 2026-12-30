@@ -40,7 +40,6 @@ rusqlite = { version = "0.44", default-features = false, features = ["bundled", 
 serde = { version = "1", features = ["derive"] }
 # preserve_order:改写用户自己的配置时不打乱键的顺序。
 serde_json = { version = "1", features = ["preserve_order"] }
-thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "fs", "io-util", "process", "net", "signal"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
