@@ -5,8 +5,8 @@
 <h1 align="center">Dajieguo · 大结果</h1>
 
 <p align="center">
-  <strong>Native Rust + GPUI local AI workbench for coding and documents.</strong><br>
-  Desktop app and CLI sharing one event-sourced engine — review every diff, undo safely, keep full control.<br>
+  <strong>Local-first Rust agent runtime and native workbench for long-horizon, unattended task delivery.</strong><br>
+  Configure scope, rules, sandbox and budgets once — the agent works inside that framework on its own and hands back results.<br>
   <em>“Dajieguo” (大结果) means “Big Result”.</em>
 </p>
 
@@ -14,6 +14,7 @@
   <a href="README.zh-CN.md">简体中文</a> ·
   <a href="https://dajieguo.dev/en/download">Download</a> ·
   <a href="https://dajieguo.dev/updates/">Release Notes</a> ·
+  <a href="docs/roadmap.md">Roadmap (中文)</a> ·
   <a href="examples/README.md">Examples</a> ·
   <a href="CONTRIBUTING.md">Contributing</a> ·
   <a href="SECURITY.md">Security</a>
@@ -28,98 +29,108 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/readme-hero.webp" width="860" alt="Dajieguo workbench illustration: diff review, safe undo, terminal prompt, and native Office and PDF support.">
+  <img src="docs/assets/readme-hero.webp" width="880" alt="Unattended delivery pipeline: from a task brief through planning, code iteration and automated test verification to deliverables and cost, running overnight under boundary rails.">
 </p>
 
 ---
 
-## Why Dajieguo?
+## Built for Unattended, Long-Running Delivery
 
-Most AI coding tools force you to choose between a heavy Electron wrapper, a terminal-only CLI, or an opaque cloud service. Dajieguo gives you a fast, inspectable native workbench built in pure Rust.
+Many coding agents are designed around constant human check-ins, so long tasks stall the moment you step away. Dajieguo flips the workflow: **define the rules before launch, let the agent execute autonomously within them, and judge the outcome by deliverables, evidence and spend.** That is our north-star direction on the [roadmap](docs/roadmap.md) (Chinese): maximizing the share of tasks completed with zero human intervention and verified independently.
 
 <table>
   <tr>
-    <td width="33%" align="center"><img src="docs/assets/feature-permissions.webp" alt="Review diffs, checkpoints, and rollback"></td>
-    <td width="33%" align="center"><img src="docs/assets/feature-office.webp" alt="Pure Rust native Office and PDF engine"></td>
-    <td width="33%" align="center"><img src="docs/assets/feature-local.webp" alt="Local-first privacy, multi-model support, and cost ledger"></td>
+    <td width="33%" align="center"><img src="docs/assets/feature-autonomy.webp" alt="Autonomous loop running for many hours toward a finish goal"></td>
+    <td width="33%" align="center"><img src="docs/assets/feature-guardrails.webp" alt="Sandbox perimeter with budget, step limits and tool boundaries blocking an out-of-scope action"></td>
+    <td width="33%" align="center"><img src="docs/assets/feature-verification.webp" alt="Deliverables checked by independent verification alongside a cost receipt"></td>
   </tr>
   <tr>
-    <td align="center"><strong>Review &amp; Undo</strong><br><sub>Four permission modes and checkpoints</sub></td>
-    <td align="center"><strong>Native Office &amp; PDF</strong><br><sub>Pure Rust, no Office or Python needed</sub></td>
-    <td align="center"><strong>Local-First &amp; Multi-Model</strong><br><sub>No telemetry, budget caps, any provider</sub></td>
+    <td align="center"><strong>Runs Long, Stays Autonomous</strong><br><sub>Iterates for hours without pausing for input</sub></td>
+    <td align="center"><strong>Guardrails Set Up Front</strong><br><sub>In-scope runs; out-of-scope is refused instantly</sub></td>
+    <td align="center"><strong>Evidence &amp; Spend</strong><br><sub>Deliverables, checks and ledger cost — not self-claims</sub></td>
   </tr>
 </table>
 
-- **Native Rust + GPUI Desktop & Shared CLI (`djg`)** — GPU-accelerated desktop app with a file tree, diff reviewer, built-in `alacritty_terminal` terminal, and `wry` WebView browser. The desktop app and headless CLI share the same event-sourced engine, session history, tool permissions, and checkpoints. Zero Electron or Node.js runtime.
-- **Review Before Landing, Undo Without Fear** — Four permission modes (`Plan`, `Ask`, `AutoEdit`, `Auto`), file-level checkpoints with pre-write restore forecasts, whole-turn diff review with batch rollback, isolated **Git worktrees**, and **multi-folder workspaces** (link up to 32 directories with dedicated `workspace.md` memory).
-- **Prompt Cache Defense & Local SQLite Cost Ledger** — Track requests and enforce atomic budget caps in a local SQLite (`i128`) ledger. Two-stage compaction (zero-cost local micro-compaction before structured summarization) and four tool modes (`Full`, `Code`, `Minimal` 4-tool Pi mode, and `Chat` 0-tool) keep context lean and reduce wasted tool-schema tokens.
-- **Pure Rust Native Office & PDF Suite** — Switch to Work mode to read, create, and edit `.docx`, `.xlsx`, and `.pptx` files and read `.pdf` documents natively in Rust—no Microsoft Office, LibreOffice, or Python required.
-- **Bring Your Own Model & Hardened MCP** — Native adapters for **OpenAI Chat**, **OpenAI Responses**, **Anthropic**, and **Gemini** protocols (DeepSeek, OpenAI, Anthropic, Gemini, OpenRouter, Ollama, LM Studio, and compatible endpoints). MCP is disabled by default and guarded with SHA-256 startup verification, tool-description hash pinning against rug-pull/poisoning, and threshold-based lazy loading.
-- **Local-First, Optional Zero-Knowledge Sync** — 100% functional locally with no account and no telemetry. An optional self-hostable Cloudflare Worker (`account/`) syncs non-sensitive configs across devices; API keys stay local by default and use client-side **Argon2id + XChaCha20-Poly1305** E2EE when enabled. Permission rules, sandbox settings, MCP commands, computer control, and local paths never sync.
+- **Auto mode never waits on a person** — `--mode auto` executes permitted operations immediately and refuses out-of-policy actions on the spot: no blocking questions, no simulated user consent, no automatic permission widening. If a compliant alternative exists, the agent takes it; otherwise it stops cleanly with the reason.
+- **Bounded for long horizons** — An event-sourced Rust loop with hard runtime limits: `max_steps`, `turn_timeout_secs`, `idle_timeout_secs`, `max_model_requests`, `session_token_budget`, and bounded subagent depth/count (`subagent_max_depth`, `subagent_max_count`) inherited down the task tree. Reusable **Harness Profiles** (`minimal`, `reviewer`, `plan-execute-verify`, or your own JSON profile) bundle driver choice, tool rules and step/concurrency caps, with `--preview-profile` to inspect effective rules before spending a single token.
+- **Lean context & local cost ledger** — Two-stage compaction (zero-cost local micro-compaction before structured summarization), a default effective context soft cap to protect prompt-cache TTLs, and four tool modes (`Full`, `Code`, `Minimal` 4-tool Pi mode, `Chat` 0-tool) cut wasted tool-schema tokens. Atomic spending caps live in a local SQLite (`i128`) ledger — over budget means no model request.
+- **Isolated workspaces & sandboxes** — Seatbelt on macOS and Bubblewrap on Linux for OS command sandboxing, isolated **Git worktrees**, **multi-folder workspaces** (link up to 32 directories with dedicated `workspace.md` memory), and file-level checkpoints for supported edits to audit and restore afterward. Interactive `plan` / `ask` / `auto_edit` modes remain available if you explicitly choose step-by-step driving.
+- **Pure Rust Office & PDF Suite** — Switch to Work mode to read, create, and edit `.docx`, `.xlsx`, and `.pptx` files and read `.pdf` documents natively in Rust — no Microsoft Office, LibreOffice, or Python runtime required.
+- **Bring Your Own Model & Hardened MCP** — Native adapters for **OpenAI Chat**, **OpenAI Responses**, **Anthropic**, and **Gemini** protocols (DeepSeek, OpenRouter, Ollama, LM Studio, and compatible endpoints). MCP is disabled by default and guarded with SHA-256 startup verification, tool-description hash pinning against poisoning, and threshold-based lazy loading.
+- **Local-First, Optional Zero-Knowledge Sync** — Core features need no account and send no telemetry. An optional self-hostable Cloudflare Worker (`account/`) syncs non-sensitive configs; API keys stay local by default and use client-side **Argon2id + XChaCha20-Poly1305** E2EE when enabled. Permission rules, sandbox settings, MCP commands, computer control, and local paths never sync.
 
 ---
 
-## Try a Real Edit in 30 Seconds (No API Key Required)
+## 30-Second Unattended Demo (Offline, No API Key)
 
-**Desktop** — [Download for macOS, Windows, or Linux](https://dajieguo.dev/en/download), then open **Settings → About → Offline demo**. Send the example request, deny the first edit, retry and allow it once, then restore the file.
-
-**From source (CLI)** — With Rust 1.100+ and a [native build toolchain](CONTRIBUTING.md), run from the repository root:
+With Rust 1.100+ and a [native build toolchain](CONTRIBUTING.md), run from the repository root:
 
 ```sh
-cargo run --locked -p djg-cli -- demo
+cargo run --locked -p djg-cli -- demo --auto
 ```
 
-The first build downloads dependencies. The demo itself runs completely offline in an isolated temporary directory: a scripted model requests an edit, the real permission engine denies the first attempt and allows the second, and the CLI restores the checkpoint, compares every byte, and cleans up. It never touches your normal workspace or settings.
+The first build downloads dependencies. The demo itself runs offline in a temporary directory with a scripted model and real file operations on a `message.txt` file. In our runs it finishes in a couple of seconds:
 
-<p align="center">
-  <img src="docs/assets/approval-en.gif" width="760" alt="Web simulation of approving an edit to message.txt: denying leaves the file unchanged, allowing fixes a typo, and Restore brings the original text back.">
-</p>
-<p align="center">
-  <sub><em>Interactive web simulation: deny leaves the file untouched, allow once applies the edit, and Restore rolls back from the checkpoint.</em></sub>
-</p>
+1. **Writable workspace** — the file is fixed automatically with zero human questions.
+2. **Checkpoint restore** — the original content is restored from the checkpoint and verified byte-for-byte.
+3. **Read-only sandbox** — the exact same write is refused by policy and the file stays untouched.
+
+Any human-input request causes the demo to fail, and it never touches your real workspace or settings.
 
 ---
 
-## Quick Start & Common Workflows
+## Run Unattended from CLI or Your Own Programs
 
-Install the CLI locally from this repository:
+Install the CLI from this repository:
 
 ```sh
 cargo install --locked --path crates/djg-cli
 ```
 
-Common commands:
+Common unattended commands:
 
 ```sh
-# Read-only review of staged Git changes
+# Headless task with explicit mode, sandbox and lean toolset
+djg run --mode auto --sandbox workspace-write --tools code \
+  "Fix the shipping fee boundary bug and run the tests"
+
+# Preview effective profile & tool rules without starting a model or editing config
+djg run --profile plan-execute-verify --preview-profile
+
+# Narrow tools for a run (applies to this run and child agents; deny rules win)
+djg run --mode auto --sandbox read-only \
+  --allow-tool read --allow-tool glob --allow-tool grep \
+  "Trace the CLI entry point"
+
+# Script / CI automation: non-interactive one-shot run with JSON Lines events
+djg exec run --mode auto --sandbox workspace-write --json \
+  "Update the changelog entry for the next release"
+
+# Read-only staged-change review (plan mode + read-only sandbox)
 djg exec review --staged
 
-# Narrow tool permissions for a single run (allowlists never bypass approvals)
-djg run --allow-tool read --allow-tool glob --allow-tool grep "Trace the CLI entry point"
-djg run --deny-tool bash --confirm-tool edit "Fix the typo in README.md"
+# JSON-RPC 2.0 client host over stdio (no network port by default; preview)
+djg serve --stdio
 
-# Create an independent multi-folder workspace with its own workspace.md memory
-djg workspace create --name shop ../api ../docs
-
-# Inspect default Rust plugins and sanitized host diagnostics (no paths or keys)
-djg plugins
-djg plugins list
+# Check sandbox availability and sanitized host diagnostics (no paths or keys)
 djg doctor
 ```
 
 | Workflow | How to use it |
 | --- | --- |
-| **Multi-folder workspaces** | In the sidebar, use **Workspaces → Manage workspaces**, or use `djg workspace`. Link API, frontend, and docs folders for file tree and `@` completion; each workspace keeps its own `workspaces/<project-id>/workspace.md`. |
-| **Side-by-side model comparison** | Compare multiple models on the same prompt without polluting your main session, then inspect usage in the cost center. |
-| **Isolated Git worktrees** | Run parallel tasks in separate Git worktrees and inspect diffs before merging changes back. |
-| **Cost center & budgets** | Set spending caps backed by the local SQLite request ledger and review per-request usage and estimated pricing. |
-| **Work mode (Office & PDF)** | Switch to Work mode to edit Word, Excel, and PowerPoint files or read PDFs. Always keep originals of binary documents. |
+| **Embeddable Rust SDK & standalone examples** | Embed the agent runtime via `djg-sdk` (minimal default features pull no GPUI, Office or desktop control). Run the offline standalone shipping example with `cargo run --manifest-path examples/unattended-shipping/Cargo.toml`, or copy a pinned-commit Cargo setup from [examples/README.md](examples/README.md). |
+| **Multi-folder workspaces** | In the sidebar use **Workspaces → Manage workspaces**, or `djg workspace` from the terminal. Link API, frontend and docs folders with dedicated `workspaces/<project-id>/workspace.md` memory, and start runs with `djg run --workspace ID`. |
+| **Isolated Git worktrees** | Run parallel autonomous tasks in separate Git worktrees and merge results back after inspection. |
+| **Cost center & budgets** | Set spending caps backed by the local SQLite request ledger and inspect per-request usage and estimated cost. |
+| **Work mode (Office & PDF)** | Read, write and edit Word, Excel and PowerPoint files or read PDFs in pure Rust. Always keep originals of binary documents. |
 | **Skills Hub & symlink sync** | Manage reusable skills and symlink-sync them cleanly across AI tools, with on-demand `skill_search` discovery. |
-| **Composable Rust plugins** | Open **Settings → Plugin Center** to review and enable Codex, DSH or Pi workflows. Switch installed workflows from the tool menu. Updates take effect next turn. Inspect the default plugin graph with `djg plugins`, or replace/remove named plugins in Rust. See the [plugin development guide (中文)](docs/plugin-development.md) and [community Rust plugins](https://github.com/dajieguo-dev/dajieguo-plugins). |
+| **Composable Rust plugins** | Open **Settings → Plugin Center** to inspect the bundled `evidence`, `no-exec`, `tdd` and `concise` add-ons. Use `djg plugins list` for add-ons and `djg plugins` for the host dependency graph. See the [plugin guide (中文)](docs/plugin-development.md) and [community plugins](https://github.com/dajieguo-dev/dajieguo-plugins). |
+
+> **Status note:** Items marked *preview* above — the Rust SDK, stdio server, Harness Profiles and the run monitor — are post-[v0.24.0](packaging/release-notes/0.24.0.html) development-branch additions. Defaults of existing desktop and CLI runs are unchanged. End-to-end unattended delivery with independent verification is our active engineering focus; see [docs/roadmap.md](docs/roadmap.md) (Chinese) and [docs/design.md#runtime-preview](docs/design.md#runtime-preview) (Chinese) for current guarantees and preview limits.
 
 ---
 
-## Platform Support & Security Boundaries
+## Platform Support & Boundaries
 
 | Capability | macOS (11+) | Linux (glibc ≥ 2.35) | Windows (10+ x64) |
 | --- | :---: | :---: | :---: |
@@ -132,20 +143,23 @@ djg doctor
 **Know the boundaries:**
 
 - **Local storage ≠ local inference.** Sessions and ledgers stay on your machine, but prompts and read context are sent to your chosen model endpoint, and enabled MCP tools receive their arguments. Read the [privacy guide](https://dajieguo.dev/en/privacy).
-- **Command isolation depends on the host.** Check sandbox availability with `djg doctor`. Whenever no OS sandbox is available, unattended scheduled tasks refuse to run shell commands.
-- **Checkpoints cover supported file edits.** Shell commands, external services, and binary Office documents can produce side effects that checkpoints cannot undo. Work on a disposable branch for experiments and keep originals of binary files.
+- **Tool lists ≠ OS isolation.** Allowlists filter tool names, not what a shell command can reach. Combine tool rules with an OS sandbox. Check sandbox availability with `djg doctor`; wherever no OS sandbox is available, unattended scheduled tasks refuse to run shell commands.
+- **Side effects and recovery.** Checkpoints cover supported file edits. Shell commands, external services and binary Office documents can produce side effects checkpoints cannot undo — isolate long runs in disposable worktrees/branches and keep originals of binary files.
+- **Verification is evidence, not magic.** A model reporting success is not a passing test. Independent verification and result-status separation are part of our roadmap and preview tooling; always confirm critical deliverables with your own tests.
 - **Optional sync stays narrow.** Signing in is never required. Folder paths are sent to the selected model; `workspace.md` notes are sent only when memory is enabled and permitted for that provider.
 
 ---
 
-## Architecture (7-Crate Rust Workspace)
+## Architecture
 
 | Path | Responsibility |
 | --- | --- |
-| [`crates/djg-core`](crates/djg-core) | Pure engine: event-sourced sessions, turn/step loop, tool pipeline, compaction, permissions, and scheduling rules (zero UI or network dependencies). |
+| [`crates/djg-protocol`](crates/djg-protocol) | Independently versioned driver and client protocol messages (preview). |
+| [`crates/djg-sdk`](crates/djg-sdk) | Embeddable Rust SDK: in-memory sessions, run control, limits and diagnostics (preview). |
+| [`crates/djg-core`](crates/djg-core) | Pure engine: event-sourced sessions, turn/step loop, tool pipeline, compaction, permissions, profiles, and scheduling rules (zero UI or network dependencies). |
 | [`crates/djg-plugins`](crates/djg-plugins) | Default plugins: 4 LLM protocols, built-in tools, Seatbelt/Bubblewrap sandbox, checkpoints, SQLite workbench & cost ledger, pure-Rust Office suite, and E2EE sync. |
 | [`crates/djg-app`](crates/djg-app) | Native GPUI desktop workbench (`dajieguo`). |
-| [`crates/djg-cli`](crates/djg-cli) | Headless CLI (`djg`) sharing the same engine and sessions. |
+| [`crates/djg-cli`](crates/djg-cli) | CLI (`djg`) sharing the same engine: interactive runs, headless `run`/`exec`, `demo --auto`, and `serve` stdio host. |
 | [`crates/djg-computer`](crates/djg-computer) & [`crates/djg-computer-helper`](crates/djg-computer-helper) | Computer-control protocol/client and standalone signed macOS helper app. |
 | [`crates/djg-l10n`](crates/djg-l10n) | 10-language compile-time `t!` macro, locale detection, and unit formatting. |
 | [`account/`](account/README.md) | Optional self-hostable Cloudflare Worker + D1 + Durable Objects sync service. |
@@ -156,7 +170,7 @@ For deeper module boundaries and event invariants, see [docs/design.md](docs/des
 
 ## Contributing, Security & License
 
-- **Contribute** — Start with [CONTRIBUTING.md](CONTRIBUTING.md) and explore [examples/README.md](examples/README.md).
+- **Contribute** — Start with [CONTRIBUTING.md](CONTRIBUTING.md), explore [examples/README.md](examples/README.md) and check the [roadmap](docs/roadmap.md) and [todo list](todo.md).
 - **Community** — Please follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 - **Security** — Report sensitive issues privately via [SECURITY.md](SECURITY.md).
 - **Changelog** — See [CHANGELOG.md](CHANGELOG.md) for recent changes.
