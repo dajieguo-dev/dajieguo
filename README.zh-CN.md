@@ -27,10 +27,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/approval-zh.gif" width="760" alt="网页模拟：修改 message.txt 时拒绝保持原样，允许一次修正拼写，再从恢复点还原。">
-</p>
-<p align="center">
-  <sub><em>交互式网页模拟：拒绝后文件保持原样，允许一次后写入修改，再点击还原从恢复点撤销。</em></sub>
+  <img src="docs/assets/readme-hero.webp" width="860" alt="大结果工作台插画：差异审查、安全回滚、命令行终端与原生办公文档支持。">
 </p>
 
 ---
@@ -38,6 +35,19 @@
 ## 为什么是大结果？
 
 很多 AI 编程工具要么是沉重的 Electron 套壳，要么只有命令行，要么强绑定单一云服务。大结果用纯 Rust 打造了一个响应快、边界清晰、完全可控的原生桌面工作台。
+
+<table>
+  <tr>
+    <td width="33%" align="center"><img src="docs/assets/feature-permissions.webp" alt="差异审查、恢复点与回滚"></td>
+    <td width="33%" align="center"><img src="docs/assets/feature-office.webp" alt="纯 Rust 原生 Office 与 PDF 引擎"></td>
+    <td width="33%" align="center"><img src="docs/assets/feature-local.webp" alt="本地优先隐私、多模型接入与成本账本"></td>
+  </tr>
+  <tr>
+    <td align="center"><strong>先审差异，安心回滚</strong><br><sub>四档权限模式与文件恢复点</sub></td>
+    <td align="center"><strong>原生 Office 与 PDF</strong><br><sub>纯 Rust 处理，无需 Office 或 Python</sub></td>
+    <td align="center"><strong>本地优先，多模型自由</strong><br><sub>无遥测、预算熔断、适配主流协议</sub></td>
+  </tr>
+</table>
 
 - **Rust + GPUI 原生桌面端与共享命令行（`djg`）** — 集成文件树、差异审查、`alacritty_terminal` 内置终端与 `wry` WebView 浏览器。桌面端与命令行共用同一套事件溯源内核、会话记录、工具审批与恢复点，零 Electron / Node.js 运行时。
 - **先看差异再写入，改坏随时可退** — 支持四档权限模式（`Plan` / `Ask` / `AutoEdit` / `Auto`）、写前恢复预检与文件级恢复点、整轮 Diff 审查与批量回滚、独立 **Git Worktree** 隔离，以及**多目录工作区**（最多关联 32 个目录，配独立 `workspace.md` 记忆）。
@@ -59,6 +69,13 @@ cargo run --locked -p djg-cli -- demo
 ```
 
 首次编译需要下载依赖，演示本身完全离线运行在独立临时目录中：脚本模型请求修改文件，真实权限引擎依次执行拒绝与批准，最后从恢复点还原并逐字节校验、自动清理，不会触碰你的正式项目或配置。
+
+<p align="center">
+  <img src="docs/assets/approval-zh.gif" width="760" alt="网页模拟：修改 message.txt 时拒绝保持原样，允许一次修正拼写，再从恢复点还原。">
+</p>
+<p align="center">
+  <sub><em>交互式网页模拟：拒绝后文件保持原样，允许一次后写入修改，再点击还原从恢复点撤销。</em></sub>
+</p>
 
 ---
 

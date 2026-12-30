@@ -28,10 +28,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/approval-en.gif" width="760" alt="Web simulation of approving an edit to message.txt: denying leaves the file unchanged, allowing fixes a typo, and Restore brings the original text back.">
-</p>
-<p align="center">
-  <sub><em>Interactive web simulation: deny leaves the file untouched, allow once applies the edit, and Restore rolls back from the checkpoint.</em></sub>
+  <img src="docs/assets/readme-hero.webp" width="860" alt="Dajieguo workbench illustration: diff review, safe undo, terminal prompt, and native Office and PDF support.">
 </p>
 
 ---
@@ -39,6 +36,19 @@
 ## Why Dajieguo?
 
 Most AI coding tools force you to choose between a heavy Electron wrapper, a terminal-only CLI, or an opaque cloud service. Dajieguo gives you a fast, inspectable native workbench built in pure Rust.
+
+<table>
+  <tr>
+    <td width="33%" align="center"><img src="docs/assets/feature-permissions.webp" alt="Review diffs, checkpoints, and rollback"></td>
+    <td width="33%" align="center"><img src="docs/assets/feature-office.webp" alt="Pure Rust native Office and PDF engine"></td>
+    <td width="33%" align="center"><img src="docs/assets/feature-local.webp" alt="Local-first privacy, multi-model support, and cost ledger"></td>
+  </tr>
+  <tr>
+    <td align="center"><strong>Review &amp; Undo</strong><br><sub>Four permission modes and checkpoints</sub></td>
+    <td align="center"><strong>Native Office &amp; PDF</strong><br><sub>Pure Rust, no Office or Python needed</sub></td>
+    <td align="center"><strong>Local-First &amp; Multi-Model</strong><br><sub>No telemetry, budget caps, any provider</sub></td>
+  </tr>
+</table>
 
 - **Native Rust + GPUI Desktop & Shared CLI (`djg`)** — GPU-accelerated desktop app with a file tree, diff reviewer, built-in `alacritty_terminal` terminal, and `wry` WebView browser. The desktop app and headless CLI share the same event-sourced engine, session history, tool permissions, and checkpoints. Zero Electron or Node.js runtime.
 - **Review Before Landing, Undo Without Fear** — Four permission modes (`Plan`, `Ask`, `AutoEdit`, `Auto`), file-level checkpoints with pre-write restore forecasts, whole-turn diff review with batch rollback, isolated **Git worktrees**, and **multi-folder workspaces** (link up to 32 directories with dedicated `workspace.md` memory).
@@ -60,6 +70,13 @@ cargo run --locked -p djg-cli -- demo
 ```
 
 The first build downloads dependencies. The demo itself runs completely offline in an isolated temporary directory: a scripted model requests an edit, the real permission engine denies the first attempt and allows the second, and the CLI restores the checkpoint, compares every byte, and cleans up. It never touches your normal workspace or settings.
+
+<p align="center">
+  <img src="docs/assets/approval-en.gif" width="760" alt="Web simulation of approving an edit to message.txt: denying leaves the file unchanged, allowing fixes a typo, and Restore brings the original text back.">
+</p>
+<p align="center">
+  <sub><em>Interactive web simulation: deny leaves the file untouched, allow once applies the edit, and Restore rolls back from the checkpoint.</em></sub>
+</p>
 
 ---
 
