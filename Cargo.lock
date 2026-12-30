@@ -2180,6 +2180,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "djg-strategy-bench"
+version = "0.24.0"
+dependencies = [
+ "async-trait",
+ "djg-core",
+ "futures",
+ "parking_lot 0.13.0",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "dlib"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -18,7 +18,6 @@ pub(super) struct Panel {
 enum Job {
     Refresh,
     Recover,
-    Sync(Arc<Snapshot>, String, String),
     Change(Arc<Snapshot>, Action, String),
 }
 
@@ -38,7 +37,6 @@ impl SettingsView {
         let task = runtime.spawn(async move {
             match job {
                 Job::Refresh => center.refresh(config).await,
-                Job::Sync(snapshot, id, tag) => center.sync_release(snapshot, config, &id, &tag).await,
                 Job::Recover => tokio::task::spawn_blocking(move || center.recover())
                     .await
                     .unwrap_or_else(|_| Err(::djg_l10n::t!("插件操作失败。").into())),
@@ -154,49 +152,6 @@ impl SettingsView {
                     }),
             );
         if expanded {
-            if state.releases(&candidate.id).next().is_some() {
-                block = block.child(hint(
-                    ::djg_l10n::t!("选择上游版本。切换前会联网核对 GitHub 标签与提交，使用本地 Rust 适配包。"),
-                    cx,
-                ));
-            }
-            for variant in state.releases(&candidate.id) {
-                let Some(source) = &variant.upstream else { continue };
-                let view = cx.entity();
-                let shown = state.clone();
-                let tag = source.tag.clone();
-                let id = variant.id.clone();
-                let url = format!("https://github.com/{}/commit/{}", source.repo, source.commit);
-                block = block.child(
-                    h_flex()
-                        .gap_2()
-                        .flex_wrap()
-                        .child(
-                            Button::new(key(&format!("source-{tag}")))
-                                .small()
-                                .ghost()
-                                .label(format!("{} · {} · {}", source.repo, tag, &source.commit[..10]))
-                                .on_click(move |_, _, cx| cx.open_url(&url)),
-                        )
-                        .child(
-                            Button::new(key(&format!("sync-{tag}")))
-                                .small()
-                                .outline()
-                                .label(::djg_l10n::t!("同步并切换"))
-                                .disabled(self.community.busy)
-                                .on_click(move |_, window, cx| {
-                                    view.update(cx, |v, cx| {
-                                        v.plugin_job(Job::Sync(shown.clone(), id.clone(), tag.clone()), window, cx)
-                                    })
-                                }),
-                        ),
-                );
-                if variant.prompts != current.prompts {
-                    for prompt in &variant.prompts {
-                        block = block.child(hint(prompt.clone(), cx));
-                    }
-                }
-            }
             for p in std::iter::once(current).chain(update) {
                 block =
                     block.child(note(format!("{} · v{} · SHA-256 {}…", p.id, p.version_text(), &p.sha256[..12]), cx));
@@ -260,7 +215,9 @@ impl SettingsView {
                     )),
             )
             .child(hint(
-                ::djg_l10n::t!("社区插件可以控制工具调度、上下文恢复和回合结束方式。请先审阅提示，只启用信任的版本。"),
+                ::djg_l10n::t!(
+                    "社区插件可以为模型附加专用行为提示或收紧可用工具范围。请先审阅提示，只启用信任的版本。"
+                ),
                 cx,
             ))
             .when_some(self.community.error.clone().or_else(|| center.problem()), |body, message| {
@@ -271,10 +228,17 @@ impl SettingsView {
                     .justify_between()
                     .gap_2()
                     .flex_wrap()
-                    .child(div().text_sm().font_semibold().child(::djg_l10n::t!(
-                        "当前工作流：{}",
-                        state.active().map_or(::djg_l10n::t!("主版本"), |p| p.name.as_str())
-                    )))
+                    .child(div().text_sm().font_semibold().child({
+                        let enabled_addons =
+                            state.installed.iter().filter(|i| i.enabled && i.package.kind == Kind::Addon).count();
+                        if let Some(harness) = state.active() {
+                            ::djg_l10n::t!("当前工作流：{}", harness.name.as_str())
+                        } else if enabled_addons > 0 {
+                            ::djg_l10n::t!("已启用社区插件：{} 个", enabled_addons)
+                        } else {
+                            ::djg_l10n::t!("未启用社区插件").to_string()
+                        }
+                    }))
                     .child(
                         Button::new("plugin-default")
                             .small()

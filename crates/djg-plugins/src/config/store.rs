@@ -544,7 +544,13 @@ impl ConfigStore {
             subagent_max_count: c.agent.subagent_max_count,
             subagent_model: c.agent.subagent_model.clone(),
             subagent_allow_cross_provider: c.agent.subagent_allow_cross_provider,
-            max_parallel_tools: 8,
+            max_parallel_tools: c.agent.max_parallel_tools.clamp(1, 32),
+            tool_dispatch_strategy: c.agent.tool_dispatch_strategy,
+            overflow_prune_tool_outputs: c.agent.overflow_prune_tool_outputs,
+            retain_recent_users_after_compaction: c.agent.retain_recent_users_after_compaction,
+            commit_ready_summary_on_stop: c.agent.commit_ready_summary_on_stop,
+            drain_system_mail_before_stop: c.agent.drain_system_mail_before_stop,
+            truncated_tool_calls: c.agent.truncated_tool_calls,
             auto_title: c.agent.auto_title,
             default_context_window: 128_000,
             default_model,
@@ -1141,5 +1147,63 @@ mod tests {
         drop(holder);
         store.reload(true);
         assert_eq!(store.get().ui.theme, "light");
+    }
+
+    #[test]
+    fn 主循环策略配置检测_重置保留无关字段并钳制并发上限() {
+        use djg_core::{RuntimeSettings, ToolDispatchStrategy, TruncatedToolCallsPolicy};
+
+        let d = RuntimeSettings::default();
+        let mut settings = crate::config::AgentSettings::default();
+        assert!(!settings.has_custom_loop_strategies());
+
+        for case in 0..7 {
+            let mut s = crate::config::AgentSettings::default();
+            match case {
+                0 => s.tool_dispatch_strategy = ToolDispatchStrategy::Serial,
+                1 => s.max_parallel_tools = 4,
+                2 => s.overflow_prune_tool_outputs = false,
+                3 => s.retain_recent_users_after_compaction = false,
+                4 => s.commit_ready_summary_on_stop = false,
+                5 => s.drain_system_mail_before_stop = false,
+                _ => s.truncated_tool_calls = TruncatedToolCallsPolicy::FailEach,
+            }
+            assert!(s.has_custom_loop_strategies(), "case {case} should detect custom loop strategy");
+            s.max_steps = 42;
+            s.custom_instructions = "keep me".into();
+            s.reset_loop_strategies();
+            assert!(!s.has_custom_loop_strategies());
+            assert_eq!(s.max_steps, 42);
+            assert_eq!(s.custom_instructions, "keep me");
+        }
+
+        let home = TempHome::new();
+        let store = ConfigStore::open(home.paths());
+        store
+            .update(|c| {
+                c.agent.tool_dispatch_strategy = ToolDispatchStrategy::ParallelOrdered;
+                c.agent.max_parallel_tools = 0;
+                c.agent.overflow_prune_tool_outputs = false;
+                c.agent.retain_recent_users_after_compaction = false;
+                c.agent.commit_ready_summary_on_stop = false;
+                c.agent.drain_system_mail_before_stop = false;
+                c.agent.truncated_tool_calls = TruncatedToolCallsPolicy::FailEach;
+            })
+            .unwrap();
+        let rt = store.runtime_settings();
+        assert_eq!(rt.tool_dispatch_strategy, ToolDispatchStrategy::ParallelOrdered);
+        assert_eq!(rt.max_parallel_tools, 1);
+        assert!(!rt.overflow_prune_tool_outputs);
+        assert!(!rt.retain_recent_users_after_compaction);
+        assert!(!rt.commit_ready_summary_on_stop);
+        assert!(!rt.drain_system_mail_before_stop);
+        assert_eq!(rt.truncated_tool_calls, TruncatedToolCallsPolicy::FailEach);
+
+        store.update(|c| c.agent.max_parallel_tools = 99).unwrap();
+        assert_eq!(store.runtime_settings().max_parallel_tools, 32);
+
+        settings.reset_loop_strategies();
+        assert_eq!(settings.tool_dispatch_strategy, d.tool_dispatch_strategy);
+        assert_eq!(settings.max_parallel_tools, d.max_parallel_tools);
     }
 }

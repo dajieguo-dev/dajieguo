@@ -2,55 +2,6 @@
   "schema": 2,
   "plugins": [
     {
-      "name": "Codex",
-      "version": [
-        2,
-        0,
-        0
-      ],
-      "kind": "harness",
-      "zh": "并发启动独立工具，按模型顺序收取结果，独占工具等前序完成。压缩后保留近期用户指令。0.180.0 还可在回合结束时提交已就绪的后台摘要。",
-      "en": "Launch independent tools concurrently, drain in model order before exclusive work and retain recent user instructions after compaction. 0.180.0 can also commit ready background summaries at turn end.",
-      "prompts": [
-        "While planning, inspect independent sources together if available. Identify ambiguities, risks and test criteria before proposing changes.",
-        "Change the diagnostic approach. Isolate one failing assumption at a time and check the result before trying another change.",
-        "Inspect the diff and run the narrowest relevant checks allowed by the user. Distinguish observed results from untested behavior. Continue with remaining tasks.",
-        "For complex changes, keep a short progress plan using the available task list. Group independent reads, preserve unrelated changes and make focused edits."
-      ],
-      "id": "codex",
-      "upstream": {
-        "repo": "openai/codex",
-        "tag": "rust-v0.180.0",
-        "commit": "cc8ab2ea5654c15673ca3095fee461c88429a0c3"
-      },
-      "sha256": "b7d1129d3e7669a92fdaf53dc05f462d968a6059ec07e2983232ab0189b80f06",
-      "wasm": "AGFzbQEAAAABDAJgAn9/AX9gAX8BfwMDAgABBQMBAAEHHwMGbWVtb3J5AgAJZGpnX2RyaXZlAAAGZGpnX3YxAAEK0gECpgEBAn8CQCABQQ5NDQBBfw8LQY0CIQJBASEDAkACQAJAAkACQAJAAkACQAJAAkACQAJAIAEtAICggIAADg8KAAEJAgMDBAUGBQsLBwgKCyAAQf8BcUEBRw0IC0ECIQMMCAtBBSEDDAcLQQchAwwGC0ELIQMMBQtBDCEDDAQLQQkhAwwDC0EQIQMMAgtBDw8LQQAhAwsgAyAAQQh0QYD+A3FyIQILIAILKAACQCAAQQhxRQ0AQQEPCwJAIABBA3FFDQBBAg8LQQNBBCAAQQRxGwsLFgEAQYAgCw8AAQIDBAUGBwgJCgsMDQ4="
-    },
-    {
-      "name": "DSH",
-      "version": [
-        2,
-        0,
-        0
-      ],
-      "kind": "harness",
-      "zh": "按顺序审批，任务完成即补位，按模型顺序提交结果。上下文溢出先裁剪工具输出再摘要。",
-      "en": "Prepare calls in order, refill free slots immediately and commit in order. Prune tool results before summarizing on overflow.",
-      "prompts": [
-        "Diagnose the last failed batch using its observed error. Choose a different, narrowly scoped next action and keep a concise record of unresolved issues.",
-        "Identical observations have repeated. Stop polling the same inputs. Narrow the query or use a different evidence source.",
-        "Work in short action and observation cycles. Keep a compact record of progress and unresolved questions. Retrieve only necessary parts of truncated tool outputs when available."
-      ],
-      "id": "dsh",
-      "upstream": {
-        "repo": "deepseek-ai/deepseek-harness",
-        "tag": "dsh-v0.4.1-alpha.1",
-        "commit": "c66d0951286d8351e85186dc50d660ae2703ba4c"
-      },
-      "sha256": "de91eaa77b7733ceeed62c5ae8dd080ebfdc5fd5fe75dd1b7b3026e5d37f1207",
-      "wasm": "AGFzbQEAAAABDAJgAn9/AX9gAX8BfwMDAgABBQMBAAEHHwMGbWVtb3J5AgAJZGpnX2RyaXZlAAAGZGpnX3YxAAEKrQEClQEBAn8CQCABQQ5NDQBBfw8LQQ0hAkEAIQMCQAJAAkACQAJAAkACQAJAAkAgAS0AgKCAgAAODwcHAAcGAQECAwQDCAgGBQcLAkAgAEH/AXFFDQBBAiEDDAcLQYMCDwtBCCEDDAULQQohAwwEC0EMIQMMAwtBCSEDDAILQQ8PC0EGIQMLIAMgAEEIdEGA/gNxciECCyACCxQAQQFBAkEDIABBAnEbIABBAXEbCwsWAQBBgCALDwABAgMEBQYHCAkKCwwNDg=="
-    },
-    {
       "name": "Evidence",
       "version": [
         1,
@@ -83,101 +34,38 @@
       "wasm": "AGFzbQEAAAABBgFgAX8BfwMCAQAFAwEAAQcTAgZtZW1vcnkCAAZkamdfdjEAAAoJAQcAQYCAgBAL"
     },
     {
-      "name": "Pi",
+      "name": "TDD",
       "version": [
-        2,
+        1,
         0,
         0
       ],
-      "kind": "harness",
-      "zh": "极简串行工具循环。1.12.0 对截断调用逐项返回失败，0.67.0 使用宿主整批重试。",
-      "en": "Minimal serial loop. 1.12.0 reports each truncated call as failed. 0.67.0 uses the host batch retry.",
+      "kind": "addon",
+      "zh": "修改业务代码前先补充或定位失败测试，实现最小改动后再运行相关测试验证。",
+      "en": "Write or locate a failing test before modifying production code, then run relevant checks after editing.",
       "prompts": [
-        "Work directly with the available core tools. Read only the relevant file ranges, make a small change and verify it.",
-        "Inspect the precise failure and select one simpler action within the available tools."
+        "Before modifying production code, identify or add a failing test that reproduces the requirement or bug, make the minimal change, and run the narrowest relevant tests to verify."
       ],
-      "id": "pi",
-      "upstream": {
-        "repo": "earendil-works/pi",
-        "tag": "v1.12.0",
-        "commit": "145f6b3a1f9239e82e587ad60a17290227ae1b55"
-      },
-      "sha256": "a2dda42969c11073c8bc795c3b14fb59066c153356db2ebebdc71006cf0b5242",
-      "wasm": "AGFzbQEAAAABDAJgAn9/AX9gAX8BfwMDAgABBQMBAAEHHwMGbWVtb3J5AgAJZGpnX2RyaXZlAAAGZGpnX3YxAAEKNgImAQF/QX8hAgJAIAFBDksNACABLQCAoICAAC0AkKCAgAAhAgsgAgsNACAAQQFxQYGAgAhqCwsmAQBBgCALHwABAgMEBQYHCAkKCwwNDgAAAAIEBgkMDAwJDA0NBg8="
-    }
-  ],
-  "variants": [
-    {
-      "name": "Codex",
-      "version": [
-        2,
-        0,
-        0
-      ],
-      "kind": "harness",
-      "zh": "并发启动独立工具，按模型顺序收取结果，独占工具等前序完成。压缩后保留近期用户指令。0.180.0 还可在回合结束时提交已就绪的后台摘要。",
-      "en": "Launch independent tools concurrently, drain in model order before exclusive work and retain recent user instructions after compaction. 0.180.0 can also commit ready background summaries at turn end.",
-      "prompts": [
-        "While planning, inspect independent sources together if available. Identify ambiguities, risks and test criteria before proposing changes.",
-        "Change the diagnostic approach. Isolate one failing assumption at a time and check the result before trying another change.",
-        "Inspect the diff and run the narrowest relevant checks allowed by the user. Distinguish observed results from untested behavior. Continue with remaining tasks.",
-        "For complex changes, keep a short progress plan using the available task list. Group independent reads, preserve unrelated changes and make focused edits."
-      ],
-      "id": "codex",
-      "upstream": {
-        "repo": "openai/codex",
-        "tag": "rust-v0.120.0",
-        "commit": "65319eb1400cbd2890c43d572263dabd25f18ba9"
-      },
-      "sha256": "a24bdab69c1302e533cf0b09bba4b0366f14ee67e1838a2e680a5b1a5ca6acbb",
-      "wasm": "AGFzbQEAAAABDAJgAn9/AX9gAX8BfwMDAgABBQMBAAEHHwMGbWVtb3J5AgAJZGpnX2RyaXZlAAAGZGpnX3YxAAEK0gECpgEBAn8CQCABQQ5NDQBBfw8LQY0CIQJBASEDAkACQAJAAkACQAJAAkACQAJAAkACQAJAIAEtAICggIAADg8KAAEJAgMDBAUGBQsLBwgKCyAAQf8BcUEBRw0IC0ECIQMMCAtBBSEDDAcLQQchAwwGC0ELIQMMBQtBDCEDDAQLQQkhAwwDC0EGIQMMAgtBDw8LQQAhAwsgAyAAQQh0QYD+A3FyIQILIAILKAACQCAAQQhxRQ0AQQEPCwJAIABBA3FFDQBBAg8LQQNBBCAAQQRxGwsLFgEAQYAgCw8AAQIDBAUGBwgJCgsMDQ4="
+      "id": "tdd",
+      "sha256": "1fdea90034747fa6023f90c011eb43193425643feed48c45de17dcb3ff73fec2",
+      "wasm": "AGFzbQEAAAABBgFgAX8BfwMCAQAFAwEAAQcTAgZtZW1vcnkCAAZkamdfdjEAAAoGAQQAQQEL"
     },
     {
-      "name": "DSH",
+      "name": "Concise",
       "version": [
-        2,
+        1,
         0,
         0
       ],
-      "kind": "harness",
-      "zh": "按顺序审批，任务完成即补位，按模型顺序提交结果。上下文溢出先裁剪工具输出再摘要。",
-      "en": "Prepare calls in order, refill free slots immediately and commit in order. Prune tool results before summarizing on overflow.",
+      "kind": "addon",
+      "zh": "结论先行、精简回复，省略不必要的客套和重复铺垫。",
+      "en": "Lead with the conclusion or change and keep replies concise without filler.",
       "prompts": [
-        "Diagnose the last failed batch using its observed error. Choose a different, narrowly scoped next action and keep a concise record of unresolved issues.",
-        "Identical observations have repeated. Stop polling the same inputs. Narrow the query or use a different evidence source.",
-        "Work in short action and observation cycles. Keep a compact record of progress and unresolved questions. Retrieve only necessary parts of truncated tool outputs when available."
+        "Keep responses concise and direct. Lead with the conclusion or code change, and omit unnecessary filler or repetition."
       ],
-      "id": "dsh",
-      "upstream": {
-        "repo": "deepseek-ai/deepseek-harness",
-        "tag": "dsh-v0.4.0-rc.2",
-        "commit": "29eacede0b60be1d4943f53ab40854d55a207ffd"
-      },
-      "sha256": "de91eaa77b7733ceeed62c5ae8dd080ebfdc5fd5fe75dd1b7b3026e5d37f1207",
-      "wasm": "AGFzbQEAAAABDAJgAn9/AX9gAX8BfwMDAgABBQMBAAEHHwMGbWVtb3J5AgAJZGpnX2RyaXZlAAAGZGpnX3YxAAEKrQEClQEBAn8CQCABQQ5NDQBBfw8LQQ0hAkEAIQMCQAJAAkACQAJAAkACQAJAAkAgAS0AgKCAgAAODwcHAAcGAQECAwQDCAgGBQcLAkAgAEH/AXFFDQBBAiEDDAcLQYMCDwtBCCEDDAULQQohAwwEC0EMIQMMAwtBCSEDDAILQQ8PC0EGIQMLIAMgAEEIdEGA/gNxciECCyACCxQAQQFBAkEDIABBAnEbIABBAXEbCwsWAQBBgCALDwABAgMEBQYHCAkKCwwNDg=="
-    },
-    {
-      "name": "Pi",
-      "version": [
-        2,
-        0,
-        0
-      ],
-      "kind": "harness",
-      "zh": "极简串行工具循环。1.12.0 对截断调用逐项返回失败，0.67.0 使用宿主整批重试。",
-      "en": "Minimal serial loop. 1.12.0 reports each truncated call as failed. 0.67.0 uses the host batch retry.",
-      "prompts": [
-        "Work directly with the available core tools. Read only the relevant file ranges, make a small change and verify it.",
-        "Inspect the precise failure and select one simpler action within the available tools."
-      ],
-      "id": "pi",
-      "upstream": {
-        "repo": "earendil-works/pi",
-        "tag": "v0.67.0",
-        "commit": "023cd4afdae8a1efd2e6ea3eefba0dced7207f70"
-      },
-      "sha256": "ec83947f4b05b1d90f6725b3b57a2752742b3f2e56378e2220bb4549bc56dcd2",
-      "wasm": "AGFzbQEAAAABDAJgAn9/AX9gAX8BfwMDAgABBQMBAAEHHwMGbWVtb3J5AgAJZGpnX2RyaXZlAAAGZGpnX3YxAAEKNgImAQF/QX8hAgJAIAFBDksNACABLQCAoICAAC0AkKCAgAAhAgsgAgsNACAAQQFxQYGAgAhqCwsmAQBBgCALHwABAgMEBQYHCAkKCwwNDgAAAAIABgkMDAwJDA0NBg8="
+      "id": "concise",
+      "sha256": "1fdea90034747fa6023f90c011eb43193425643feed48c45de17dcb3ff73fec2",
+      "wasm": "AGFzbQEAAAABBgFgAX8BfwMCAQAFAwEAAQcTAgZtZW1vcnkCAAZkamdfdjEAAAoGAQQAQQEL"
     }
   ]
 }

@@ -1172,9 +1172,15 @@ impl Agent {
                 StepOutcome::Continue => continue,
                 StepOutcome::Finished => {
                     // 只收系统引导，用户排队的下一轮、定时等待和手动压缩保持原有顺序。
+                    let settings = self.0.harness.settings_for(&self.0.session.meta());
                     let mail = self.0.control.lock().inbox.iter().any(|e| matches!(e.msg, Inbound::Injected(_)));
                     let decision = ts.drive(if mail { Signal::Mail } else { Signal::Stop });
-                    if ts.driver.is_none() && decision == Command::TakeMail && mail {
+                    let take_mail = match decision {
+                        Command::TakeMail => true,
+                        Command::Finish => false,
+                        _ => settings.drain_system_mail_before_stop,
+                    };
+                    if ts.driver.is_none() && take_mail && mail {
                         continue;
                     }
                     let mut again: Option<String> = None;
@@ -1199,7 +1205,13 @@ impl Agent {
                             continue;
                         }
                         None => {
-                            if decision == Command::InstallReady && !cancel.is_cancelled() {
+                            let stop_decision = if mail { Command::Inherit } else { decision };
+                            let install_ready = match stop_decision {
+                                Command::InstallReady => true,
+                                Command::Finish => false,
+                                _ => settings.commit_ready_summary_on_stop,
+                            };
+                            if install_ready && !cancel.is_cancelled() {
                                 self.install_ready_summary(&cancel).await;
                             }
                             break;
@@ -1545,7 +1557,10 @@ impl Agent {
             if emergency == 0
                 && !pruned
                 && rules.exclusions().is_empty()
-                && ts.drive(Signal::History) == Command::RetainUsers
+                && match ts.drive(Signal::History) {
+                    Command::RetainUsers => true,
+                    _ => settings.retain_recent_users_after_compaction,
+                }
             {
                 history::retain_users(session, &mut messages, ts.history_floor, budget.saturating_sub(overhead));
             }
@@ -1568,7 +1583,11 @@ impl Agent {
                 if settings.overflow_recovery != crate::settings::OverflowRecovery::Stop {
                     if emergency == 0
                         && !pruned
-                        && ts.drive(Signal::Overflow) == Command::PruneRetry
+                        && match ts.drive(Signal::Overflow) {
+                            Command::PruneRetry => true,
+                            Command::Summarize => false,
+                            _ => settings.overflow_prune_tool_outputs,
+                        }
                         && history::prune_observations(&mut messages)
                     {
                         pruned = true;
@@ -1742,7 +1761,10 @@ impl Agent {
                         && !acc.invalid_batch
                         && acc.finish == Some(FinishReason::Length)
                         && acc.calls.iter().all(|c| !c.name.trim().is_empty())
-                        && ts.drive(Signal::TruncatedCalls) == Command::FailCalls
+                        && match ts.drive(Signal::TruncatedCalls) {
+                            Command::FailCalls => true,
+                            _ => settings.truncated_tool_calls == crate::settings::TruncatedToolCallsPolicy::FailEach,
+                        }
                     {
                         // 不信任任何一项的参数，私有供应商数据也可能携带截断的参数。
                         for call in &mut acc.calls {
@@ -1812,9 +1834,13 @@ impl Agent {
                         && settings.overflow_recovery != crate::settings::OverflowRecovery::Stop
                     {
                         // 服务端实际拒绝后的同一步重试。只有请求正文真的变短才值得重发。
-                        if ts.drive(Signal::Overflow) == Command::PruneRetry
-                            && !pruned
+                        if !pruned
                             && emergency == 0
+                            && match ts.drive(Signal::Overflow) {
+                                Command::PruneRetry => true,
+                                Command::Summarize => false,
+                                _ => settings.overflow_prune_tool_outputs,
+                            }
                             && history::prune_observations(&mut msg_cache.base_messages)
                         {
                             pruned = true;

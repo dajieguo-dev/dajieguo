@@ -70,6 +70,13 @@ pub struct AgentSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_context_cap: Option<u64>,
     pub tool_output_limit: usize,
+    pub max_parallel_tools: usize,
+    pub tool_dispatch_strategy: djg_core::ToolDispatchStrategy,
+    pub overflow_prune_tool_outputs: bool,
+    pub retain_recent_users_after_compaction: bool,
+    pub commit_ready_summary_on_stop: bool,
+    pub drain_system_mail_before_stop: bool,
+    pub truncated_tool_calls: djg_core::TruncatedToolCallsPolicy,
     pub subagent_max_depth: u32,
     pub subagent_max_count: usize,
     /// 允许子任务（含默认模型和角色偏好模型）跨服务商使用与父任务不同的模型接收方。
@@ -121,6 +128,13 @@ impl Default for AgentSettings {
             compact_cost_limit: d.compact_cost_limit,
             effective_context_cap: None,
             tool_output_limit: d.tool_output_limit,
+            max_parallel_tools: d.max_parallel_tools,
+            tool_dispatch_strategy: d.tool_dispatch_strategy,
+            overflow_prune_tool_outputs: d.overflow_prune_tool_outputs,
+            retain_recent_users_after_compaction: d.retain_recent_users_after_compaction,
+            commit_ready_summary_on_stop: d.commit_ready_summary_on_stop,
+            drain_system_mail_before_stop: d.drain_system_mail_before_stop,
+            truncated_tool_calls: d.truncated_tool_calls,
             subagent_max_depth: d.subagent_max_depth,
             subagent_max_count: d.subagent_max_count,
             subagent_allow_cross_provider: d.subagent_allow_cross_provider,
@@ -131,6 +145,32 @@ impl Default for AgentSettings {
             subagent_model: d.subagent_model,
             roles: Vec::new(),
         }
+    }
+}
+
+impl AgentSettings {
+    /// 把主循环执行与恢复策略恢复为基准测试验证的默认值。
+    pub fn reset_loop_strategies(&mut self) {
+        let d = RuntimeSettings::default();
+        self.tool_dispatch_strategy = d.tool_dispatch_strategy;
+        self.max_parallel_tools = d.max_parallel_tools;
+        self.overflow_prune_tool_outputs = d.overflow_prune_tool_outputs;
+        self.retain_recent_users_after_compaction = d.retain_recent_users_after_compaction;
+        self.commit_ready_summary_on_stop = d.commit_ready_summary_on_stop;
+        self.drain_system_mail_before_stop = d.drain_system_mail_before_stop;
+        self.truncated_tool_calls = d.truncated_tool_calls;
+    }
+
+    /// 是否存在偏离默认值的执行与恢复策略配置。
+    pub fn has_custom_loop_strategies(&self) -> bool {
+        let d = RuntimeSettings::default();
+        self.tool_dispatch_strategy != d.tool_dispatch_strategy
+            || self.max_parallel_tools != d.max_parallel_tools
+            || self.overflow_prune_tool_outputs != d.overflow_prune_tool_outputs
+            || self.retain_recent_users_after_compaction != d.retain_recent_users_after_compaction
+            || self.commit_ready_summary_on_stop != d.commit_ready_summary_on_stop
+            || self.drain_system_mail_before_stop != d.drain_system_mail_before_stop
+            || self.truncated_tool_calls != d.truncated_tool_calls
     }
 }
 

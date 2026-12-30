@@ -32,9 +32,9 @@
 
 第一条命令只解析主版本的安装顺序，不启动服务。社区示例会实际启动隔离的内核，输出应额外出现 `community.evidence` 和 `community.no-exec`。去掉 `--features evidence,no-exec` 再运行，两个 ID 应消失。`djg plugins` 不列出运行时的 MCP 工具或技能。
 
-### 1.1 通过插件中心切换工作流
+### 1.1 通过插件中心管理功能附加插件
 
-「设置 → 插件中心」先展示离线清单。点击「刷新清单」获取 [main/catalog-v2.json](https://github.com/dajieguo-dev/dajieguo-plugins/blob/main/catalog-v2.json)。展开卡片检查版本、摘要和发送给模型的提示。首次选「安装并启用」，之后可在输入区工具菜单切换到已安装的工作流或主版本。工作流互斥，切换时保留附加插件。设置中的「停用全部社区插件」也会解除附加限制。
+「设置 → 插件中心」先展示离线清单（`evidence`、`no-exec`、`tdd`、`concise`）。点击「刷新清单」获取 [main/catalog-v2.json](https://github.com/dajieguo-dev/dajieguo-plugins/blob/main/catalog-v2.json)。展开卡片检查版本、摘要和发送给模型的提示，然后按需安装并启用。原 `codex`、`dsh`、`pi` 的调度与恢复策略已沉淀至「设置 → Agent → 执行与恢复策略」，旧清单或本地状态中的退役条目会自动过滤。设置中的「停用全部社区插件」也会解除附加限制。
 
 以下命令供 Agent 在隔离目录中验证。只有 refresh 访问 GitHub。无参数的 `djg plugins` 保留原有输出，子命令返回社区清单 JSON。
 
@@ -46,24 +46,24 @@
   export DAJIEGUO_HOME="$root/home"
   djg plugins list
   djg plugins refresh
-  djg plugins enable codex
+  djg plugins enable evidence
   djg plugins enable no-exec
-  djg plugins enable dsh
-  djg plugins disable codex
-  djg plugins remove codex
+  djg plugins enable tdd
+  djg plugins disable evidence
+  djg plugins remove evidence
   djg plugins default
 )
 ```
 
-刷新只更新候选版本。清单有更高版本时执行 `djg plugins update dsh`，用 `djg plugins rollback dsh` 退回上一个安装版本。移除会清除本地安装和回退副本。状态仅限本机，影响该数据目录下的所有会话。正在运行的回合继续使用原版本。在其运行期间启动的子回合继承该版本。桌面端每秒检查本地状态变化。
+刷新只更新候选版本。清单有更高版本时执行 `djg plugins update tdd`，用 `djg plugins rollback tdd` 退回上一个安装版本。移除会清除本地安装和回退副本。状态仅限本机，影响该数据目录下的所有会话。正在运行的回合继续使用原版本。在其运行期间启动的子回合继承该版本。桌面端每秒检查本地状态变化。
 
-### 1.2 指定上游版本
+### 1.2 兼容旧版上游标签
 
-主端清单里的 `version` 是大结果适配包版本。每个适配包可对应多个上游版本。查看 `djg plugins list` 返回的 `releases`，在插件中心展开「查看提示与版本」，点击相应标签旁的「同步并切换」。命令行用 `djg plugins enable codex --upstream 0.180.0` 或 `djg plugins enable dsh --upstream dsh-v0.4.0-rc.2`。旧清单用户需先刷新。主端向上游 Git 仓库只读核验标签和提交，使用本地适配包。普通启用离线复用上次选择。更新适配包时保留上游标签。标签改指、未知版本或请求失败均不会覆盖当前安装。
+插件中心界面已移除上游标签同步按钮。若外部目录仍包含带 `upstream` 元数据的兼容工作流，CLI 的 `djg plugins enable <id> --upstream <tag>` 仍保留只读 Git 校验逻辑；主循环的调度与恢复策略请统一在「设置 → Agent → 执行与恢复策略」中配置。
 
 ### 1.3 发布可热更新的 Rust 插件
 
-1. 参考 [Codex 示例](https://github.com/dajieguo-dev/dajieguo-plugins/tree/main/plugins/codex) 和 [ABI 定义](https://github.com/dajieguo-dev/dajieguo-plugins/blob/main/live_abi.rs)，在社区仓库新增 `plugins/<id>/live.rs` 和 `live.json`。使用小写 ASCII 字母、数字和连字符命名。工作流用 `harness`，可组合的附加能力用 `addon`。提供中英文说明、版本数组及模型提示列表。
+1. 参考 [Evidence 示例](https://github.com/dajieguo-dev/dajieguo-plugins/tree/main/plugins/evidence) 和 [ABI 定义](https://github.com/dajieguo-dev/dajieguo-plugins/blob/main/live_abi.rs)，在社区仓库新增 `plugins/<id>/live.rs` 和 `live.json`。使用小写 ASCII 字母、数字和连字符命名。工作流用 `harness`，可组合的附加能力用 `addon`。提供中英文说明、版本数组及模型提示列表。
 2. 实现 `decide(state: u32) -> u32`。最低四位依次表示上一批工具全失败、重复读取相同结果、本轮已有成功编辑、当前规划模式。用 `policy` 返回提示序号、并发上限、输出上限（单位为 1024 字符）和工具限制。前三项的零值分别代表不追加提示、不限并发和不限输出。非零上限与宿主限制取较小值。工具限制在全部状态必须一致。
 3. 工作流实现 [驱动接口](../crates/djg-core/src/plugin/driver.rs) 对应的 `drive(state, signal)`，返回宿主动作和下一状态。参考[社区贡献指南](https://github.com/dajieguo-dev/dajieguo-plugins#提交一个热加载插件)。宿主用状态 0 开始，验证全部可达边，禁止工作流越过独占屏障、审批、取消和执行上限。附加插件不能注册回合驱动。
 4. 在社区仓库执行 `rustup target add wasm32-unknown-unknown`、`python3 -B build_catalog.py`、`cargo test --all-features`，将源码和生成的 `catalog-v2.json` 一起提交。已有 ID 不得换类型或复用版本发布不同内容。每次改动递增版本。整个清单最多 48 个默认包和 96 个额外版本，合计 512 KiB。更新主版本离线副本时将已审查的清单复制到 [bundled.json](../crates/djg-plugins/src/community/bundled.json)，并运行 `cargo test -p djg-plugins --lib community::`。

@@ -94,8 +94,8 @@ pub use routing_group::{
 };
 pub use session::{Session, SessionMeta};
 pub use settings::{
-    CompactionStrategy, PermissionMode, PlanModeConfig, RuntimeSettings, SandboxMode, SendMode, ToolGapKind, ToolMode,
-    ToolModeSuggestion, ToolSuggestContext,
+    CompactionStrategy, PermissionMode, PlanModeConfig, RuntimeSettings, SandboxMode, SendMode, ToolDispatchStrategy,
+    ToolGapKind, ToolMode, ToolModeSuggestion, ToolSuggestContext, TruncatedToolCallsPolicy,
 };
 pub use sleep::{ParsedSleep, SleepOutcome, SleepSpec, SleepSuggestion};
 pub use store::MessageSearch;

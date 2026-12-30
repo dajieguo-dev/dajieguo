@@ -155,7 +155,7 @@ async fn 完整驱动与社区策略共享可见工具和热切换边界() {
     let center = app.community.as_ref().unwrap();
     let h = &app.harness;
     let session = h.new_session(dir.clone()).unwrap();
-    center.apply(&center.snapshot(), Action::Enable, "codex").unwrap();
+    center.apply(&center.snapshot(), Action::Enable, "evidence").unwrap();
     for (action, visible) in [(Action::Enable, false), (Action::Disable, true)] {
         center.apply(&center.snapshot(), action, "no-exec").unwrap();
         h.send_message(&session.id, vec![djg_core::Part::text("inspect")], djg_core::SendMode::Queue).unwrap();

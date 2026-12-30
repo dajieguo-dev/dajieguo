@@ -1,7 +1,6 @@
 use super::*;
 use async_trait::async_trait;
 use djg_core::plugin::Workflow;
-use djg_core::plugin::driver::{Command, Signal};
 use djg_core::{
     ChunkStream, FinishReason, Harness, LlmAdapter, LlmError, LlmRequest, ModelRef, Part, PermissionMode,
     ProviderConfig, ProviderDirectory, RuntimeSettings, SendMode, StreamChunk, ToolMode,
@@ -32,9 +31,14 @@ impl Drop for Rig {
 }
 
 #[test]
-fn 清单必须完整无重复且相同版本内容不可变() {
+fn 随包清单只包含功能性附加插件并拒绝篡改清单() {
     let rig = Rig::new();
     let original = rig.center.snapshot();
+    let ids: Vec<_> = original.packages().map(|p| p.id.as_str()).collect();
+    assert_eq!(ids, ["evidence", "no-exec", "tdd", "concise"]);
+    assert!(original.packages().all(|p| p.kind == Kind::Addon));
+    assert!(original.active().is_none());
+
     let catalog = Catalog::parse(BUNDLED).unwrap();
     for case in 0..7 {
         let mut invalid = catalog.clone();
@@ -59,41 +63,40 @@ fn 清单必须完整无重复且相同版本内容不可变() {
 #[tokio::test]
 async fn 更新先预检再切换_在途回合保留快照_重启可回退() {
     let rig = Rig::new();
-    rig.apply(Action::Enable, "codex");
-    let live = &rig.center.live;
+    rig.apply(Action::Enable, "evidence");
     let h = rig.center.register(Harness::builder(tokio::runtime::Handle::current())).build();
     let meta = h.new_session(rig.paths.home.clone()).unwrap().meta();
-    let mut active = live.begin(&meta);
-    assert_eq!(active.drive(Signal::ParallelIdle), Command::Spawn);
-    assert_eq!(active.drive(Signal::Pressure), Command::Inherit);
-    assert_eq!(active.drive(Signal::ToolsDone), Command::Sample);
-    assert_eq!(active.drive(Signal::Pressure), Command::Summarize);
+    let active = rig.center.live.begin(&meta);
+    let model = ModelRef::new("demo", "demo");
+    assert!(h.build_system_prompt(&meta, &model).contains("Report what you verified"));
+
     let mut catalog = Catalog::parse(BUNDLED).unwrap();
-    let mut replacement = catalog.plugins.iter().find(|p| p.id == "dsh").unwrap().clone();
-    replacement.id = "codex".into();
-    replacement.upstream = catalog.plugins[0].upstream.clone();
-    catalog.variants.retain(|p| p.id != "codex");
-    replacement.version = [2, 0, 1];
-    catalog.plugins[0] = replacement;
+    let mut updated = catalog.plugins[0].clone();
+    updated.version = [1, 1, 0];
+    updated.prompts = vec!["Report exact command outputs and remaining risks.".into()];
+    catalog.plugins[0] = updated;
     let shown = rig.center.snapshot();
     rig.center.import_catalog(&shown, &serde_json::to_vec(&catalog).unwrap()).unwrap();
-    assert_eq!(rig.center.snapshot().active().unwrap().version, [2, 0, 0]);
-    assert!(rig.center.apply(&shown, Action::Update, "codex").is_err());
-    rig.apply(Action::Update, "codex");
-    assert_eq!(active.drive(Signal::ParallelIdle), Command::Spawn);
+    assert_eq!(rig.center.snapshot().local("evidence").unwrap().package.version, [1, 0, 0]);
+    assert!(rig.center.apply(&shown, Action::Update, "evidence").is_err());
+    rig.apply(Action::Update, "evidence");
+
+    // 在途回合仍使用旧版本提示词
+    assert!(h.build_system_prompt(&meta, &model).contains("Report what you verified"));
     drop(active);
-    assert_eq!(live.begin(&meta).drive(Signal::ParallelIdle), Command::Prepare);
+    assert!(h.build_system_prompt(&meta, &model).contains("Report exact command outputs"));
+
     let restarted = Center::open(&rig.paths);
-    assert_eq!(restarted.live.begin(&meta).drive(Signal::Overflow), Command::PruneRetry);
-    restarted.apply(&restarted.snapshot(), Action::Rollback, "codex").unwrap();
-    assert_eq!(restarted.live.begin(&meta).drive(Signal::ParallelIdle), Command::Spawn);
+    assert_eq!(restarted.snapshot().local("evidence").unwrap().package.version, [1, 1, 0]);
+    restarted.apply(&restarted.snapshot(), Action::Rollback, "evidence").unwrap();
+    assert_eq!(restarted.snapshot().local("evidence").unwrap().package.version, [1, 0, 0]);
     assert!(rig.center.apply(&rig.center.snapshot(), Action::Default, "").is_err());
     rig.center.reload().unwrap();
-    assert_eq!(live.begin(&meta).drive(Signal::ParallelIdle), Command::Spawn);
+    assert_eq!(rig.center.snapshot().local("evidence").unwrap().package.version, [1, 0, 0]);
 }
 
 #[tokio::test]
-async fn 工具限制与默认权限取交集_父子共享版本_可以恢复() {
+async fn 附加插件提示与工具限制叠加_父子共享版本_可以停用和移除() {
     let rig = Rig::new();
     let app = crate::boot_at(rig.paths.clone(), tokio::runtime::Handle::current());
     let center = app.community.as_ref().unwrap();
@@ -102,28 +105,28 @@ async fn 工具限制与默认权限取交集_父子共享版本_可以恢复() 
     meta.tool_mode = ToolMode::Full;
     let visible = |name: &str| h.visible_tools(&meta).iter().any(|t| t.name() == name);
     assert!(visible("grep") && visible("bash"));
-    for id in ["pi", "evidence", "no-exec"] {
+    for id in ["evidence", "tdd", "concise", "no-exec"] {
         center.apply(&center.snapshot(), Action::Enable, id).unwrap();
     }
-    assert!(visible("read") && !visible("grep") && !visible("bash"));
-    assert!(h.build_system_prompt(&meta, &ModelRef::new("demo", "demo")).contains("Report what you verified"));
+    assert!(visible("read") && visible("grep") && !visible("bash"));
+    let prompt = h.build_system_prompt(&meta, &ModelRef::new("demo", "demo"));
+    assert!(prompt.contains("Report what you verified"));
+    assert!(prompt.contains("failing test"));
+    assert!(prompt.contains("concise and direct"));
+
     let turn = center.live.begin(&meta);
-    center.apply(&center.snapshot(), Action::Enable, "dsh").unwrap();
     center.apply(&center.snapshot(), Action::Disable, "no-exec").unwrap();
     let child = h.create_child_session(&meta, "call", "child".into(), "general", PermissionMode::Ask).unwrap().meta();
     let child_turn = center.live.begin(&child);
     drop(turn);
-    assert!(visible("grep") && visible("bash"));
+    assert!(visible("bash"));
     assert!(!h.tool_visible(h.tools().get("bash").unwrap().as_ref(), &child));
     drop(child_turn);
-    let mut next = center.live.begin(&meta);
-    assert_eq!(next.drive(Signal::Overflow), Command::PruneRetry);
-    assert_eq!(next.drive(Signal::Overflow), Command::Summarize);
-    drop(next);
+
     center.apply(&center.snapshot(), Action::Default, "").unwrap();
     assert!(center.snapshot().installed.iter().all(|i| !i.enabled));
-    center.apply(&center.snapshot(), Action::Remove, "pi").unwrap();
-    assert!(center.snapshot().local("pi").is_none());
+    center.apply(&center.snapshot(), Action::Remove, "tdd").unwrap();
+    assert!(center.snapshot().local("tdd").is_none());
     meta.tool_mode = ToolMode::Chat;
     assert!(h.visible_tools(&meta).is_empty());
     h.shutdown();
@@ -135,10 +138,10 @@ async fn 桌面监听其他进程的切换并通知界面() {
     let desktop = Center::open(&rig.paths);
     let mut updates = desktop.subscribe();
     let task = tokio::spawn(Center::monitor(Arc::downgrade(&desktop)));
-    for id in ["codex", "dsh"] {
+    for id in ["evidence", "tdd"] {
         rig.apply(Action::Enable, id);
         tokio::time::timeout(Duration::from_secs(5), updates.changed()).await.unwrap().unwrap();
-        assert_eq!(desktop.snapshot().active().unwrap().id, id);
+        assert!(desktop.snapshot().local(id).is_some_and(|item| item.enabled));
     }
     drop(desktop);
     tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
@@ -154,13 +157,81 @@ fn 损坏文件保留到明确恢复() {
     assert!(rig.center.snapshot().local("no-exec").unwrap().enabled);
     let restarted = Center::open(&rig.paths);
     assert!(restarted.problem().is_some());
-    assert!(restarted.apply(&restarted.snapshot(), Action::Enable, "pi").is_err());
+    assert!(restarted.apply(&restarted.snapshot(), Action::Enable, "evidence").is_err());
     restarted.recover().unwrap();
     assert!(restarted.problem().is_none());
     assert!(std::fs::read_dir(dir).unwrap().flatten().any(|f| f.path().extension().is_some_and(|e| e == "bad")));
 }
 
-// 在模型第一步返回前切换，验证后续工具执行和第二次请求均使用旧版本。
+#[test]
+fn 旧状态与远端清单中的退役工作流被平滑过滤且保留附加插件() {
+    let rig = Rig::new();
+    let dir = rig.paths.home.join("plugins");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut catalog = Catalog::bundled();
+    let retired_harness = Package {
+        id: "codex".into(),
+        name: "Codex".into(),
+        kind: Kind::Harness,
+        version: [2, 0, 0],
+        upstream: Some(Upstream {
+            repo: "openai/codex".into(),
+            tag: "rust-v0.180.0".into(),
+            commit: "cc8ab2ea5654c15673ca3095fee461c88429a0c3".into(),
+        }),
+        zh: "Retired".into(),
+        en: "Retired".into(),
+        prompts: vec!["p1".into(), "p2".into(), "p3".into(), "p4".into()],
+        sha256: "b7d1129d3e7669a92fdaf53dc05f462d968a6059ec07e2983232ab0189b80f06".into(),
+        wasm: "AGFzbQEAAAABDAJgAn9/AX9gAX8BfwMDAgABBQMBAAEHHwMGbWVtb3J5AgAJZGpnX2RyaXZlAAAGZGpnX3YxAAEK0gECpgEBAn8CQCABQQ5NDQBBfw8LQY0CIQJBASEDAkACQAJAAkACQAJAAkACQAJAAkACQAJAIAEtAICggIAADg8KAAEJAgMDBAUGBQsLBwgKCyAAQf8BcUEBRw0IC0ECIQMMCAtBBSEDDAcLQQchAwwGC0ELIQMMBQtBDCEDDAQLQQkhAwwDC0EQIQMMAgtBDw8LQQAhAwsgAyAAQQh0QYD+A3FyIQILIAILKAACQCAAQQhxRQ0AQQEPCwJAIABBA3FFDQBBAg8LQQNBBCAAQQRxGwsLFgEAQYAgCw8AAQIDBAUGBwgJCgsMDQ4=".into(),
+    };
+    let evidence = catalog.plugins.iter().find(|p| p.id == "evidence").unwrap().clone();
+    catalog.plugins.retain(|p| p.id == "evidence" || p.id == "no-exec");
+    catalog.plugins.insert(0, retired_harness.clone());
+    let legacy_state = Snapshot {
+        schema: 1,
+        catalog: catalog.clone(),
+        installed: vec![
+            Installed { package: retired_harness.clone(), enabled: true, previous: None },
+            Installed { package: evidence.clone(), enabled: true, previous: None },
+        ],
+        refreshed: false,
+    };
+    std::fs::write(dir.join("state.json"), serde_json::to_vec(&legacy_state).unwrap()).unwrap();
+
+    // 旧 state.json 平滑迁移：不报错、不清掉用户已启用的 evidence、移除 codex、补齐内置新 addon
+    let migrated = Center::open(&rig.paths);
+    assert!(migrated.problem().is_none());
+    let snap = migrated.snapshot();
+    assert!(snap.active().is_none());
+    assert!(snap.local("codex").is_none());
+    assert!(snap.packages().all(|p| !matches!(p.id.as_str(), "codex" | "dsh" | "pi")));
+    assert!(snap.local("evidence").is_some_and(|i| i.enabled));
+    assert!(snap.packages().any(|p| p.id == "tdd"));
+    assert!(snap.packages().any(|p| p.id == "concise"));
+
+    // 刷新到仍包含退役 codex 的远端旧清单时同样过滤，且保留内置 tdd / concise
+    migrated.import_catalog(&snap, &serde_json::to_vec(&catalog).unwrap()).unwrap();
+    let refreshed = migrated.snapshot();
+    assert!(refreshed.packages().all(|p| !matches!(p.id.as_str(), "codex" | "dsh" | "pi")));
+    assert!(refreshed.packages().any(|p| p.id == "tdd"));
+    assert!(refreshed.packages().any(|p| p.id == "concise"));
+
+    // refreshed: true 的旧 state.json 同样移除退役工作流并补齐内置附加插件
+    let refreshed_legacy = Snapshot { refreshed: true, ..legacy_state };
+    std::fs::write(dir.join("state.json"), serde_json::to_vec(&refreshed_legacy).unwrap()).unwrap();
+    let migrated_refreshed = Center::open(&rig.paths);
+    assert!(migrated_refreshed.problem().is_none());
+    let snap2 = migrated_refreshed.snapshot();
+    assert!(snap2.active().is_none());
+    assert!(snap2.local("codex").is_none());
+    assert!(snap2.packages().all(|p| !matches!(p.id.as_str(), "codex" | "dsh" | "pi")));
+    assert!(snap2.local("evidence").is_some_and(|i| i.enabled));
+    assert!(snap2.packages().any(|p| p.id == "tdd"));
+    assert!(snap2.packages().any(|p| p.id == "concise"));
+}
+
+// 在模型第一步返回前切换，验证后续请求才应用新附加插件提示。
 struct Replay {
     center: Arc<Center>,
     systems: Mutex<Vec<String>>,
@@ -186,7 +257,7 @@ impl LlmAdapter for Replay {
         let mut systems = self.systems.lock();
         systems.push(request.system);
         let chunks = if systems.len() == 1 {
-            self.center.apply(&self.center.snapshot(), Action::Enable, "pi").unwrap();
+            self.center.apply(&self.center.snapshot(), Action::Enable, "concise").unwrap();
             vec![
                 StreamChunk::ToolCallDelta {
                     index: 0,
@@ -204,9 +275,9 @@ impl LlmAdapter for Replay {
 }
 
 #[tokio::test]
-async fn 模型请求中途切换_错误恢复与下一轮按各自版本执行() {
+async fn 模型请求中途切换附加插件_在途回合不受影响且下一轮生效() {
     let rig = Rig::new();
-    rig.apply(Action::Enable, "codex");
+    rig.apply(Action::Enable, "evidence");
     let model = Arc::new(Replay { center: rig.center.clone(), systems: Mutex::default() });
     let mut builder = rig
         .center
@@ -222,58 +293,35 @@ async fn 模型请求中途切换_错误恢复与下一轮按各自版本执行(
     }
     let requests = model.systems.lock();
     assert_eq!(requests.len(), 3);
-    assert!(requests[0].contains("short progress plan"));
-    assert!(requests[1].contains("diagnostic approach"));
-    assert!(requests[2].contains("available core tools"));
-}
-
-#[path = "traces.rs"]
-mod traces;
-
-#[tokio::test]
-async fn 指定上游精确切换_标签漂移拒绝_同版驱动可回退() {
-    let rig = Rig::new();
-    rig.apply(Action::Enable, "no-exec");
-    rig.apply(Action::Enable, "pi");
-    let state = rig.center.snapshot();
-    let legacy = state.release("pi", "0.67.0").unwrap();
-    assert_eq!(legacy, state.release("pi", "v0.67.0").unwrap());
-    assert!(state.release("pi", "0.67").is_none());
-    assert!(state.release("pi", "../../main").is_none());
-    let host = Harness::builder(tokio::runtime::Handle::current()).build();
-    let meta = host.new_session(rig.paths.home.clone()).unwrap().meta();
-    let mut active = rig.center.live.begin(&meta);
-    assert!(rig.center.activate_verified(&state, legacy, "bad").is_err());
-    assert!(Arc::ptr_eq(&state, &rig.center.snapshot()));
-    rig.center.activate_verified(&state, legacy, &legacy.upstream.as_ref().unwrap().commit).unwrap();
-    assert_eq!(active.drive(Signal::TruncatedCalls), Command::FailCalls);
-    drop(active);
-    let restarted = Center::open(&rig.paths);
-    let restored = restarted.snapshot();
-    assert_eq!(restored.active().unwrap().tag(), Some("v0.67.0"));
-    assert_eq!(restarted.live.begin(&meta).drive(Signal::TruncatedCalls), Command::Inherit);
-    assert!(restored.local("no-exec").unwrap().enabled);
-    assert!(restored.update_for("pi").is_none());
-    restarted.apply(&restored, Action::Rollback, "pi").unwrap();
-    assert_eq!(restarted.snapshot().active().unwrap().tag(), Some("v1.12.0"));
-    assert_eq!(restarted.live.begin(&meta).drive(Signal::TruncatedCalls), Command::FailCalls);
+    assert!(requests[0].contains("Report what you verified") && !requests[0].contains("concise and direct"));
+    assert!(requests[1].contains("Report what you verified") && !requests[1].contains("concise and direct"));
+    assert!(requests[2].contains("concise and direct"));
 }
 
 #[test]
-fn 拒绝未知仓库路径及变更已发布的上游提交() {
+fn 拒绝未知仓库路径及非法上游提交() {
     let rig = Rig::new();
     let original = rig.center.snapshot();
-    for case in 0..4 {
-        let mut catalog = original.catalog.clone();
-        let source = catalog.variants[0].upstream.as_mut().unwrap();
-        match case {
-            0 => source.repo = "bad/../path".into(),
-            1 => source.tag = "../main".into(),
-            2 => source.commit = "a".repeat(40),
-            _ => catalog.variants.push(catalog.variants[0].clone()),
-        }
-        assert!(rig.center.import_catalog(&original, &serde_json::to_vec(&catalog).unwrap()).is_err());
-    }
+    let mut catalog = original.catalog.clone();
+    catalog.schema = 2;
+    let bad = Package {
+        id: "custom-h".into(),
+        name: "Custom".into(),
+        kind: Kind::Harness,
+        version: [1, 0, 0],
+        upstream: Some(Upstream {
+            repo: "bad/../path".into(),
+            tag: "../main".into(),
+            commit: "a".repeat(40),
+        }),
+        zh: "Test".into(),
+        en: "Test".into(),
+        prompts: vec!["p".into()],
+        sha256: "b7d1129d3e7669a92fdaf53dc05f462d968a6059ec07e2983232ab0189b80f06".into(),
+        wasm: "AGFzbQEAAAABDAJgAn9/AX9gAX8BfwMDAgABBQMBAAEHHwMGbWVtb3J5AgAJZGpnX2RyaXZlAAAGZGpnX3YxAAEK0gECpgEBAn8CQCABQQ5NDQBBfw8LQY0CIQJBASEDAkACQAJAAkACQAJAAkACQAJAAkACQAJAIAEtAICggIAADg8KAAEJAgMDBAUGBQsLBwgKCyAAQf8BcUEBRw0IC0ECIQMMCAtBBSEDDAcLQQchAwwGC0ELIQMMBQtBDCEDDAQLQQkhAwwDC0EQIQMMAgtBDw8LQQAhAwsgAyAAQQh0QYD+A3FyIQILIAILKAACQCAAQQhxRQ0AQQEPCwJAIABBA3FFDQBBAg8LQQNBBCAAQQRxGwsLFgEAQYAgCw8AAQIDBAUGBwgJCgsMDQ4=".into(),
+    };
+    catalog.plugins.push(bad);
+    assert!(rig.center.import_catalog(&original, &serde_json::to_vec(&catalog).unwrap()).is_err());
     assert!(Arc::ptr_eq(&original, &rig.center.snapshot()));
 }
 

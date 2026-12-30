@@ -494,6 +494,98 @@ impl CompactionStrategy {
     }
 }
 
+/// 截断的工具调用批次怎么处理。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TruncatedToolCallsPolicy {
+    /// 重新生成（默认）：整批丢弃不执行，同一步让模型重新生成完整调用。
+    #[default]
+    Regenerate,
+    /// 逐项报错：保留调用占位并为每项写入截断错误，由模型自行拆分重试。
+    FailEach,
+}
+
+impl TruncatedToolCallsPolicy {
+    pub const ALL: [TruncatedToolCallsPolicy; 2] = [Self::Regenerate, Self::FailEach];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Regenerate => ::djg_l10n::t!("重新生成"),
+            Self::FailEach => ::djg_l10n::t!("逐项报错"),
+        }
+    }
+
+    pub fn description(&self) -> &'static str {
+        match self {
+            Self::Regenerate => ::djg_l10n::t!("丢弃不完整批次，同一步让模型重新生成完整调用"),
+            Self::FailEach => ::djg_l10n::t!("保留调用占位并为每项写入截断错误，由模型自行拆分"),
+        }
+    }
+}
+
+/// 工具并发调度策略。决定同一批工具调用如何审批、派发与落盘。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolDispatchStrategy {
+    /// 滚动有序（默认）：按顺序审批、空槽即补位、按模型顺序提交结果。
+    #[default]
+    RollingOrdered,
+    /// 并发有序：并发审批并执行、遇独占设屏障、按模型顺序提交结果。
+    ParallelOrdered,
+    /// 分批并行：按相邻可并发调用分批等待，完成后即落盘。
+    Batch,
+    /// 严格串行：逐个审批、执行并提交结果。
+    Serial,
+}
+
+impl ToolDispatchStrategy {
+    pub const ALL: [ToolDispatchStrategy; 4] = [Self::RollingOrdered, Self::ParallelOrdered, Self::Batch, Self::Serial];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::RollingOrdered => ::djg_l10n::t!("滚动有序"),
+            Self::ParallelOrdered => ::djg_l10n::t!("并发有序"),
+            Self::Batch => ::djg_l10n::t!("分批并行"),
+            Self::Serial => ::djg_l10n::t!("严格串行"),
+        }
+    }
+
+    pub fn description(&self) -> &'static str {
+        match self {
+            Self::RollingOrdered => ::djg_l10n::t!("按顺序审批、空槽即补位、按模型顺序提交结果"),
+            Self::ParallelOrdered => ::djg_l10n::t!("并发审批并执行、遇独占设屏障、按模型顺序提交结果"),
+            Self::Batch => ::djg_l10n::t!("按相邻可并发调用分批等待，完成后即落盘"),
+            Self::Serial => ::djg_l10n::t!("逐个审批、执行并提交结果"),
+        }
+    }
+
+    /// 把调度信号映射为主循环默认原语；`Batch` 返回 `Inherit` 以走原分批实现。
+    pub fn command_for(self, signal: crate::plugin::driver::Signal) -> crate::plugin::driver::Command {
+        use crate::plugin::driver::{Command, Signal};
+        match self {
+            Self::Batch => Command::Inherit,
+            Self::RollingOrdered => match signal {
+                Signal::ParallelIdle | Signal::ParallelBusy => Command::Prepare,
+                Signal::Saturated => Command::WaitAny,
+                Signal::Barrier | Signal::Flush => Command::Drain,
+                Signal::Exclusive => Command::Serial,
+                _ => Command::Drain,
+            },
+            Self::ParallelOrdered => match signal {
+                Signal::ParallelIdle | Signal::ParallelBusy => Command::Spawn,
+                Signal::Saturated => Command::WaitAny,
+                Signal::Barrier | Signal::Flush => Command::Drain,
+                Signal::Exclusive => Command::Serial,
+                _ => Command::Drain,
+            },
+            Self::Serial => match signal {
+                Signal::ParallelIdle | Signal::Exclusive => Command::Serial,
+                _ => Command::Drain,
+            },
+        }
+    }
+}
+
 /// 超窗时是否允许恢复，以及恢复过程是否能另外请求模型。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -590,6 +682,12 @@ pub struct RuntimeSettings {
     /// 允许子任务（含默认模型和角色偏好模型）跨服务商使用与父任务不同的模型接收方。
     pub subagent_allow_cross_provider: bool,
     pub max_parallel_tools: usize,
+    pub tool_dispatch_strategy: ToolDispatchStrategy,
+    pub overflow_prune_tool_outputs: bool,
+    pub retain_recent_users_after_compaction: bool,
+    pub commit_ready_summary_on_stop: bool,
+    pub drain_system_mail_before_stop: bool,
+    pub truncated_tool_calls: TruncatedToolCallsPolicy,
     pub auto_title: bool,
     pub default_context_window: u64,
     pub default_model: Option<ModelRef>,
@@ -673,6 +771,12 @@ impl Default for RuntimeSettings {
             subagent_model: None,
             subagent_allow_cross_provider: false,
             max_parallel_tools: 8,
+            tool_dispatch_strategy: ToolDispatchStrategy::default(),
+            overflow_prune_tool_outputs: true,
+            retain_recent_users_after_compaction: true,
+            commit_ready_summary_on_stop: true,
+            drain_system_mail_before_stop: true,
+            truncated_tool_calls: TruncatedToolCallsPolicy::default(),
             auto_title: true,
             default_context_window: 128_000,
             default_model: None,

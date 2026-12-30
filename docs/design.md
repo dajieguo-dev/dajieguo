@@ -81,17 +81,16 @@
 
 ### 3.3 社区插件中心
 
-[community](../crates/djg-plugins/src/community/mod.rs) 作为主版本插件注册提示、工具过滤和工作流。设置与 `djg plugins` 子命令共享本机状态。工作流独占一个位置，附加插件可并用。Codex、DSH、Pi 使用独立的 Rust 回合驱动，沿用已有模型、计费、权限和沙箱。详见[插件开发指南](plugin-development.md)。
+[community](../crates/djg-plugins/src/community/mod.rs) 作为主版本插件注册可组合的功能附加插件（行为提示与工具限制），设置与 `djg plugins` 子命令共享本机状态。原以 `codex`、`dsh`、`pi` 命名的伪 Harness 工作流插件已退役，其有效调度与恢复策略沉淀为主循环的可配置项（见 4.2）；加载旧 `state.json` 或刷新旧远端清单时会自动过滤已退役的 Harness 条目并保留已安装的附加插件。随包清单提供 `evidence`、`no-exec`、`tdd`、`concise` 四个功能性附加插件。详见[插件开发指南](plugin-development.md)。
 
-- 首次可使用随包清单。用户刷新时通过现有代理配置从 GitHub 的 `dajieguo-dev/dajieguo-plugins/main/catalog-v2.json` 获取完整清单，限制 512 KiB。按 ID、版本、类型、SHA-256 和接口校验整批候选，失败保留原配置。用户逐项启用或更新。HTTPS 与仓库维护者是信任来源，摘要仅用于完整性检查。
-- [运行时](../crates/djg-plugins/src/community/runtime.rs) 用 wasmi 在受限无导入实例内预演四个状态位的 16 种组合。工作流还通过 `djg_drive` 导出状态转移。宿主从初始状态穷举每个可达状态的 15 个信号，拒绝非法动作和越界状态。每轮独立推进状态，工具限制取交集，预算取更小值。回合守卫在取消、失败或完成时释放版本引用。活跃父回合的子回合继承其版本。切换从新回合开始生效。
+- 首次可使用随包清单。用户刷新时通过现有代理配置从 GitHub 的 `dajieguo-dev/dajieguo-plugins/main/catalog-v2.json` 获取完整清单，限制 512 KiB。按 ID、版本、类型、SHA-256 和接口校验整批候选，失败保留原配置；远端清单解析后过滤已退役的 `codex` / `dsh` / `pi` Harness，并补齐远端缺失的内置附加插件。HTTPS 与仓库维护者是信任来源，摘要仅用于完整性检查。
+- [运行时](../crates/djg-plugins/src/community/runtime.rs) 用 wasmi 在受限无导入实例内预演四个状态位的 16 种组合。自定义原生或兼容工作流仍可通过 `djg_drive` 导出状态转移，宿主从初始状态穷举每个可达状态的 15 个信号并拒绝非法动作和越界状态。每轮独立推进状态，工具限制取交集，预算取更小值。回合守卫在取消、失败或完成时释放版本引用。活跃父回合的子回合继承其版本。切换从新回合开始生效。
 - 候选清单、安装选择及上一版本放在 `<数据目录>/plugins/state.json`，不参与账号同步。写入持进程内锁和 `center.lock`，重读比对界面快照并校验后原子替换，成功后才发布到内存。桌面端每秒检查本地文件时间和长度。热加载失败保留上次可用状态，启动时状态损坏则暂停工具，用户可在设置中确认备份并重置。
 
-#### 回合调度与版本同步
+#### 主循环执行与恢复策略
 
-- [引擎](../crates/djg-core/src/agent.rs) 在创建回合时绑定驱动。[调度器](../crates/djg-core/src/agent/dispatch.rs) 重新检查下一项的并发属性，发出空闲、可补位、满载、独占、排空等信号。驱动决定并发准备、顺序准备、串行执行、等待队首或等待任意任务。动态工具保守串行。权限、上下文排除、文件变更复核、结果配对和取消清理归宿主管理。v1 保持原有分批行为。
-- Codex 使用共享与独占调度，在工具续轮优先压缩前缀，按预算投影本回合可见的近期用户原话。0.180.0 在自然结束且自动后台压缩开启时检查已完成的摘要，达到阈值才提交，不增加模型调用。宿主等整批参数完整后才执行。DSH 只让工具执行体重叠，按模型顺序执行前后钩子。服务端拒绝超长输入后，先把超过 8192 字符的工具正文缩到开头 4096 和结尾 1024 字符，再在同一步重试。再次溢出遵从宿主的恢复设置。Pi 使用串行调度，1.12.0 逐项返回截断错误。三者在自然停止前处理待收系统引导，不抢占用户队列。
-- 上游仓库、完整标签和提交由适配包共同锁定。切换指定版本时通过 [Git 协议 v2](https://git-scm.com/docs/protocol-v2) 的 `ls-refs` 只读查询，逐条解析包长度和完整引用，附注标签核对解引用后的提交。只允许目录已提供的版本。上游匹配不代表第三方代码获得授权，用户仍需审阅本地适配。版本切换、状态持久化和回退共用原有事务。版本对应关系与上游源码见[社区插件库](https://github.com/dajieguo-dev/dajieguo-plugins)。
+- [引擎](../crates/djg-core/src/agent.rs) 与[调度器](../crates/djg-core/src/agent/dispatch.rs) 直接内置原本分散在工作流插件里的调度与恢复能力，作为 `RuntimeSettings` 与 `[agent]` 配置分片的一等选项暴露在「设置 → Agent → 执行与恢复策略」（支持一键恢复默认）。若仍挂载了自定义 `WorkflowTurn`，其非 `Inherit` 指令会覆盖主循环默认值。
+- 7 项配置与默认取值均由 [`benchmarks/strategy-bench`](../benchmarks/README.md) 基准测试验证：`tool_dispatch_strategy = "rolling_ordered"`（可选 `rolling_ordered` / `parallel_ordered` / `batch` / `serial`）、`max_parallel_tools = 8`、`overflow_prune_tool_outputs = true`、`retain_recent_users_after_compaction = true`、`commit_ready_summary_on_stop = true`、`drain_system_mail_before_stop = true`、`truncated_tool_calls = "regenerate"`（可选 `regenerate` / `fail_each`）。
 
 ### 3.4 完整回合驱动和受限策略
 
@@ -162,7 +161,7 @@ driver: loop
 - **连续发送**（配置 `[agent] send_mode = "queue" | "interrupt"`，默认排队）：助手还在工作时又发来的用户消息，**排队**＝进 inbox，等这一轮做完，每条自成一轮、按先后顺序处理；**打断**＝在发送的同一把锁里插到队首（连着打断的保持发送顺序）并取消当前回合，这一条马上接着处理。输入框里 ⌘↵ 让某一条临时用另一种。
   排队的用户消息存储在会话元数据的 `pending_inputs` 中。拖动时按稳定编号重排用户消息，系统提醒的位置和正在执行的回合不变。出队先写带 `queued_id` 的事件，再移除快照里的对应项，重启时据此去重。退出、归档只暂停队列，恢复时可单独发送或点「继续队列」。
   用户消息不会在 step 边界并进正在进行的回合（模型一边做旧任务一边看到新指令，历史也难读）；只有后台任务完成的系统提醒会在 step 边界并入。「停止」清掉排着队的消息，并把它们的文字交还给输入框。
-- **并发**：`Tool::concurrency_safe()` 为真的相邻调用 `join_all`（上限 8），其余串行。
+- **并发与执行恢复策略**：工具调用按 `tool_dispatch_strategy`（默认 `rolling_ordered`：顺序审批、空槽补位、按模型顺序提交，上限 `max_parallel_tools = 8`，亦可选 `parallel_ordered` / `batch` / `serial`）执行，独占或动态工具设屏障串行。其余主循环策略（`overflow_prune_tool_outputs`、`retain_recent_users_after_compaction`、`commit_ready_summary_on_stop`、`drain_system_mail_before_stop`、`truncated_tool_calls`）均在「设置 → Agent → 执行与恢复策略」中可配置并支持一键恢复默认；默认值由 `benchmarks/strategy-bench` 校验。
 - **文件观察（FileObserver）** 随读取计算原始字节的 SHA-256。编辑使用通过摘要核验的内容，保存前再次比对预期原文，发现变化就要求重新读取。
 - **工具调用与流式熔断** 只有结束原因为 `ToolCalls`，且整批调用名称、JSON 对象和已声明必填参数齐全时才执行。截断或格式不全时最多重新生成一次，服务端拦截时停止。相同调用连续三次整批失败或相同只读查询连续五次返回相同结果时结束本轮。流式正文/推理实时运行滑动窗口复读检测（`detect_repetition_loop`：48–512 字节块连续重复 ≥ 5 次或长行连续重复 ≥ 8 次），命中即中止流、重试一次纠偏或裁尾结束；非工具长输出因 `FinishReason::Length` 截断时，每轮最多自动续写一次（不落盘假用户消息）。
 - **并发旁路提问（`/btw`）**：在主输入框输入 `/btw <问题>` 可在右侧栏旁白提问标签并行提问（复用当前已提交上下文快照与缓存键，不打断运行中的主回合，不污染主历史；已有旁白标签正忙时自动另开标签）。

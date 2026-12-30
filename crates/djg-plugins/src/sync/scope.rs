@@ -76,6 +76,7 @@ pub struct DefaultModelValue {
 
 /// `agent.behavior`：Agent 运行与压缩参数子集；不含指令正文、角色与发送模式（它们各自有独立条目）。
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct AgentBehavior {
     pub max_steps: u32,
     pub max_retries: u32,
@@ -99,11 +100,24 @@ pub struct AgentBehavior {
     pub compact_cost_limit: Option<CompactionCost>,
     pub effective_context_cap: Option<u64>,
     pub tool_output_limit: usize,
+    pub max_parallel_tools: usize,
+    pub tool_dispatch_strategy: djg_core::ToolDispatchStrategy,
+    pub overflow_prune_tool_outputs: bool,
+    pub retain_recent_users_after_compaction: bool,
+    pub commit_ready_summary_on_stop: bool,
+    pub drain_system_mail_before_stop: bool,
+    pub truncated_tool_calls: djg_core::TruncatedToolCallsPolicy,
     pub subagent_max_depth: u32,
     pub subagent_max_count: usize,
     pub subagent_allow_cross_provider: bool,
     pub auto_title: bool,
     pub subagent_model: Option<ModelRef>,
+}
+
+impl Default for AgentBehavior {
+    fn default() -> Self {
+        Self::from(&AgentSettings::default())
+    }
 }
 
 impl From<&AgentSettings> for AgentBehavior {
@@ -131,6 +145,13 @@ impl From<&AgentSettings> for AgentBehavior {
             compact_cost_limit: a.compact_cost_limit.clone(),
             effective_context_cap: a.effective_context_cap,
             tool_output_limit: a.tool_output_limit,
+            max_parallel_tools: a.max_parallel_tools,
+            tool_dispatch_strategy: a.tool_dispatch_strategy,
+            overflow_prune_tool_outputs: a.overflow_prune_tool_outputs,
+            retain_recent_users_after_compaction: a.retain_recent_users_after_compaction,
+            commit_ready_summary_on_stop: a.commit_ready_summary_on_stop,
+            drain_system_mail_before_stop: a.drain_system_mail_before_stop,
+            truncated_tool_calls: a.truncated_tool_calls,
             subagent_max_depth: a.subagent_max_depth,
             subagent_max_count: a.subagent_max_count,
             subagent_allow_cross_provider: a.subagent_allow_cross_provider,
@@ -148,6 +169,7 @@ impl AgentBehavior {
             && self.max_retries <= 1_000
             && self.tool_output_limit >= 1_024
             && self.tool_output_limit <= 2 * 1024 * 1024
+            && (1..=32).contains(&self.max_parallel_tools)
             && (1..=10_000_000).contains(&self.max_model_requests)
             && (1..=1_000_000).contains(&self.max_background_jobs)
     }
@@ -175,6 +197,13 @@ impl AgentBehavior {
         a.compact_cost_limit = self.compact_cost_limit.clone();
         a.effective_context_cap = self.effective_context_cap;
         a.tool_output_limit = self.tool_output_limit;
+        a.max_parallel_tools = self.max_parallel_tools;
+        a.tool_dispatch_strategy = self.tool_dispatch_strategy;
+        a.overflow_prune_tool_outputs = self.overflow_prune_tool_outputs;
+        a.retain_recent_users_after_compaction = self.retain_recent_users_after_compaction;
+        a.commit_ready_summary_on_stop = self.commit_ready_summary_on_stop;
+        a.drain_system_mail_before_stop = self.drain_system_mail_before_stop;
+        a.truncated_tool_calls = self.truncated_tool_calls;
         a.subagent_max_depth = self.subagent_max_depth;
         a.subagent_max_count = self.subagent_max_count;
         a.subagent_allow_cross_provider = self.subagent_allow_cross_provider;
@@ -637,5 +666,37 @@ mod tests {
             &SyncCategories::default()
         ));
         assert!(!cfg.providers.contains_key("bad key"));
+    }
+
+    #[test]
+    fn 旧版同步数据缺失主循环策略字段时使用默认值且校验并发上限() {
+        let defaults = AgentSettings::default();
+        let mut legacy = serde_json::to_value(AgentBehavior::from(&defaults)).unwrap();
+        for key in [
+            "max_parallel_tools",
+            "tool_dispatch_strategy",
+            "overflow_prune_tool_outputs",
+            "retain_recent_users_after_compaction",
+            "commit_ready_summary_on_stop",
+            "drain_system_mail_before_stop",
+            "truncated_tool_calls",
+        ] {
+            legacy.as_object_mut().unwrap().remove(key);
+        }
+        let parsed: AgentBehavior = serde_json::from_value(legacy).unwrap();
+        assert!(parsed.is_valid());
+        assert_eq!(parsed.max_parallel_tools, defaults.max_parallel_tools);
+        assert_eq!(parsed.tool_dispatch_strategy, defaults.tool_dispatch_strategy);
+        assert_eq!(parsed.overflow_prune_tool_outputs, defaults.overflow_prune_tool_outputs);
+        assert_eq!(parsed.retain_recent_users_after_compaction, defaults.retain_recent_users_after_compaction);
+        assert_eq!(parsed.commit_ready_summary_on_stop, defaults.commit_ready_summary_on_stop);
+        assert_eq!(parsed.drain_system_mail_before_stop, defaults.drain_system_mail_before_stop);
+        assert_eq!(parsed.truncated_tool_calls, defaults.truncated_tool_calls);
+
+        for invalid in [0, 33] {
+            let mut bad = AgentBehavior::from(&defaults);
+            bad.max_parallel_tools = invalid;
+            assert!(!bad.is_valid(), "max_parallel_tools={invalid} should be rejected");
+        }
     }
 }

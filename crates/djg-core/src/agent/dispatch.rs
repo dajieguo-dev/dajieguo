@@ -19,7 +19,9 @@ fn rejected(call: ToolCall, out: ToolOutput, started: Instant) -> Body {
 
 impl Agent {
     pub(super) async fn execute_calls(&self, calls: Vec<ToolCall>, cancel: &CancellationToken, ts: &mut TurnState) {
-        let limit = self.0.harness.settings_for(&self.0.session.meta()).max_parallel_tools.max(1);
+        let settings = self.0.harness.settings_for(&self.0.session.meta());
+        let limit = settings.max_parallel_tools.max(1);
+        let strategy = settings.tool_dispatch_strategy;
         let mut jobs = JoinSet::new();
         let mut ready = BTreeMap::new();
         let (mut next, mut commit) = (0, 0);
@@ -58,7 +60,10 @@ impl Agent {
             } else {
                 Signal::ParallelBusy
             };
-            let command = ts.drive(signal);
+            let command = match ts.drive(signal) {
+                Command::Inherit => strategy.command_for(signal),
+                other => other,
+            };
             match command {
                 Command::Inherit if next == 0 => {
                     self.execute_legacy(calls, cancel, ts).await;

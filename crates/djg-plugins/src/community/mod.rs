@@ -21,8 +21,13 @@ use runtime::{Profile, Runtime};
 pub const REPOSITORY: &str = "https://github.com/dajieguo-dev/dajieguo-plugins";
 const URL: &str = "https://raw.githubusercontent.com/dajieguo-dev/dajieguo-plugins/main/catalog-v2.json";
 const BUNDLED: &[u8] = include_bytes!("bundled.json");
+const RETIRED_HARNESS_IDS: &[&str] = &["codex", "dsh", "pi"];
 const MAX_CATALOG: usize = 512 * 1024;
 const MAX_STATE: usize = 4 * MAX_CATALOG;
+
+fn is_retired_harness(package: &Package) -> bool {
+    package.kind == Kind::Harness && RETIRED_HARNESS_IDS.contains(&package.id.as_str())
+}
 
 fn invalid() -> String {
     ::djg_l10n::t!("插件格式、版本或完整性校验失败，已保留原有设置。").into()
@@ -147,11 +152,31 @@ struct Catalog {
 }
 
 impl Catalog {
+    fn bundled() -> Self {
+        serde_json::from_slice(BUNDLED).expect("invalid bundled catalog")
+    }
+
+    fn strip_retired(&mut self) {
+        self.plugins.retain(|p| !is_retired_harness(p));
+        self.variants.retain(|p| !is_retired_harness(p));
+    }
+
+    fn merge_bundled_addons(&mut self) {
+        for bundled in Self::bundled().plugins {
+            if self.plugins.len() >= 48 {
+                break;
+            }
+            if bundled.kind == Kind::Addon && !self.plugins.iter().any(|p| p.id == bundled.id) {
+                self.plugins.push(bundled);
+            }
+        }
+    }
+
     fn parse(bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() > MAX_CATALOG {
             return Err(invalid());
         }
-        let catalog: Self = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+        let mut catalog: Self = serde_json::from_slice(bytes).map_err(|_| invalid())?;
         let mut ids = BTreeSet::new();
         if !matches!(catalog.schema, 1 | 2) || catalog.plugins.is_empty() || catalog.plugins.len() > 48 {
             return Err(invalid());
@@ -180,6 +205,10 @@ impl Catalog {
                 return Err(invalid());
             }
         }
+        catalog.strip_retired();
+        if catalog.plugins.is_empty() {
+            return Err(invalid());
+        }
         Ok(catalog)
     }
 }
@@ -203,12 +232,12 @@ pub struct Snapshot {
 
 impl Snapshot {
     fn initial() -> Self {
-        Self {
-            schema: 1,
-            catalog: serde_json::from_slice(BUNDLED).expect("invalid bundled catalog"),
-            installed: Vec::new(),
-            refreshed: false,
-        }
+        Self { schema: 1, catalog: Catalog::bundled(), installed: Vec::new(), refreshed: false }
+    }
+
+    fn strip_retired(&mut self) {
+        self.catalog.strip_retired();
+        self.installed.retain(|item| !is_retired_harness(&item.package));
     }
 
     pub fn packages(&self) -> impl Iterator<Item = &Package> {
@@ -435,9 +464,12 @@ impl Center {
 
     pub fn reload(&self) -> Result<(), String> {
         let _guard = self.writer.lock();
-        let state = self.read()?;
+        let mut state = self.read()?;
         if state != *self.snapshot() || self.problem().is_some() {
-            Catalog::parse(&serde_json::to_vec(&state.catalog).map_err(|_| invalid())?)?;
+            let catalog = Catalog::parse(&serde_json::to_vec(&state.catalog).map_err(|_| invalid())?)?;
+            state.catalog = catalog;
+            state.strip_retired();
+            state.catalog.merge_bundled_addons();
             let profile = state.validate()?;
             self.publish(state, profile);
         }
@@ -464,12 +496,16 @@ impl Center {
             return Err(invalid());
         }
         // 其他进程已修复时保留它的版本。
-        if let Ok(state) = self.read()
-            && Catalog::parse(&serde_json::to_vec(&state.catalog).map_err(|_| invalid())?).is_ok()
-            && let Ok(profile) = state.validate()
+        if let Ok(mut state) = self.read()
+            && let Ok(catalog) = Catalog::parse(&serde_json::to_vec(&state.catalog).map_err(|_| invalid())?)
         {
-            self.publish(state, profile);
-            return Ok(());
+            state.catalog = catalog;
+            state.strip_retired();
+            state.catalog.merge_bundled_addons();
+            if let Ok(profile) = state.validate() {
+                self.publish(state, profile);
+                return Ok(());
+            }
         }
         let file = self.dir.join("state.json");
         if !file.is_file() {
@@ -489,6 +525,8 @@ impl Center {
         let _guard = self.writer.lock();
         let _lock = self.file_lock()?;
         let mut next = self.read()?;
+        next.strip_retired();
+        next.catalog.merge_bundled_addons();
         if next != **expected || !Arc::ptr_eq(expected, &self.snapshot()) {
             return Err(::djg_l10n::t!("插件状态已变化，请重新加载后再试。").into());
         }
@@ -508,7 +546,8 @@ impl Center {
     }
 
     pub fn import_catalog(&self, snapshot: &Arc<Snapshot>, bytes: &[u8]) -> Result<(), String> {
-        let catalog = Catalog::parse(bytes)?;
+        let mut catalog = Catalog::parse(bytes)?;
+        catalog.merge_bundled_addons();
         self.change(snapshot, |s| {
             if catalog.schema < s.catalog.schema {
                 return Err(invalid());

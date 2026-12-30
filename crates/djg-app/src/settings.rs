@@ -13,7 +13,8 @@ use djg_computer::proto::{Permission, Status};
 use djg_computer::{ComputerHost, HostError};
 use djg_core::{
     BUDGET_OUTPUT_FALLBACK, CompactionStrategy, DEFAULT_MAX_OUTPUT_TOKENS, ModelInfo, ModelRef, OutputLimit,
-    PermissionMode, ProviderConfig, ReasoningEffort, SandboxMode, SendMode,
+    PermissionMode, ProviderConfig, ReasoningEffort, SandboxMode, SendMode, ToolDispatchStrategy,
+    TruncatedToolCallsPolicy,
 };
 use djg_plugins::config::{
     AppMode, Config, KeySource, PROTOCOL_ANTHROPIC, PROTOCOL_GEMINI, PROTOCOL_OPENAI_CHAT, PROTOCOL_OPENAI_RESPONSES,
@@ -2549,6 +2550,134 @@ impl SettingsView {
                 }),
                 cx,
             )))
+            .child(section(
+                ::djg_l10n::t!("执行与恢复策略"),
+                ::djg_l10n::t!("主循环默认采用基准测试验证的最优策略，可按需调整或一键恢复默认。"),
+                Button::new("reset-loop-strategies")
+                    .small()
+                    .outline()
+                    .disabled(!agent.has_custom_loop_strategies())
+                    .label(::djg_l10n::t!("恢复默认"))
+                    .on_click({
+                        let model = model.clone();
+                        move |_, window, cx| {
+                            update_config(&model, window, cx, |c| c.agent.reset_loop_strategies());
+                            kit::ok(window, cx, ::djg_l10n::t!("已恢复默认策略"));
+                        }
+                    }),
+                cx,
+            ))
+            .child({
+                const PARALLEL_LIMITS: [usize; 5] = [1, 2, 4, 8, 16];
+                let parallel_selected =
+                    PARALLEL_LIMITS.iter().position(|&n| n >= agent.max_parallel_tools).unwrap_or(PARALLEL_LIMITS.len() - 1);
+                card(cx)
+                    .child(setting_row(
+                        ::djg_l10n::t!("工具并发调度"),
+                        agent.tool_dispatch_strategy.description(),
+                        pick(
+                            "seg-tool-dispatch",
+                            ToolDispatchStrategy::ALL.iter().map(|s| s.label().to_string()).collect(),
+                            ToolDispatchStrategy::ALL
+                                .iter()
+                                .position(|s| *s == agent.tool_dispatch_strategy)
+                                .unwrap_or(0),
+                            |c, ix| c.agent.tool_dispatch_strategy = ToolDispatchStrategy::ALL[ix],
+                        ),
+                        cx,
+                    ))
+                    .when(agent.tool_dispatch_strategy != ToolDispatchStrategy::Serial, |c| {
+                        c.child(setting_row(
+                            ::djg_l10n::t!("最大并发工具数"),
+                            ::djg_l10n::t!("同一批可并发工具同时执行的数量上限"),
+                            pick(
+                                "seg-max-parallel-tools",
+                                PARALLEL_LIMITS.iter().map(|n| n.to_string()).collect(),
+                                parallel_selected,
+                                |c, ix| {
+                                    if let Some(&n) = PARALLEL_LIMITS.get(ix) {
+                                        c.agent.max_parallel_tools = n;
+                                    }
+                                },
+                            ),
+                            cx,
+                        ))
+                    })
+                    .child(setting_row(
+                        ::djg_l10n::t!("超限前先裁剪长工具输出"),
+                        ::djg_l10n::t!("上下文超限时先保留超长工具输出的首尾再重试，避免立刻触发整轮摘要压缩"),
+                        Switch::new("overflow-prune-outputs").checked(agent.overflow_prune_tool_outputs).on_change({
+                            let model = model.clone();
+                            move |on, window, cx| {
+                                let on = *on;
+                                update_config(&model, window, cx, move |c| c.agent.overflow_prune_tool_outputs = on);
+                            }
+                        }),
+                        cx,
+                    ))
+                    .child(setting_row(
+                        ::djg_l10n::t!("压缩后保留近期用户原话"),
+                        ::djg_l10n::t!("摘要覆盖本回合较早的用户指令时，在预算内补回用户原话，防止需求细节丢失"),
+                        Switch::new("retain-recent-users")
+                            .checked(agent.retain_recent_users_after_compaction)
+                            .on_change({
+                                let model = model.clone();
+                                move |on, window, cx| {
+                                    let on = *on;
+                                    update_config(&model, window, cx, move |c| {
+                                        c.agent.retain_recent_users_after_compaction = on;
+                                    });
+                                }
+                            }),
+                        cx,
+                    ))
+                    .child(setting_row(
+                        ::djg_l10n::t!("回合结束时提交已就绪后台摘要"),
+                        ::djg_l10n::t!("自然结束且达到阈值时直接提交已完成的后台摘要，不额外调用模型"),
+                        Switch::new("commit-ready-summary")
+                            .checked(agent.commit_ready_summary_on_stop)
+                            .on_change({
+                                let model = model.clone();
+                                move |on, window, cx| {
+                                    let on = *on;
+                                    update_config(&model, window, cx, move |c| {
+                                        c.agent.commit_ready_summary_on_stop = on;
+                                    });
+                                }
+                            }),
+                        cx,
+                    ))
+                    .child(setting_row(
+                        ::djg_l10n::t!("回合结束前处理系统通知"),
+                        ::djg_l10n::t!("回合准备结束时优先消费待处理的系统通知（不抢占用户排队消息）"),
+                        Switch::new("drain-system-mail")
+                            .checked(agent.drain_system_mail_before_stop)
+                            .on_change({
+                                let model = model.clone();
+                                move |on, window, cx| {
+                                    let on = *on;
+                                    update_config(&model, window, cx, move |c| {
+                                        c.agent.drain_system_mail_before_stop = on;
+                                    });
+                                }
+                            }),
+                        cx,
+                    ))
+                    .child(setting_row(
+                        ::djg_l10n::t!("工具调用被截断时"),
+                        agent.truncated_tool_calls.description(),
+                        pick(
+                            "seg-truncated-calls",
+                            TruncatedToolCallsPolicy::ALL.iter().map(|p| p.label().to_string()).collect(),
+                            TruncatedToolCallsPolicy::ALL
+                                .iter()
+                                .position(|p| *p == agent.truncated_tool_calls)
+                                .unwrap_or(0),
+                            |c, ix| c.agent.truncated_tool_calls = TruncatedToolCallsPolicy::ALL[ix],
+                        ),
+                        cx,
+                    ))
+            })
             .child({
                 use djg_core::memory::MemoryMode;
                 let modes = [MemoryMode::Off, MemoryMode::ReadOnly, MemoryMode::Suggest, MemoryMode::Explicit, MemoryMode::AutoSaveExplicit];
@@ -3550,14 +3679,14 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn 插件中心逐个展开上游版本列表(cx: &mut TestAppContext) {
+    fn 插件中心逐个展开功能附加插件(cx: &mut TestAppContext) {
         let (_rig, core) = boot(&[]);
         cx.update(gpui_kit::init);
         let center = core.community.clone().unwrap();
-        center.apply(&center.snapshot(), djg_plugins::community::Action::Enable, "codex").unwrap();
+        center.apply(&center.snapshot(), djg_plugins::community::Action::Enable, "evidence").unwrap();
         let model = cx.update(|cx| cx.new(|cx| Model::new(core, cx)));
         let (window, view) = open(cx, |window, cx| cx.new(|cx| SettingsView::new(model.clone(), window, cx)));
-        for id in ["codex", "dsh", "pi"] {
+        for id in ["evidence", "no-exec", "tdd", "concise"] {
             view.update(cx, |view, cx| {
                 view.select(SettingsTab::Community, cx);
                 view.community.expanded = Some(id.into());
