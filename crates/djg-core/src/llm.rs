@@ -501,12 +501,29 @@ impl LlmError {
     }
 }
 
+/// 摘要请求是否可以复用模型前缀，以及未命中部分是否按缓存写入估价。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrefixReuse {
+    Disabled,
+    Read,
+    ReadWrite,
+}
+
 #[async_trait]
 pub trait LlmAdapter: Send + Sync {
     /// 协议名，与 `ProviderConfig::protocol` 对应。
     fn protocol(&self) -> &str;
 
     async fn stream(&self, provider: &ProviderConfig, request: LlmRequest) -> Result<ChunkStream, LlmError>;
+
+    /// 兼容旧适配器。自定义协议可按服务和模型显式声明。
+    fn compaction_prefix(&self, _provider: &ProviderConfig, _model: &str) -> PrefixReuse {
+        match self.protocol() {
+            "anthropic" => PrefixReuse::ReadWrite,
+            "openai-responses" | "openai-chat" => PrefixReuse::Read,
+            _ => PrefixReuse::Disabled,
+        }
+    }
 
     fn supports_native_compaction(&self, _provider: &ProviderConfig, _model: &str) -> bool {
         false

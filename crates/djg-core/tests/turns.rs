@@ -437,7 +437,10 @@ impl ProviderDirectory for ScriptedCompactModel {
 #[async_trait]
 impl LlmAdapter for ScriptedCompactModel {
     fn protocol(&self) -> &str {
-        if self.prefix { "openai-chat" } else { "scripted" }
+        "scripted"
+    }
+    fn compaction_prefix(&self, _: &ProviderConfig, _: &str) -> llm::PrefixReuse {
+        if self.prefix { llm::PrefixReuse::Read } else { llm::PrefixReuse::Disabled }
     }
     async fn stream(&self, _: &ProviderConfig, r: LlmRequest) -> std::result::Result<ChunkStream, LlmError> {
         self.seen.lock().push(r);

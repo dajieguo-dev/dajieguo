@@ -262,7 +262,7 @@ MCP 工具（`mcp__…`，见 4.25）和电脑操作一样：做什么由外部�
 
 - `ProviderConfig { id, name, protocol, base_url, api_key/api_key_env, headers, models, options }`，来自「内置预设 + 用户 `config.toml` + 凭据文件」。
 - **从其他工具导入 API**（`djg-plugins::tool_import.rs` + `djg-app/src/import_tools.rs`）：只读扫描 Codex（`$CODEX_HOME` 或 `~/.codex/config.toml` + `auth.json`，含 `model_providers` 当前项与其他项、`env_key` 环境变量或 `auth.json` 取值、`wire_api` 映射 `openai-responses`/`openai-chat`、`profiles` 当前档案覆盖）、Claude Code（`$CLAUDE_CONFIG_DIR` 或 `~/.claude/settings.json` 的 `env` 与登录 shell 环境变量中的 `ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_API_KEY` / 模型变量；普通 `ANTHROPIC_API_KEY` 环境变量不重复报，留给环境变量预设检测）、OpenCode（`opencode.json`/`opencode.jsonc`/`config.json` 的 `provider`，支持 JSONC 注释与尾逗号、`{env:VAR}`/`{file:…}` 引用、`auth.json` 里 `type` 为 `api` 的密钥，跳过 `oauth` 令牌）、Gemini CLI（`~/.gemini/.env` 的 `GEMINI_API_KEY`/`GOOGLE_API_KEY` 与 `settings.json` 模型名）。也支持手选配置文件：自动识别上述格式及通用 `.env`、单服务商 JSON。候选只保留有 API Key 或本机回环地址的项，密钥在界面只显示末 4 位、不写日志；OAuth 令牌不导入，`apiKeyHelper` 脚本不执行。导入绝不覆盖已有服务商（id 冲突自动取 `-2`、`-3`），密钥写入 `credentials.json`、配置项 `api_key_env` 置空（避免依赖 GUI 启动时拿不到 shell 环境变量），随后后台调 `list_models` 把模型并入列表（原配置里的模型保留）。
-- `LlmAdapter`（按 `protocol` 注册）：`stream(provider, request) → Stream<StreamChunk>`，`list_models` 拉模型清单。四种协议各一个适配器，共用 `llm_http.rs`（带代理的 HTTP 客户端、SSE 切帧、错误分类、心跳重置空闲计时）：
+- `LlmAdapter`（按 `protocol` 注册）：`stream(provider, request) → Stream<StreamChunk>`，`list_models` 拉模型清单，`compaction_prefix` 声明摘要请求可否复用缓存及写入估价方式，旧适配器保留默认行为。四种协议各一个适配器，共用 `llm_http.rs`（带代理的 HTTP 客户端、SSE 切帧、错误分类、心跳重置空闲计时）：
 
 | `protocol` | 适配器 | 要点 |
 | --- | --- | --- |

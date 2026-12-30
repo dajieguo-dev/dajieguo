@@ -1468,12 +1468,15 @@ async fn make_candidate(
                 })
                 .flatten()
         });
+        let prefix = harness
+            .adapter(&provider.protocol)
+            .map_or(crate::llm::PrefixReuse::Disabled, |a| a.compaction_prefix(&provider, &model.model));
         let reuse = settings.compact_reuse_prefix
             && attempt == 1
             && rules.exclusions().is_empty()
             && rules.pins().is_empty()
             && cache.as_ref().is_some_and(|usage| usage.cache_read_tokens > 0)
-            && matches!(provider.protocol.as_str(), "anthropic" | "openai-responses" | "openai-chat");
+            && prefix != crate::llm::PrefixReuse::Disabled;
         if reuse {
             let tools = harness.tool_schemas_for(&meta, &model);
             let prompt = harness.prompt_with_tools(&meta, &model, &tools);
@@ -1510,7 +1513,7 @@ async fn make_candidate(
             let known = cache.expect("reuse requires a cache report");
             // 给成本估算留 10% 收益余量，再对已有命中量打折，避免因一次高命中频繁换策略。
             let read = known.cache_read_tokens.min(input).saturating_mul(9) / 10;
-            let write = if provider.protocol == "anthropic" { input.saturating_sub(read) } else { 0 };
+            let write = if prefix == crate::llm::PrefixReuse::ReadWrite { input.saturating_sub(read) } else { 0 };
             let prefix_cost = harness.estimate_model_cost(
                 &model,
                 &crate::Usage {
