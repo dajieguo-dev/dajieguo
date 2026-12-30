@@ -97,7 +97,7 @@ djg doctor
 | **Cost center & budgets** | Set spending caps backed by the local SQLite request ledger and review per-request usage and estimated pricing. |
 | **Work mode (Office & PDF)** | Switch to Work mode to edit Word, Excel, and PowerPoint files or read PDFs. Always keep originals of binary documents. |
 | **Skills Hub & symlink sync** | Manage reusable skills and symlink-sync them cleanly across AI tools, with on-demand `skill_search` discovery. |
-| **Composable Rust plugins** | Inspect the default plugin graph with `djg plugins`, or replace/remove named plugins in Rust. See [examples/README.md](examples/README.md). |
+| **Composable Rust plugins** | Inspect the default plugin graph with `djg plugins`, or replace/remove named plugins in Rust. See the [plugin development guide (中文)](docs/plugin-development.md) and [community Rust plugins](https://github.com/dajieguo-dev/dajieguo-plugins). |
 
 ---
 

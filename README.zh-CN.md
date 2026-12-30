@@ -96,7 +96,7 @@ djg doctor
 | **成本中心与预算** | 基于本地 SQLite 请求账本设置预算上限，查看单次请求的用量与估算费用。 |
 | **办公模式（Office 与 PDF）** | 切到办公模式直接编辑 Word、Excel、PowerPoint 或阅读 PDF。二进制文档请保留原件。 |
 | **技能中心与软链接同步** | 统一管理可复用技能并通过软链接同步给多个 AI 工具，支持 `skill_search` 按需检索。 |
-| **可组合 Rust 插件** | 用 `djg plugins` 查看默认插件依赖顺序，或在 Rust 中按名替换/移除插件。详见 [examples/README.md](examples/README.md)。 |
+| **可组合 Rust 插件** | 用 `djg plugins` 查看默认插件依赖顺序，或在 Rust 中按名替换/移除插件。参阅[插件开发指南](docs/plugin-development.md)和[社区 Rust 插件库](https://github.com/dajieguo-dev/dajieguo-plugins)。 |
 
 ---
 
