@@ -1267,3 +1267,53 @@ async fn 工具身份带有插件来源且审批期间换版不执行() {
     assert!(s.events().iter().any(|e| matches!(e.kind, EventKind::ToolResult { is_error: true, .. })));
     assert_ne!(h.resolve_tool("sample", &s.meta()).unwrap().descriptor.identity, d.identity);
 }
+
+struct DynamicEdit(Arc<AtomicUsize>);
+impl ToolSource for DynamicEdit {
+    fn source_id(&self) -> Option<&str> {
+        Some("edits")
+    }
+    fn tools_for(&self, _: &SessionMeta) -> Vec<Arc<dyn Tool>> {
+        vec![Arc::new(Counted { kind: ToolKind::Edit, ran: self.0.clone() })]
+    }
+}
+
+#[derive(Clone, Default)]
+struct ObserveEdits(Arc<AtomicBool>);
+impl plugin::Workflow for ObserveEdits {
+    fn begin(&self, _: &SessionMeta) -> Box<dyn plugin::WorkflowTurn> {
+        Box::new(self.clone())
+    }
+    fn limits(&self, _: &SessionMeta) -> plugin::WorkflowLimits {
+        Default::default()
+    }
+}
+impl plugin::WorkflowTurn for ObserveEdits {
+    fn after_tools(&self, failed: bool, _: bool, edited: bool) {
+        self.0.store(!failed && edited, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn 旧工作流接收动态编辑信号且重复来源与重复策略均报错() {
+    let runtime = tokio::runtime::Handle::current();
+    let workflow = Arc::new(ObserveEdits::default());
+    let source = Arc::new(DynamicEdit(Arc::default()));
+    let mut duplicate = Harness::builder(runtime.clone());
+    duplicate.tool_source(source.clone()).tool_source(source.clone());
+    assert!(duplicate.try_build().is_err());
+    assert!(
+        Harness::builder(runtime.clone()).workflow(workflow.clone()).workflow(workflow.clone()).try_build().is_err()
+    );
+    let model = Arc::new(Model { case: "short", requests: Mutex::default() });
+    let mut b = Harness::builder(runtime)
+        .providers(model.clone())
+        .workflow(workflow.clone())
+        .settings(|| RuntimeSettings { auto_title: false, ..Default::default() });
+    b.adapter(model).tool_source(source.clone());
+    let h = b.build();
+    let session = h.new_session(std::env::temp_dir()).unwrap();
+    send(&h, &session, "run").await;
+    assert_eq!(source.0.load(Ordering::SeqCst), 1);
+    assert!(workflow.0.load(Ordering::SeqCst));
+}
