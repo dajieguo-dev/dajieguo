@@ -129,3 +129,54 @@ pub fn strip(model: &Entity<Model>, window: &mut Window, cx: &mut App) -> Option
             .into_any_element(),
     )
 }
+
+#[cfg(test)]
+mod progress_extra_tests {
+    use super::{current_label, todo_counts};
+    use djg_core::{TodoItem, TodoStatus};
+
+    fn todo(status: TodoStatus, content: &str, active: Option<&str>) -> TodoItem {
+        TodoItem { content: content.to_string(), status, active_form: active.map(str::to_string) }
+    }
+
+    #[test]
+    fn todo_counts_counts_only_completed_items() {
+        assert_eq!(todo_counts(&[]), (0, 0));
+        let items = [
+            todo(TodoStatus::Completed, "a", None),
+            todo(TodoStatus::InProgress, "b", None),
+            todo(TodoStatus::Pending, "c", None),
+            todo(TodoStatus::Completed, "d", None),
+        ];
+        assert_eq!(todo_counts(&items), (2, 4));
+    }
+
+    #[test]
+    fn current_label_prefers_first_active_form_when_non_blank() {
+        let items = [
+            todo(TodoStatus::Completed, "done", Some("已完成")),
+            todo(TodoStatus::InProgress, "step one", Some("正在做第一步")),
+            todo(TodoStatus::InProgress, "step two", Some("正在做第二步")),
+            todo(TodoStatus::Pending, "later", None),
+        ];
+        assert_eq!(current_label(&items), "正在做第一步");
+    }
+
+    #[test]
+    fn current_label_falls_back_for_blank_active_form_and_pending_items() {
+        let blank_active = [
+            todo(TodoStatus::InProgress, "实际步骤", Some("  \n ")),
+            todo(TodoStatus::Pending, "待办内容", Some("忽略")),
+        ];
+        assert_eq!(current_label(&blank_active), "实际步骤");
+        let no_active = [todo(TodoStatus::Completed, "完成项", None), todo(TodoStatus::Pending, "下一项", None)];
+        assert_eq!(current_label(&no_active), "下一项");
+    }
+
+    #[test]
+    fn current_label_has_completion_text_for_all_done_or_empty_lists() {
+        let done = [todo(TodoStatus::Completed, "done", Some("still active"))];
+        assert!(!current_label(&done).is_empty());
+        assert!(!current_label(&[]).is_empty());
+    }
+}

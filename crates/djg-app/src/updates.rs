@@ -364,3 +364,69 @@ mod feed {
         );
     }
 }
+
+#[cfg(test)]
+mod updates_extra_tests {
+    use djg_plugins::update_feed::{self, Release};
+
+    #[derive(serde::Deserialize)]
+    struct FeedProbe {
+        version: String,
+    }
+
+    #[test]
+    fn offline_version_comparison_handles_numeric_segments_and_invalid_input() {
+        assert!(update_feed::is_newer("0.10.0", "0.9.99"));
+        assert!(update_feed::is_newer("1.0.0", "0.99.99"));
+        assert!(update_feed::is_newer("1.2.3", "1.2.2"));
+        assert!(!update_feed::is_newer("1.2.3", "1.2.3"));
+        assert!(!update_feed::is_newer("1.2.2", "1.2.3"));
+        for bad in ["", "1.2", "1.2.3.4", "v1.2.3", "abc", "1.2.x", "-1.2.3"] {
+            assert!(!update_feed::is_newer(bad, "0.1.0"), "candidate {bad:?} should not be newer");
+            assert!(!update_feed::is_newer("1.0.0", bad), "current {bad:?} should make comparison false");
+        }
+    }
+
+    #[test]
+    fn offline_version_comparison_handles_prerelease_and_build_metadata() {
+        assert!(update_feed::is_newer("1.0.0", "1.0.0-rc.1"));
+        assert!(!update_feed::is_newer("1.0.0-rc.1", "1.0.0"));
+        assert!(!update_feed::is_newer("1.0.0-rc.2", "1.0.0-rc.1"));
+        assert!(!update_feed::is_newer("1.2.3+build.9", "1.2.3+build.1"));
+        assert!(update_feed::is_newer("1.2.3+build.1", "1.2.2"));
+    }
+
+    #[test]
+    fn feed_json_is_parsed_offline_before_comparing_versions() {
+        let bytes = br#"{"version":"99.0.1","notes":"ignored"}"#;
+        let feed: FeedProbe = serde_json::from_slice(bytes).unwrap();
+        assert!(update_feed::is_newer(&feed.version, env!("CARGO_PKG_VERSION")));
+        let release = Release { version: feed.version.clone() };
+        assert_eq!(release.version, "99.0.1");
+
+        assert!(serde_json::from_slice::<FeedProbe>(br#"{"version":42}"#).is_err());
+        assert!(serde_json::from_slice::<FeedProbe>(br#"{"latest":"1.0.0"}"#).is_err());
+        assert!(serde_json::from_slice::<FeedProbe>(b"not json").is_err());
+        let bad = Release { version: "latest".to_string() };
+        assert!(!update_feed::is_newer(&bad.version, env!("CARGO_PKG_VERSION")));
+    }
+
+    #[test]
+    fn feed_platform_name_matches_release_artifact_target() {
+        let platform = update_feed::platform();
+        let expected = format!(
+            "{}-{}",
+            if cfg!(target_os = "macos") {
+                "macos"
+            } else if cfg!(target_os = "windows") {
+                "windows"
+            } else {
+                "linux"
+            },
+            if std::env::consts::ARCH == "aarch64" { "arm64" } else { "x64" }
+        );
+        assert_eq!(platform, expected);
+        assert!(update_feed::FEED_BASE.starts_with("https://"));
+        assert_eq!(crate::links::DOWNLOAD, "https://dajieguo.dev/download");
+    }
+}

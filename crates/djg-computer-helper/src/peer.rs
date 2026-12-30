@@ -72,3 +72,27 @@ pub fn peer_allowed(stream: &UnixStream, team: &str) -> bool {
     // SAFETY: guest 与 requirement 都是有效对象。
     unsafe { sys::SecCodeCheckValidity(guest.as_CFTypeRef(), 0, requirement.as_CFTypeRef()) == 0 }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 自身团队_id_格式合法或为空() {
+        if let Some(team) = own_team_id() {
+            assert!(!team.is_empty());
+            assert!(team.chars().all(|c| c.is_ascii_alphanumeric()));
+        }
+    }
+
+    #[test]
+    fn 对端签名校验拒绝不匹配的签名() {
+        // UnixStream::pair 的对端是本测试进程（ad-hoc 签名，无指定团队证书）；
+        // 只做只读签名检查，不会修改系统授权。
+        let (a, _b) = UnixStream::pair().unwrap();
+        assert!(!peer_allowed(&a, "AAAAAAAAAA"));
+        // 引号破坏 requirement 字符串语法时也必须安全返回 false
+        assert!(!peer_allowed(&a, "BAD\"TEAM"));
+        assert!(!peer_allowed(&a, ""));
+    }
+}

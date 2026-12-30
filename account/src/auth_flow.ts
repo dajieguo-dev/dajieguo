@@ -324,9 +324,12 @@ button,.btn{display:inline-block;background:#245bdb;color:#fff;border:0;border-r
 async function parseBody(request: Request): Promise<{ data: Record<string, string>; wantsJson: boolean }> {
   const ct = request.headers.get("content-type") || "";
   if (ct.includes("application/json")) {
-    const raw = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+    const raw = (await request.json().catch(() => ({}))) as unknown;
     const out: Record<string, string> = {};
-    for (const [k, v] of Object.entries(raw)) if (typeof v === "string" || typeof v === "number") out[k] = String(v);
+    // JSON 字面量 null / 原始值合法但无字段，直接当空表单处理，避免 Object.entries(null) 抛异常
+    if (raw && typeof raw === "object") {
+      for (const [k, v] of Object.entries(raw)) if (typeof v === "string" || typeof v === "number") out[k] = String(v);
+    }
     return { data: out, wantsJson: true };
   }
   const text = await request.text();
@@ -738,20 +741,25 @@ export async function handleAuthRoutes(env: Env, request: Request, url: URL): Pr
       headers: { accept: "application/json", "content-type": "application/json", "user-agent": "dajieguo-account" },
       body: JSON.stringify({ client_id: env.GITHUB_CLIENT_ID, client_secret: env.GITHUB_CLIENT_SECRET, code }),
     });
-    const tokenJson = (await tokenRes.json().catch(() => ({}))) as { access_token?: string };
-    if (!tokenJson.access_token) return failPage("GitHub 登录失败", "GitHub 授权未完成，请回到应用重试或使用邮箱验证码登录。");
+    const tokenJson = (await tokenRes.json().catch(() => null)) as { access_token?: string } | null;
+    if (!tokenJson || typeof tokenJson !== "object" || !tokenJson.access_token) {
+      return failPage("GitHub 登录失败", "GitHub 授权未完成，请回到应用重试或使用邮箱验证码登录。");
+    }
     const ghHeaders = { authorization: `Bearer ${tokenJson.access_token}`, accept: "application/vnd.github+json", "user-agent": "dajieguo-account" };
     const userRes = await fetch("https://api.github.com/user", { headers: ghHeaders });
     if (!userRes.ok) return failPage("GitHub 读取失败", "无法读取 GitHub 用户资料", 502);
-    const ghUser = (await userRes.json()) as { id?: number; login?: string };
-    if (typeof ghUser.id !== "number" || !Number.isSafeInteger(ghUser.id)) return failPage("GitHub 读取失败", "GitHub 用户标识无效", 502);
+    const ghUser = (await userRes.json().catch(() => null)) as { id?: number; login?: string } | null;
+    if (!ghUser || typeof ghUser !== "object" || typeof ghUser.id !== "number" || !Number.isSafeInteger(ghUser.id)) {
+      return failPage("GitHub 读取失败", "GitHub 用户标识无效", 502);
+    }
     // 只信 /user/emails 里 verified=true 的邮箱；/user 上的公开 email 未保证已验证，不能用于合并账号
     const emRes = await fetch("https://api.github.com/user/emails", { headers: ghHeaders });
     if (!emRes.ok) return failPage("GitHub 读取失败", "无法读取 GitHub 已验证邮箱", 502);
-    const emails = (await emRes.json()) as Array<{ email?: string; primary?: boolean; verified?: boolean }>;
+    const rawEmails: unknown = await emRes.json().catch(() => null);
+    const emails: Array<{ email?: string; primary?: boolean; verified?: boolean }> = Array.isArray(rawEmails) ? rawEmails : [];
     const email =
-      emails.find((e) => e.primary && e.verified && e.email)?.email ||
-      emails.find((e) => e.verified && e.email)?.email ||
+      emails.find((e) => e && typeof e === "object" && e.primary && e.verified && typeof e.email === "string" && e.email)?.email ||
+      emails.find((e) => e && typeof e === "object" && e.verified && typeof e.email === "string" && e.email)?.email ||
       "";
     if (!email) return failPage("GitHub 邮箱未验证", "GitHub 账号没有已验证邮箱，无法安全登录或合并账号。");
     const userId = await findOrCreateUser(env, "github", String(ghUser.id), email, ghUser.login || null);

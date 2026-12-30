@@ -32,7 +32,7 @@ pub struct PkceChallenge {
 impl PkceChallenge {
     pub fn generate() -> Self {
         let verifier = format!("{}{}", djg_core::new_id(), djg_core::new_id());
-        let digest = djg_core::tool::content_digest(verifier.as_bytes());
+        let digest = djg_core::sha256_digest(verifier.as_bytes());
         let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest);
         Self { verifier, challenge }
     }

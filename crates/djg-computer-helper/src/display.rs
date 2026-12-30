@@ -59,3 +59,50 @@ pub fn main() -> Display {
 pub fn containing(px: f64, py: f64) -> Option<Display> {
     all().into_iter().find(|d| d.bounds.contains(px, py))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rect_contains_边界左闭右开() {
+        let r = Rect { x: 10.0, y: 20.0, w: 100.0, h: 50.0 };
+        assert!(r.contains(10.0, 20.0));
+        assert!(r.contains(109.99, 69.99));
+        assert!(!r.contains(9.999, 20.0));
+        assert!(!r.contains(10.0, 19.999));
+        assert!(!r.contains(110.0, 20.0));
+        assert!(!r.contains(10.0, 70.0));
+    }
+
+    #[test]
+    fn rect_contains_负坐标与零尺寸与非数() {
+        let neg = Rect { x: -200.0, y: -100.0, w: 50.0, h: 40.0 };
+        assert!(neg.contains(-200.0, -100.0));
+        assert!(neg.contains(-150.001, -60.001));
+        assert!(!neg.contains(-150.0, -60.0));
+
+        let zero = Rect { x: 0.0, y: 0.0, w: 0.0, h: 10.0 };
+        assert!(!zero.contains(0.0, 5.0));
+        assert!(!Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }.contains(0.0, 0.0));
+
+        let r = Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 };
+        assert!(!r.contains(f64::NAN, 1.0));
+        assert!(!r.contains(1.0, f64::NAN));
+    }
+
+    #[test]
+    fn 显示器列表主屏在前且坐标查询一致() {
+        let all = all();
+        assert!(!all.is_empty());
+        assert!(all[0].main);
+        assert!(all[0].scale >= 1.0);
+        let main = main();
+        assert_eq!(main.id, all[0].id);
+        assert_eq!(main.bounds, all[0].bounds);
+        assert!(containing(main.bounds.x, main.bounds.y).is_some());
+        assert!(containing(main.bounds.x + main.bounds.w - 0.5, main.bounds.y + main.bounds.h - 0.5).is_some());
+        // 远离所有屏幕的点不属于任何显示器
+        assert!(containing(-1_000_000.0, -1_000_000.0).is_none());
+    }
+}

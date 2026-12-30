@@ -280,7 +280,7 @@ impl KeyAccount {
         if let Some(env) = self.api_key_env.as_deref().filter(|s| !s.is_empty()) {
             return format!("${env}");
         }
-        format!("#{}", &self.id[..self.id.len().min(6)])
+        format!("#{}", self.id.chars().take(6).collect::<String>())
     }
 }
 

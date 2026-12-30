@@ -1278,3 +1278,72 @@ mod tests {
         draw(cx, window);
     }
 }
+
+#[cfg(test)]
+mod export_dialog_extra_tests {
+    use chrono::NaiveDate;
+    use djg_core::SessionMeta;
+
+    use super::{Mark, parse_range};
+
+    fn meta() -> SessionMeta {
+        serde_json::from_value(serde_json::json!({
+            "id": "s1",
+            "title": "标题",
+            "workspace": "/tmp/project",
+            "created_at": "2026-12-01T00:00:00Z",
+            "updated_at": "2026-12-01T00:00:00Z"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn mark_filters_match_each_independent_session_flag() {
+        let plain = meta();
+        for mark in Mark::ALL {
+            assert_eq!(mark == Mark::All, mark.matches(&plain));
+            assert!(!mark.label().is_empty());
+        }
+
+        let mut pinned = plain.clone();
+        pinned.pinned = true;
+        assert!(Mark::Pinned.matches(&pinned));
+        assert!(
+            !Mark::Scheduled.matches(&pinned) && !Mark::Archived.matches(&pinned) && !Mark::Forked.matches(&pinned)
+        );
+
+        let mut scheduled = plain.clone();
+        scheduled.schedule_task_id = Some("task-1".into());
+        assert!(Mark::Scheduled.matches(&scheduled));
+        assert!(!Mark::Pinned.matches(&scheduled));
+
+        let mut archived = plain.clone();
+        archived.archived_at = Some(chrono::Utc::now());
+        assert!(Mark::Archived.matches(&archived));
+        assert!(!Mark::Scheduled.matches(&archived));
+
+        let mut forked = plain;
+        forked.forked_from_session_id = Some("parent".into());
+        assert!(Mark::Forked.matches(&forked));
+        assert!(!Mark::Archived.matches(&forked));
+    }
+
+    #[test]
+    fn mark_all_is_complete_and_ordered_as_the_dropdown() {
+        assert_eq!(Mark::ALL.len(), 5);
+        assert!(Mark::ALL[0] == Mark::All);
+        for (ix, mark) in Mark::ALL.iter().enumerate() {
+            assert_eq!(Mark::ALL.iter().position(|m| m == mark), Some(ix));
+        }
+    }
+
+    #[test]
+    fn parse_range_validates_calendar_days_and_separator_structure() {
+        let leap = NaiveDate::from_ymd_opt(2024, 2, 29).unwrap();
+        assert_eq!(parse_range("2024-02-29~2024-02-29").unwrap(), (leap, leap));
+        assert_eq!(parse_range(" 2024-02-28 ～ 2024-02-29 ").unwrap().1, leap);
+        for bad in ["2023-02-29", "2024-02-29~2024-03-01~2024-03-02", "2024/02/29", "", "~", "2024-02-30"] {
+            assert!(parse_range(bad).is_err(), "should reject {bad:?}");
+        }
+    }
+}

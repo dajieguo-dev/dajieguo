@@ -261,7 +261,7 @@ fn counts(dir: &Path) -> Result<(usize, usize, usize), String> {
 
 /// 总字节数：`git ls-tree -r -l HEAD` 的第四列加起来。输出被截断（巨型仓库）就不估了。
 fn tracked_bytes(dir: &Path) -> Option<u64> {
-    let r = run_in(dir, &["ls-tree", "-r", "-l", "-z", "HEAD"], LOCAL_TIMEOUT, false).ok()?;
+    let r = run_in(dir, &["ls-tree", "--full-tree", "-r", "-l", "-z", "HEAD"], LOCAL_TIMEOUT, false).ok()?;
     if r.code != 0 || r.stdout.len() + 64 * 1024 >= MAX_OUTPUT {
         return None;
     }

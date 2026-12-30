@@ -348,6 +348,40 @@ struct QuestionCard {
     other: Vec<Entity<InputState>>,
 }
 
+fn toggle_picked(list: &mut Vec<usize>, multi: bool, option: usize) {
+    if let Some(at) = list.iter().position(|o| *o == option) {
+        list.remove(at);
+    } else if multi {
+        list.push(option);
+    } else {
+        *list = vec![option];
+    }
+}
+
+fn build_answers(
+    items: &[djg_core::interaction::QuestionItem],
+    picked: &[Vec<usize>],
+    typed: &[String],
+) -> Option<Vec<Vec<String>>> {
+    let mut answers = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        let typed = typed.get(i).map(String::as_str).unwrap_or("").trim();
+        let selected = picked.get(i).map(Vec::as_slice).unwrap_or(&[]);
+        let mut answer: Vec<String> = Vec::new();
+        if item.multi_select || typed.is_empty() {
+            answer.extend(selected.iter().filter_map(|o| item.options.get(*o)).map(|o| o.label.clone()));
+        }
+        if !typed.is_empty() {
+            answer.push(typed.to_string());
+        }
+        if answer.is_empty() {
+            return None;
+        }
+        answers.push(answer);
+    }
+    Some(answers)
+}
+
 impl QuestionCard {
     fn new(model: Entity<Model>, req: QuestionRequest, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let other = req
@@ -367,35 +401,20 @@ impl QuestionCard {
     }
 
     fn toggle(&mut self, question: usize, option: usize, cx: &mut Context<Self>) {
-        let multi = self.req.items[question].multi_select;
-        let list = &mut self.picked[question];
-        if let Some(at) = list.iter().position(|o| *o == option) {
-            list.remove(at);
-        } else if multi {
-            list.push(option);
-        } else {
-            *list = vec![option];
+        if let Some(item) = self.req.items.get(question)
+            && let Some(list) = self.picked.get_mut(question)
+        {
+            toggle_picked(list, item.multi_select, option);
+            cx.notify();
         }
-        cx.notify();
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mut answers = Vec::new();
-        for (i, item) in self.req.items.iter().enumerate() {
-            let typed = self.other[i].read(cx).value().trim().to_string();
-            let mut answer: Vec<String> = Vec::new();
-            if item.multi_select || typed.is_empty() {
-                answer.extend(self.picked[i].iter().filter_map(|o| item.options.get(*o)).map(|o| o.label.clone()));
-            }
-            if !typed.is_empty() {
-                answer.push(typed);
-            }
-            if answer.is_empty() {
-                kit::warn(window, cx, ::djg_l10n::t!("先回答所有问题，或者点「跳过」"));
-                return;
-            }
-            answers.push(answer);
-        }
+        let typed: Vec<String> = self.other.iter().map(|input| input.read(cx).value().to_string()).collect();
+        let Some(answers) = build_answers(&self.req.items, &self.picked, &typed) else {
+            kit::warn(window, cx, ::djg_l10n::t!("先回答所有问题，或者点「跳过」"));
+            return;
+        };
         let id = self.req.id.clone();
         self.model.update(cx, |m, cx| m.answer(&id, Some(answers), cx));
     }
@@ -571,5 +590,67 @@ mod tests {
         };
         let (w_q, _) = open(cx, |window, cx| cx.new(|cx| QuestionCard::new(model, qreq, window, cx)));
         draw(cx, w_q);
+    }
+}
+
+#[cfg(test)]
+mod pending_extra_tests {
+    use djg_core::interaction::{QuestionItem, QuestionOption};
+
+    use super::{build_answers, toggle_picked};
+
+    fn item(labels: &[&str], multi: bool) -> QuestionItem {
+        QuestionItem {
+            header: None,
+            question: "q".into(),
+            options: labels.iter().map(|label| QuestionOption { label: (*label).into(), description: None }).collect(),
+            multi_select: multi,
+        }
+    }
+
+    #[test]
+    fn single_select_replaces_and_toggles_off_same_option() {
+        let mut list = Vec::new();
+        toggle_picked(&mut list, false, 1);
+        assert_eq!(list, vec![1]);
+        toggle_picked(&mut list, false, 2);
+        assert_eq!(list, vec![2]);
+        toggle_picked(&mut list, false, 2);
+        assert!(list.is_empty());
+    }
+
+    #[test]
+    fn multi_select_accumulates_and_removes_only_clicked_option() {
+        let mut list = Vec::new();
+        toggle_picked(&mut list, true, 3);
+        toggle_picked(&mut list, true, 1);
+        toggle_picked(&mut list, true, 5);
+        assert_eq!(list, vec![3, 1, 5]);
+        toggle_picked(&mut list, true, 1);
+        assert_eq!(list, vec![3, 5]);
+    }
+
+    #[test]
+    fn single_select_typed_answer_overrides_options_after_trimming() {
+        let items = [item(&["A", "B"], false)];
+        let picked = vec![vec![0, 1]];
+        assert_eq!(build_answers(&items, &picked, &["  自定义  ".to_string()]).unwrap(), vec![vec!["自定义"]]);
+        assert_eq!(build_answers(&items, &picked, &["   ".to_string()]).unwrap(), vec![vec!["A", "B"]]);
+    }
+
+    #[test]
+    fn multi_select_combines_valid_options_with_typed_answer() {
+        let items = [item(&["甲", "乙", "丙"], true)];
+        let picked = vec![vec![2, 99, 0]];
+        let typed = vec![" 其他 ".to_string()];
+        assert_eq!(build_answers(&items, &picked, &typed).unwrap(), vec![vec!["丙", "甲", "其他"]]);
+    }
+
+    #[test]
+    fn unanswered_question_returns_none_and_short_slices_are_safe() {
+        let items = [item(&["A"], false), item(&[], false)];
+        assert!(build_answers(&items, &[vec![0]], &[]).is_none());
+        assert!(build_answers(&items, &[vec![], vec![0]], &["only first".to_string(), String::new()]).is_none());
+        assert_eq!(build_answers(&[], &[], &[]), Some(Vec::new()));
     }
 }

@@ -20,7 +20,8 @@ fn rejected(call: ToolCall, out: ToolOutput, started: Instant) -> Body {
 impl Agent {
     pub(super) async fn execute_calls(&self, calls: Vec<ToolCall>, cancel: &CancellationToken, ts: &mut TurnState) {
         let settings = self.0.harness.settings_for(&self.0.session.meta());
-        let limit = settings.max_parallel_tools.max(1);
+        // 本回合开始时已经锁定并发上限，运行中修改配置只影响下一回合。
+        let limit = ts.max_parallel_tools.max(1);
         let strategy = settings.tool_dispatch_strategy;
         let mut jobs = JoinSet::new();
         let mut ready: BTreeMap<usize, (Completed, Instant)> = BTreeMap::new();
@@ -210,11 +211,10 @@ impl Agent {
                 images: Vec::new(),
             })
             .collect();
-        self.0.session.append_many(kinds);
+        self.0.session.append_many_for_run(kinds, self.run_id());
     }
     async fn execute_legacy(&self, calls: Vec<ToolCall>, cancel: &CancellationToken, ts: &TurnState) {
-        let h = &self.0.harness;
-        let max_par = h.settings_for(&self.0.session.meta()).max_parallel_tools.max(1);
+        let max_par = ts.max_parallel_tools.max(1);
         let safe: Vec<bool> =
             calls.iter().map(|c| ts.definition(&c.name).is_some_and(|d| d.capabilities.parallel)).collect();
         let mut i = 0;
@@ -255,13 +255,16 @@ impl Agent {
         let Some(crate::tool::ResolvedTool { tool, descriptor }) = resolved else {
             let names: Vec<String> = h.visible_tools(&meta).iter().map(|t| t.name().to_string()).collect();
             session
-                .append_async(EventKind::ToolCall {
-                    call_id: call.id.clone(),
-                    name: call.name.clone(),
-                    arguments: recorded_call.arguments.clone(),
-                    tool_kind: ToolKind::Other,
-                    summary: call.name.clone(),
-                })
+                .append_async_for_run(
+                    self.run_id(),
+                    EventKind::ToolCall {
+                        call_id: call.id.clone(),
+                        name: call.name.clone(),
+                        arguments: recorded_call.arguments.clone(),
+                        tool_kind: ToolKind::Other,
+                        summary: call.name.clone(),
+                    },
+                )
                 .await;
             return rejected(
                 call.clone(),
@@ -277,25 +280,31 @@ impl Agent {
 
         if expected.as_ref().is_none_or(|d| d.identity != descriptor.identity) {
             session
-                .append_async(EventKind::ToolCall {
-                    call_id: call.id.clone(),
-                    name: call.name.clone(),
-                    arguments: recorded_call.arguments.clone(),
-                    tool_kind: kind,
-                    summary: call.name.clone(),
-                })
+                .append_async_for_run(
+                    self.run_id(),
+                    EventKind::ToolCall {
+                        call_id: call.id.clone(),
+                        name: call.name.clone(),
+                        arguments: recorded_call.arguments.clone(),
+                        tool_kind: kind,
+                        summary: call.name.clone(),
+                    },
+                )
                 .await;
             return rejected(call, ToolOutput::err(::djg_l10n::t!("工具定义已变化，请重新发起调用。")), started);
         }
         if call.args_invalid() {
             session
-                .append_async(EventKind::ToolCall {
-                    call_id: call.id.clone(),
-                    name: call.name.clone(),
-                    arguments: recorded_call.arguments.clone(),
-                    tool_kind: kind,
-                    summary: call.name.clone(),
-                })
+                .append_async_for_run(
+                    self.run_id(),
+                    EventKind::ToolCall {
+                        call_id: call.id.clone(),
+                        name: call.name.clone(),
+                        arguments: recorded_call.arguments.clone(),
+                        tool_kind: kind,
+                        summary: call.name.clone(),
+                    },
+                )
                 .await;
             let raw = recorded_call.arguments.as_str().unwrap_or_default();
             let preview: String = raw.chars().take(200).collect();
@@ -311,13 +320,16 @@ impl Agent {
         // 项目上下文的排除规则：碰到被排除的路径就不执行，也不去读它的内容（连审批预览都不生成）
         if let Some(reason) = h.context_refusal(tool.as_ref(), &call.arguments, &meta.workspace) {
             session
-                .append_async(EventKind::ToolCall {
-                    call_id: call.id.clone(),
-                    name: call.name.clone(),
-                    arguments: recorded_call.arguments.clone(),
-                    tool_kind: kind,
-                    summary: call.name.clone(),
-                })
+                .append_async_for_run(
+                    self.run_id(),
+                    EventKind::ToolCall {
+                        call_id: call.id.clone(),
+                        name: call.name.clone(),
+                        arguments: recorded_call.arguments.clone(),
+                        tool_kind: kind,
+                        summary: call.name.clone(),
+                    },
+                )
                 .await;
             return rejected(call, ToolOutput::err(reason), started);
         }
@@ -338,13 +350,16 @@ impl Agent {
         };
         let intent = tool.intent(if concealed { &recorded_call.arguments } else { &call.arguments }, &cx);
         session
-            .append_async(EventKind::ToolCall {
-                call_id: call.id.clone(),
-                name: call.name.clone(),
-                arguments: recorded_call.arguments.clone(),
-                tool_kind: kind,
-                summary: intent.summary.clone(),
-            })
+            .append_async_for_run(
+                self.run_id(),
+                EventKind::ToolCall {
+                    call_id: call.id.clone(),
+                    name: call.name.clone(),
+                    arguments: recorded_call.arguments.clone(),
+                    tool_kind: kind,
+                    summary: intent.summary.clone(),
+                },
+            )
             .await;
         let edit_paths = if descriptor.capabilities.has(crate::ToolEffect::Write) {
             intent.paths.iter().map(|path| path.canonicalize().ok()).collect::<Vec<_>>()

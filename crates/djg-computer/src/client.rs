@@ -728,3 +728,396 @@ mod tests {
         let _ = std::fs::remove_dir_all(empty);
     }
 }
+
+#[cfg(test)]
+mod socket_edge_tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+
+    use super::*;
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(tag: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "djg-comp-sock-{}-{}-{tag}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn dummy_host(dir: &Path, token: String) -> ComputerHost {
+        let exe = dir.join("fake-helper");
+        std::fs::write(&exe, b"not executed").unwrap();
+        ComputerHost {
+            dir: dir.to_path_buf(),
+            version: "1.0.0".into(),
+            token: std::sync::RwLock::new(token),
+            init_error: None,
+            helper: Some(Helper::Binary(exe)),
+            next_id: AtomicU64::new(1),
+            start_gate: Mutex::new(()),
+            run_gate: Mutex::new(()),
+        }
+    }
+
+    fn valid_status_json() -> Value {
+        json!({
+            "protocol": 1, "version": "1.0.0", "pid": 42, "screen_recording": true,
+            "accessibility": false, "os_version": "15.1", "displays": [{"id": 1, "width": 100, "height": 50, "scale": 2.0, "main": true}],
+            "frontmost_app": "Finder"
+        })
+    }
+
+    fn make_minimal_bundle(root: &Path) -> PathBuf {
+        let app = root.join(HELPER_APP_NAME);
+        for (rel, body) in [
+            (format!("Contents/MacOS/{HELPER_EXECUTABLE}"), "bin"),
+            ("Contents/Info.plist".into(), "plist"),
+            ("Contents/_CodeSignature/CodeResources".into(), "seal"),
+        ] {
+            let path = app.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+        app
+    }
+
+    #[test]
+    fn 令牌目录权限与并发初始化() {
+        let tmp = TestDir::new("token");
+        let dir = tmp.path().join("computer");
+        let token = prepare_dir_and_token(&dir).unwrap();
+        assert_eq!(token.len(), 32);
+        assert!(token.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(std::fs::metadata(dir.join(TOKEN_FILE)).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(prepare_dir_and_token(&dir).unwrap(), token);
+
+        std::fs::write(dir.join(TOKEN_FILE), "bad-token").unwrap();
+        let repaired = prepare_dir_and_token(&dir).unwrap();
+        assert_eq!(repaired.len(), 32);
+        assert_ne!(repaired, token);
+
+        std::fs::write(dir.join(TOKEN_FILE), "a".repeat(32)).unwrap();
+        std::fs::set_permissions(dir.join(TOKEN_FILE), std::fs::Permissions::from_mode(0o644)).unwrap();
+        let private_token = prepare_dir_and_token(&dir).unwrap();
+        assert_ne!(private_token, "a".repeat(32));
+        assert_eq!(std::fs::metadata(dir.join(TOKEN_FILE)).unwrap().permissions().mode() & 0o777, 0o600);
+
+        let dir = Arc::new(dir);
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let dir = Arc::clone(&dir);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    prepare_dir_and_token(&dir).unwrap()
+                })
+            })
+            .collect();
+        let tokens: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert!(tokens.iter().all(|t| *t == tokens[0]));
+        assert_eq!(std::fs::read_to_string(dir.join(TOKEN_FILE)).unwrap(), tokens[0]);
+
+        let leftovers: Vec<_> = std::fs::read_dir(&*dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "临时文件未清理: {leftovers:?}");
+    }
+
+    #[test]
+    fn 安装锁目录清理中断残留且失败不破坏旧副本() {
+        let tmp = TestDir::new("install");
+        let source_root = tmp.path().join("src-root");
+        let outside = tmp.path().join("outside");
+        let source = make_minimal_bundle(&source_root);
+        let installed = outside.join(HELPER_APP_NAME);
+        install_helper(&source, &installed).unwrap();
+
+        let prefix = format!(".{HELPER_APP_NAME}.");
+        for suffix in ["123.new", "124.old"] {
+            let stale = outside.join(format!("{prefix}{suffix}"));
+            std::fs::create_dir_all(&stale).unwrap();
+        }
+        let keep = outside.join(format!("{prefix}keep.me"));
+        std::fs::create_dir_all(&keep).unwrap();
+        let lock_dir = tmp.path().join("locks");
+
+        {
+            let _guard = install_helper_locked(&source, &installed, Some(&lock_dir)).unwrap().unwrap();
+            assert!(!outside.join(format!(".{prefix}123.new")).exists());
+            assert!(!outside.join(format!(".{prefix}124.old")).exists());
+            assert!(keep.exists());
+        }
+        assert!(lock_dir.join(".install.lock").is_file());
+        assert_eq!(std::fs::metadata(lock_dir.join(".install.lock")).unwrap().permissions().mode() & 0o777, 0o600);
+
+        let missing_source = tmp.path().join("missing-source.app");
+        let err = install_helper_locked(&missing_source, &installed, Some(&lock_dir)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert!(same_bundle(&source, &installed));
+    }
+
+    #[tokio::test]
+    async fn 本机调用支持跨包分片响应与中文边界() {
+        let tmp = TestDir::new("fragment");
+        let token = prepare_dir_and_token(tmp.path()).unwrap();
+        let host = dummy_host(tmp.path(), token.clone());
+        let listener = tokio::net::UnixListener::bind(host.socket()).unwrap();
+
+        let server = tokio::spawn(async move {
+            for round in 0..3 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut reader = BufReader::new(read);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                let req: Request = serde_json::from_str(&line).unwrap();
+                assert_eq!(req.token, token);
+                assert_eq!(req.id, round as u64 + 1);
+                assert_eq!(req.method, "run");
+                assert_eq!(req.params, json!({"n": round}));
+
+                if round == 2 {
+                    continue;
+                }
+                let body =
+                    serde_json::to_string(&Response::success(req.id, json!({"text": "中文🙂分片"}))).unwrap() + "\n";
+                let bytes = body.as_bytes();
+                let cut = bytes.iter().position(|b| *b >= 0x80).unwrap() + 1;
+                write.write_all(&bytes[..cut]).await.unwrap();
+                write.flush().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                write.write_all(&bytes[cut..]).await.unwrap();
+            }
+        });
+
+        for round in 0..2 {
+            let out = host.call_once("run", json!({"n": round}), Duration::from_secs(2)).await.unwrap();
+            assert_eq!(out, json!({"text": "中文🙂分片"}));
+        }
+        let eof_err = host.call_once("run", json!({"n": 2}), Duration::from_secs(2)).await.unwrap_err();
+        assert!(matches!(eof_err, HostError::Protocol(_)));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn 本机调用错误响应非法_json与超时分支() {
+        let tmp = TestDir::new("errors");
+        let token = prepare_dir_and_token(tmp.path()).unwrap();
+        let host = dummy_host(tmp.path(), token);
+        let listener = tokio::net::UnixListener::bind(host.socket()).unwrap();
+
+        let server = tokio::spawn(async move {
+            for mode in 0..4 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut reader = BufReader::new(read);
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap() == 0 {
+                    break;
+                }
+                let req: Request = serde_json::from_str(&line).unwrap();
+                match mode {
+                    0 => {
+                        let resp = Response::failure(req.id, code::BLOCKED, "锁屏中");
+                        write.write_all(serde_json::to_string(&resp).unwrap().as_bytes()).await.unwrap();
+                        write.write_all(b"\n").await.unwrap();
+                    }
+                    1 => {
+                        write.write_all(b"{\"id\":1,\"ok\":false}\n").await.unwrap();
+                    }
+                    2 => {
+                        write.write_all(b"not-json\n").await.unwrap();
+                    }
+                    _ => {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        let _ = write.write_all(b"{\"id\":4,\"ok\":true,\"result\":{}}\n").await;
+                    }
+                }
+            }
+        });
+
+        let blocked = host.call_once("x", Value::Null, Duration::from_secs(2)).await.unwrap_err();
+        assert_eq!(blocked.code(), Some(code::BLOCKED));
+        assert!(matches!(blocked, HostError::Remote { .. }));
+
+        let fallback = host.call_once("x", Value::Null, Duration::from_secs(2)).await.unwrap_err();
+        assert_eq!(fallback.code(), Some(code::FAILED));
+        assert_eq!(fallback.to_string(), ::djg_l10n::t!("未知错误"));
+
+        let invalid = host.call_once("x", Value::Null, Duration::from_secs(2)).await.unwrap_err();
+        assert!(matches!(invalid, HostError::Protocol(_)));
+
+        let timeout = host.call_once("x", Value::Null, Duration::from_millis(40)).await.unwrap_err();
+        assert_eq!(timeout.to_string(), ::djg_l10n::t!("{what}超时"; what: ::djg_l10n::t!("等待辅助程序响应")));
+
+        drop(host);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn 磁盘令牌轮换后未授权调用自动重读并重试一次() {
+        let tmp = TestDir::new("rotate");
+        let old_token = prepare_dir_and_token(tmp.path()).unwrap();
+        let host = dummy_host(tmp.path(), old_token.clone());
+        let listener = tokio::net::UnixListener::bind(host.socket()).unwrap();
+        let token_path = tmp.path().join(TOKEN_FILE);
+        let new_token = concat!("0123456789abcdef", "0123456789ABCDEF").to_string();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut reader = BufReader::new(read);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let first: Request = serde_json::from_str(&line).unwrap();
+            assert_eq!(first.token, old_token);
+
+            std::fs::write(&token_path, &new_token).unwrap();
+            std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let denied = Response::failure(first.id, code::UNAUTHORIZED, "token changed");
+            write.write_all(format!("{}\n", serde_json::to_string(&denied).unwrap()).as_bytes()).await.unwrap();
+            drop(reader);
+            drop(write);
+
+            let (stream2, _) = listener.accept().await.unwrap();
+            let (read2, mut write2) = stream2.into_split();
+            let mut reader2 = BufReader::new(read2);
+            let mut line2 = String::new();
+            reader2.read_line(&mut line2).await.unwrap();
+            let second: Request = serde_json::from_str(&line2).unwrap();
+            assert_eq!(second.method, method::STATUS);
+            let ok = Response::success(second.id, json!({"after": "reload"}));
+            write2.write_all(format!("{}\n", serde_json::to_string(&ok).unwrap()).as_bytes()).await.unwrap();
+            new_token
+        });
+
+        let out = host.call(method::STATUS, json!({"check": true}), Duration::from_secs(2)).await.unwrap();
+        assert_eq!(out, json!({"after": "reload"}));
+        let fresh = server.await.unwrap();
+        assert_eq!(host.current_token(), fresh);
+    }
+
+    #[tokio::test]
+    async fn peek_status只读不启动且容错错误响应() {
+        let tmp = TestDir::new("peek");
+        let token = prepare_dir_and_token(tmp.path()).unwrap();
+        let host = dummy_host(tmp.path(), token);
+        assert_eq!(ComputerHost::parse_status(valid_status_json()).unwrap().pid, 42);
+        assert!(matches!(ComputerHost::parse_status(json!({"pid": "x"})), Err(HostError::Protocol(_))));
+
+        let listener = tokio::net::UnixListener::bind(host.socket()).unwrap();
+        let server = tokio::spawn(async move {
+            for mode in 0..3 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut reader = BufReader::new(read);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                let req: Request = serde_json::from_str(&line).unwrap();
+                assert_eq!(req.method, method::STATUS);
+                match mode {
+                    0 => {
+                        let resp = Response::success(req.id, valid_status_json());
+                        write
+                            .write_all(format!("{}\n", serde_json::to_string(&resp).unwrap()).as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                    1 => {
+                        let resp = Response::success(req.id, json!({"invalid": true}));
+                        write
+                            .write_all(format!("{}\n", serde_json::to_string(&resp).unwrap()).as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                    _ => {
+                        let resp = Response::failure(req.id, code::UNAUTHORIZED, "denied");
+                        write
+                            .write_all(format!("{}\n", serde_json::to_string(&resp).unwrap()).as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                }
+            }
+        });
+
+        assert_eq!(host.peek_status().await.unwrap().pid, 42);
+        assert!(host.peek_status().await.is_none());
+        assert!(host.peek_status().await.is_none());
+        server.await.unwrap();
+        assert!(host.peek_status().await.is_none(), "socket 无人监听时应返回 None 且不拉起进程");
+    }
+
+    #[test]
+    fn shutdown_blocking发送关闭请求并容忍无监听socket() {
+        use std::io::{BufRead, BufReader as StdBufReader, Write as _};
+        use std::os::unix::net::UnixListener as StdListener;
+
+        let tmp = TestDir::new("shutdown");
+        let token = prepare_dir_and_token(tmp.path()).unwrap();
+        let host = dummy_host(tmp.path(), token.clone());
+        host.shutdown_blocking();
+
+        let std_listener = StdListener::bind(host.socket()).unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = std_listener.accept().unwrap();
+            let mut line = String::new();
+            StdBufReader::new(&mut stream).read_line(&mut line).unwrap();
+            let req: Request = serde_json::from_str(&line).unwrap();
+            assert_eq!(req.token, token);
+            assert_eq!(req.method, method::SHUTDOWN);
+            assert_eq!(req.params, Value::Null);
+            let resp = Response::success(req.id, Value::Null);
+            stream.write_all(format!("{}\n", serde_json::to_string(&resp).unwrap()).as_bytes()).unwrap();
+        });
+
+        host.shutdown_blocking();
+        handle.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn 粘包时按换行只解析当前响应行() {
+        let tmp = TestDir::new("sticky");
+        let token = prepare_dir_and_token(tmp.path()).unwrap();
+        let host = dummy_host(tmp.path(), token);
+        let listener = tokio::net::UnixListener::bind(host.socket()).unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut reader = BufReader::new(read);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let req: Request = serde_json::from_str(&line).unwrap();
+            let first = serde_json::to_string(&Response::success(req.id, json!({"line": 1}))).unwrap();
+            let second = serde_json::to_string(&Response::success(req.id, json!({"line": 2}))).unwrap();
+            write.write_all(format!("{first}\n{second}\n").as_bytes()).await.unwrap();
+        });
+
+        let out = host.call_once("run", json!({}), Duration::from_secs(2)).await.unwrap();
+        assert_eq!(out, json!({"line": 1}));
+        server.await.unwrap();
+    }
+}

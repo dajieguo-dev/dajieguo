@@ -179,3 +179,31 @@ async fn 完整驱动与社区策略共享可见工具和热切换边界() {
     tokio::task::yield_now().await;
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn 审查配置在父子会话都限制工具和运行上限() {
+    let dir = std::env::temp_dir().join(djg_core::new_id());
+    let mut plugins = default_plugins();
+    plugins
+        .replace(AppPlugin::new("settings", |b, _| {
+            Ok(b.settings(|| djg_core::RuntimeSettings { max_steps: 2, max_parallel_tools: 8, ..Default::default() }))
+        }))
+        .unwrap();
+    let mut profile = djg_core::HarnessProfile::builtin_reviewer();
+    profile.max_steps = Some(3);
+    profile.max_parallel_tools = Some(1);
+    djg_plugins::plugins::configure_profile(&mut plugins, profile).unwrap();
+    let app = boot_with_plugins(AppPaths::at(dir.clone()), tokio::runtime::Handle::current(), plugins).unwrap();
+    let h = &app.harness;
+    assert_eq!(h.agent_driver().unwrap().id(), "reviewer");
+    let root = h.new_session(dir.clone()).unwrap();
+    let child = h.create_child_session(&root.meta(), "call", "child".into(), "general", PermissionMode::Auto).unwrap();
+    for meta in [root.meta(), child.meta()] {
+        assert_eq!(h.settings_for(&meta).max_steps, 2);
+        assert_eq!(h.settings_for(&meta).max_parallel_tools, 1);
+        assert!(!h.tool_visible(&*h.tools().get("edit").unwrap(), &meta));
+    }
+    h.shutdown();
+    drop(app);
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -92,12 +92,15 @@ pub fn frontmost() -> Option<AppInfo> {
 
 /// 按 Bundle ID（不区分大小写）、完整名字、名字片段的顺序找运行中的应用。
 pub fn find(query: &str) -> Option<AppInfo> {
+    find_in(&running(), query)
+}
+
+fn find_in(apps: &[AppInfo], query: &str) -> Option<AppInfo> {
     let q = query.trim();
     if q.is_empty() {
         return None;
     }
     let lower = q.to_lowercase();
-    let apps = running();
     apps.iter()
         .find(|a| a.bundle_id.as_deref().is_some_and(|b| b.eq_ignore_ascii_case(q)))
         .or_else(|| apps.iter().find(|a| a.name.to_lowercase() == lower))
@@ -111,9 +114,8 @@ pub fn open(query: &str) -> Result<AppInfo, String> {
     if q.is_empty() {
         return Err(::djg_l10n::t!("缺少应用名").to_string());
     }
-    let looks_like_bundle_id = q.contains('.') && !q.contains(' ') && !q.ends_with(".app");
     let mut cmd = std::process::Command::new("/usr/bin/open");
-    if looks_like_bundle_id {
+    if looks_like_bundle_id(q) {
         cmd.arg("-b").arg(q);
     } else {
         cmd.arg("-a").arg(q);
@@ -136,5 +138,61 @@ pub fn open(query: &str) -> Result<AppInfo, String> {
             return find(q).ok_or_else(|| ::djg_l10n::t!("应用「{q}」没有在预期时间内启动"; q: q));
         }
         std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn looks_like_bundle_id(q: &str) -> bool {
+    q.contains('.') && !q.contains(' ') && !q.ends_with(".app")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app(name: &str, bundle_id: Option<&str>, pid: i32) -> AppInfo {
+        AppInfo { name: name.into(), bundle_id: bundle_id.map(str::to_string), pid, active: false, hidden: false }
+    }
+
+    #[test]
+    fn label_有无_bundle_id() {
+        assert_eq!(app("Safari", Some("com.apple.Safari"), 1).label(), "Safari (com.apple.Safari)");
+        assert_eq!(app("Terminal", None, 2).label(), "Terminal");
+    }
+
+    #[test]
+    fn find_in_匹配优先级与大小写() {
+        let apps = vec![
+            app("Code Helper", Some("com.example.helper"), 10),
+            app("com.example.app", Some("com.other.bundle"), 11),
+            app("Code", Some("com.example.app"), 12),
+            app("Visual Studio Code", None, 13),
+        ];
+        // Bundle ID 优先于名字，且不区分大小写
+        assert_eq!(find_in(&apps, "COM.EXAMPLE.APP").unwrap().pid, 12);
+        // 完整名字不区分大小写优先于片段
+        assert_eq!(find_in(&apps, "  code  ").unwrap().pid, 12);
+        assert_eq!(find_in(&apps, "helper").unwrap().pid, 10);
+        assert_eq!(find_in(&apps, "visual studio").unwrap().pid, 13);
+        assert!(find_in(&apps, "").is_none());
+        assert!(find_in(&apps, "   ").is_none());
+        assert!(find_in(&apps, "不存在的应用").is_none());
+        // 无 bundle_id 的应用也能按名字找到
+        assert_eq!(find_in(&apps, "Visual Studio Code").unwrap().pid, 13);
+    }
+
+    #[test]
+    fn bundle_id_形态判断() {
+        assert!(looks_like_bundle_id("com.apple.Safari"));
+        assert!(looks_like_bundle_id("org.gnu.Emacs"));
+        assert!(!looks_like_bundle_id("Safari"));
+        assert!(!looks_like_bundle_id("Safari.app"));
+        assert!(!looks_like_bundle_id("My App.foo"));
+        assert!(!looks_like_bundle_id("a.b c"));
+    }
+
+    #[test]
+    fn open_空应用名在调用_open_前拒绝() {
+        assert!(open("   ").is_err());
+        assert!(open("").is_err());
     }
 }

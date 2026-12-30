@@ -126,11 +126,22 @@ fn append_from_file(form: &Entity<ImportDialog>, window: &mut Window, cx: &mut A
     .detach();
 }
 
+fn same_base_url(a: &str, b: &str) -> bool {
+    a.trim_end_matches('/') == b.trim_end_matches('/')
+}
+
+fn saved_key_in(providers: &[djg_core::ProviderConfig], item: &ImportCandidate) -> bool {
+    providers
+        .iter()
+        .any(|p| same_base_url(&p.base_url, &item.base_url) && p.api_key.as_deref().is_some_and(|k| !k.is_empty()))
+}
+
+fn candidate_in_list(providers: &[djg_core::ProviderConfig], item: &ImportCandidate) -> bool {
+    providers.iter().any(|p| same_base_url(&p.base_url, &item.base_url) && p.protocol == item.protocol)
+}
+
 fn already_saved_key(model: &Entity<Model>, item: &ImportCandidate, cx: &App) -> bool {
-    model.read(cx).providers().iter().any(|p| {
-        p.base_url.trim_end_matches('/') == item.base_url.trim_end_matches('/')
-            && p.api_key.as_deref().is_some_and(|k| !k.is_empty())
-    })
+    saved_key_in(model.read(cx).providers(), item)
 }
 
 struct ImportDialog {
@@ -165,7 +176,9 @@ impl ImportDialog {
     fn append_items(&mut self, more: Vec<ImportCandidate>, cx: &mut Context<Self>) {
         for item in more {
             let dup = self.items.iter().any(|old| {
-                old.base_url == item.base_url && old.protocol == item.protocol && old.masked_key() == item.masked_key()
+                same_base_url(&old.base_url, &item.base_url)
+                    && old.protocol == item.protocol
+                    && old.masked_key() == item.masked_key()
             });
             if !dup {
                 self.checked.push(item.recommended && !already_saved_key(&self.model, &item, cx));
@@ -338,9 +351,7 @@ impl Render for ImportDialog {
             .enumerate()
             .map(|(ix, item)| {
                 let on = self.checked.get(ix).copied().unwrap_or(false);
-                let in_list = providers
-                    .iter()
-                    .any(|p| p.base_url.trim_end_matches('/') == item.base_url && p.protocol == item.protocol);
+                let in_list = candidate_in_list(providers, item);
                 let key_text = item
                     .masked_key()
                     .map(|k| ::djg_l10n::t!("密钥 {key}"; key: k))
@@ -532,5 +543,137 @@ mod tests {
         });
         draw(cx, window);
         assert_eq!(dialog.read_with(cx, |d, _| d.selected_count()), 0);
+    }
+}
+
+#[cfg(test)]
+mod import_tools_extra_tests {
+    use std::path::{Path, PathBuf};
+
+    use djg_core::ProviderConfig;
+    use djg_plugins::tool_import::{self, ImportCandidate};
+
+    use super::{candidate_in_list, same_base_url, saved_key_in};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("djg-import-extra-{}", djg_core::new_id()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn provider(base_url: &str, protocol: &str, key: Option<&str>) -> ProviderConfig {
+        ProviderConfig {
+            id: "p".into(),
+            name: "P".into(),
+            protocol: protocol.into(),
+            base_url: base_url.into(),
+            api_key: key.map(str::to_string),
+            api_key_env: None,
+            headers: Default::default(),
+            model_headers: Default::default(),
+            keys: Vec::new(),
+            models: Vec::new(),
+            quirks: Default::default(),
+            local: false,
+        }
+    }
+
+    fn claude_candidate(dir: &Path) -> ImportCandidate {
+        let claude_dir = dir.join(".claude");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        let file = claude_dir.join("settings.json");
+        std::fs::write(
+            &file,
+            r#"{"env":{"ANTHROPIC_BASE_URL":"https://relay.example.com/","ANTHROPIC_AUTH_TOKEN":"sk-import-abcdef123456"}}"#,
+        )
+        .unwrap();
+        let items = tool_import::parse_file(&file).unwrap();
+        assert_eq!(items.len(), 1);
+        items.into_iter().next().unwrap()
+    }
+
+    #[test]
+    fn base_url_normalization_ignores_trailing_slashes() {
+        assert!(same_base_url("https://relay.example.com/", "https://relay.example.com"));
+        assert!(same_base_url("https://relay.example.com///", "https://relay.example.com"));
+        assert!(!same_base_url("https://relay.example.com/v1", "https://relay.example.com"));
+        assert!(!same_base_url("https://a.example", "https://b.example"));
+    }
+
+    #[test]
+    fn list_and_saved_key_checks_use_normalized_urls_and_protocol() {
+        let tmp = TempDir::new();
+        let item = claude_candidate(tmp.0.as_path());
+        let p = provider(&format!("{}/", item.base_url), &item.protocol, Some("other-key-123456"));
+        assert!(candidate_in_list(std::slice::from_ref(&p), &item));
+        assert!(saved_key_in(std::slice::from_ref(&p), &item));
+
+        let other_protocol = provider(&item.base_url, "different-protocol", Some("key-123456"));
+        assert!(!candidate_in_list(&[other_protocol], &item));
+        let different_path = provider("https://relay.example.com/v2/", &item.protocol, Some("key-123456"));
+        assert!(!candidate_in_list(&[different_path], &item));
+
+        let no_key = provider(&item.base_url, &item.protocol, None);
+        let empty_key = provider(&item.base_url, &item.protocol, Some(""));
+        assert!(candidate_in_list(std::slice::from_ref(&no_key), &item));
+        assert!(!saved_key_in(&[no_key], &item));
+        assert!(!saved_key_in(&[empty_key], &item));
+    }
+
+    #[test]
+    fn dotenv_parser_handles_exports_quotes_comments_and_first_value() {
+        let vars = tool_import::parse_dotenv(
+            "# 注释\nexport FIRST = '  spaced  '\nFIRST=second\nexport URL=https://x.example/a#b\nINLINE=value # tail\nBAD-KEY=x\nEMPTY=\n",
+        );
+        assert_eq!(vars.get("FIRST").map(String::as_str), Some("  spaced  "));
+        assert_eq!(vars.get("URL").map(String::as_str), Some("https://x.example/a#b"));
+        assert_eq!(vars.get("INLINE").map(String::as_str), Some("value"));
+        assert!(!vars.contains_key("BAD-KEY"));
+        assert!(!vars.contains_key("EMPTY"));
+        assert_eq!(vars.len(), 3);
+    }
+
+    #[test]
+    fn jsonc_stripper_keeps_urls_and_quoted_markers_but_removes_comments() {
+        let text = r#"{
+            // line comment
+            "url": "https://example.com/a/*keep*/",
+            "quote": "a\"b // not comment",
+            "arr": [1, 2, /* block */ 3,],
+        }"#;
+        let clean = tool_import::strip_jsonc(text);
+        let value: serde_json::Value = serde_json::from_str(&clean).unwrap();
+        assert_eq!(value["url"], "https://example.com/a/*keep*/");
+        assert_eq!(value["quote"], "a\"b // not comment");
+        assert_eq!(value["arr"], serde_json::json!([1, 2, 3]));
+    }
+
+    #[test]
+    fn parse_file_reads_dotenv_candidates_offline_from_unique_temp_dir() {
+        let tmp = TempDir::new();
+        let file = tmp.0.join("custom.env");
+        std::fs::write(
+            &file,
+            "OPENAI_BASE_URL=https://custom-openai.example.com/v1/\nOPENAI_API_KEY='sk-custom-1234567890'\n",
+        )
+        .unwrap();
+        let items = tool_import::parse_file(&file).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].base_url, "https://custom-openai.example.com/v1");
+        assert_eq!(items[0].masked_key().as_deref(), Some("••••7890"));
+
+        let bad = tmp.0.join("empty.txt");
+        std::fs::write(&bad, "nothing importable here").unwrap();
+        assert!(tool_import::parse_file(&bad).is_err());
     }
 }

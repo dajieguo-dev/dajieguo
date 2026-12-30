@@ -42,7 +42,10 @@ enum Cmd {
         action: Option<plugins::Command>,
     },
     #[command(about = ::djg_l10n::t!("离线体验拒绝、批准和恢复文件，无需密钥"))]
-    Demo,
+    Demo {
+        #[arg(long, help = ::djg_l10n::t!("全程无需审批，验证工作区写入、恢复和只读限制"))]
+        auto: bool,
+    },
     #[command(about = ::djg_l10n::t!("输出可分享的 JSON 诊断摘要，省略路径、服务地址和密钥"))]
     Doctor,
     #[command(about = ::djg_l10n::t!("启动按行 JSON-RPC 2.0 客户端服务（仅 stdio，默认不开网络端口）"))]
@@ -90,19 +93,20 @@ struct AccessArgs {
 }
 
 impl AccessArgs {
-    fn apply(&self, plugins: &mut djg_plugins::AppPlugins) -> Result<()> {
-        use djg_plugins::permission::ToolRules;
-        if self.allow_tool.is_empty() && self.deny_tool.is_empty() && self.confirm_tool.is_empty() {
-            return Ok(());
-        }
+    fn validate(&self) -> Result<()> {
         for name in self.allow_tool.iter().chain(&self.deny_tool).chain(&self.confirm_tool) {
-            if name.trim().is_empty()
-                || name.contains([',', '*', '?', '[', ']'])
-                || name.contains(char::is_control)
-                || name.contains(char::is_whitespace)
-            {
+            if !djg_core::HarnessProfile::valid_tool_name(name) {
                 bail!("{}", ::djg_l10n::t!("每个参数只接受一个完整工具名，不支持通配符。"));
             }
+        }
+        Ok(())
+    }
+
+    fn apply(&self, plugins: &mut djg_plugins::AppPlugins) -> Result<()> {
+        use djg_plugins::permission::ToolRules;
+        self.validate()?;
+        if self.allow_tool.is_empty() && self.deny_tool.is_empty() && self.confirm_tool.is_empty() {
+            return Ok(());
         }
         let rules = ToolRules {
             only: (!self.allow_tool.is_empty()).then(|| self.allow_tool.iter().cloned().collect()),
@@ -189,7 +193,8 @@ struct RunArgs {
     #[command(flatten)]
     access: AccessArgs,
     #[arg(help = ::djg_l10n::t!("提示词；传 `-` 从标准输入读取"))]
-    prompt: String,
+    #[arg(required_unless_present = "preview_profile")]
+    prompt: Option<String>,
     #[arg(help = ::djg_l10n::t!("工作目录（默认当前目录）"))]
     #[arg(long)]
     cwd: Option<PathBuf>,
@@ -253,14 +258,29 @@ fn main() -> Result<()> {
     if let Cmd::Run(args) | Cmd::Exec(ExecArgs { action: ExecAction::Run(args) }) = &cli.cmd
         && args.preview_profile
     {
-        let spec = args.profile.as_deref().unwrap_or("minimal");
-        let profile = profile_cli::load_profile(spec)?;
-        let rules = profile_cli::merge_tool_rules(
+        args.access.validate()?;
+        let profile = match args.profile.as_deref() {
+            Some(spec) => profile_cli::load_profile(spec)?,
+            None => djg_core::HarnessProfile {
+                version: djg_core::HARNESS_PROFILE_VERSION,
+                name: "default".into(),
+                driver: None,
+                allow_tools: None,
+                deny_tools: Default::default(),
+                confirm_tools: Default::default(),
+                max_steps: None,
+                max_parallel_tools: None,
+            },
+        };
+        let mut rules = profile_cli::merge_tool_rules(
             &profile,
             &args.access.allow_tool,
             &args.access.deny_tool,
             &args.access.confirm_tool,
         );
+        if args.no_tools || args.tools.as_deref() == Some("chat") {
+            rules.only = Some(Default::default());
+        }
         let out = serde_json::json!({
             "profile": profile,
             "effective_only": rules.only,
@@ -294,21 +314,25 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_name("djg-rt").build()?;
-    if matches!(cli.cmd, Cmd::Demo) {
-        return demo::run(rt);
+    if let Cmd::Demo { auto } = cli.cmd {
+        return demo::run(rt, auto);
     }
     let mut plugins = djg_plugins::default_plugins();
     match &cli.cmd {
         Cmd::Run(args) | Cmd::Exec(ExecArgs { action: ExecAction::Run(args) }) => {
             if let Some(spec) = &args.profile {
-                let profile = profile_cli::load_profile(spec)?;
+                args.access.validate()?;
+                let mut profile = profile_cli::load_profile(spec)?;
                 let rules = profile_cli::merge_tool_rules(
                     &profile,
                     &args.access.allow_tool,
                     &args.access.deny_tool,
                     &args.access.confirm_tool,
                 );
-                plugins.add(rules.plugin())?;
+                profile.allow_tools = rules.only;
+                profile.deny_tools = rules.deny;
+                profile.confirm_tools = rules.confirm;
+                djg_plugins::plugins::configure_profile(&mut plugins, profile)?;
             } else {
                 args.access.apply(&mut plugins)?;
             }
@@ -321,7 +345,9 @@ fn main() -> Result<()> {
     let computer = app.computer.clone();
     let outcome = rt.block_on(async move {
         match cli.cmd {
-            Cmd::Demo | Cmd::Doctor | Cmd::Serve(_) | Cmd::Plugins { .. } | Cmd::Workspace(_) => unreachable!("handled before boot"),
+            Cmd::Demo { .. } | Cmd::Doctor | Cmd::Serve(_) | Cmd::Plugins { .. } | Cmd::Workspace(_) => {
+                unreachable!("handled before boot")
+            }
             Cmd::Run(args) => run(app, args).await,
             Cmd::Exec(args) => exec(app, args).await,
             Cmd::Sessions => sessions(&app).map(|()| 0),
@@ -574,12 +600,13 @@ async fn compact(app: &App, args: CompactArgs) -> Result<i32> {
 
 async fn run(app: App, args: RunArgs) -> Result<i32> {
     let h = app.harness.clone();
-    let prompt = if args.prompt == "-" {
+    let input = args.prompt.as_deref().unwrap_or_default();
+    let prompt = if input == "-" {
         let mut buf = String::new();
         std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)?;
         buf
     } else {
-        args.prompt.clone()
+        input.to_owned()
     };
     if prompt.trim().is_empty() {
         bail!("{}", ::djg_l10n::t!("提示词不能为空"));
@@ -1286,7 +1313,7 @@ concrete fixes. If no material issues exist, state that plainly instead of inven
     let run_args = RunArgs {
         workspace: None,
         access: args.access,
-        prompt,
+        prompt: Some(prompt),
         cwd: Some(cwd),
         model: args.model,
         // 审查命令始终锁定在规划模式 + 纯编程工具模式（不含浏览器/桌面/MCP）；支持沙箱的平台同时锁定只读沙箱
@@ -1374,12 +1401,26 @@ mod stream_tests {
     use super::*;
     #[test]
     fn 旧增量格式保持不变且支持重试重置() {
-        let line = |e| stream_json("s", &e, false);
+        let line = |e, verbose| stream_json("s", &e, verbose);
         assert_eq!(
-            line(LiveEvent::TextDelta("a".into())).unwrap(),
+            line(LiveEvent::TextDelta("a".into()), false).unwrap(),
             serde_json::json!({"type":"text_delta","session_id":"s","delta":"a"})
         );
-        assert_eq!(line(LiveEvent::Reset).unwrap(), serde_json::json!({"type":"reset","session_id":"s"}));
-        assert!(line(LiveEvent::ReasoningDelta("private".into())).is_none());
+        assert_eq!(line(LiveEvent::Reset, false).unwrap(), serde_json::json!({"type":"reset","session_id":"s"}));
+        assert!(line(LiveEvent::ReasoningDelta("private".into()), false).is_none());
+        assert_eq!(
+            line(LiveEvent::ReasoningDelta("step".into()), true).unwrap(),
+            serde_json::json!({"type":"reasoning_delta","session_id":"s","delta":"step"})
+        );
+        // 切换中英文后机器字段保持完全一致。
+        let prev = djg_l10n::code();
+        let zh = line(LiveEvent::TextDelta("hi".into()), false).unwrap();
+        let zh_reset = line(LiveEvent::Reset, false).unwrap();
+        djg_l10n::set("en");
+        let en = line(LiveEvent::TextDelta("hi".into()), false).unwrap();
+        let en_reset = line(LiveEvent::Reset, false).unwrap();
+        djg_l10n::set(prev);
+        assert_eq!(zh, en);
+        assert_eq!(zh_reset, en_reset);
     }
 }

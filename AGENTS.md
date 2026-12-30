@@ -35,6 +35,7 @@ scripts/linux/build.sh --arch x64    # Docker 编译 Linux 版（--test 跑单�
 cargo clippy -p <crate>              # 新代码不留警告
 rustfmt --edition 2024 <改过的文件>   # 行宽 120（rustfmt.toml），只格改过的文件
 cargo test --workspace               # 单元测试（发布脚本会先跑）
+scripts/cargo-test.sh --workspace    # 跑测试并自动按上限清理 target/（保留活跃与近期可复用缓存）
 python3 -B scripts/smoke-scheduler.py target/debug/dajieguo --seconds 38   # 定时任务冒烟（先 cargo build -p djg-app，约 1.5 分钟）
 ```
 
@@ -44,7 +45,8 @@ python3 -B scripts/smoke-scheduler.py target/debug/dajieguo --seconds 38   # 定
 - **用户可见文字一律走 `::djg_l10n::t!`**（`t!("原文")` → `&'static str`，`t!("共 {} 个", n)` / `t!("共 {n} 个"; n: n)` → `String`）。原文即键，润色会作废已有译文。改后跑 `python3 -B scripts/l10n.py check`（`l10n.py rewrite <文件>` 可批量包裹）；译文放 `l10n/inbox/<语言>-*.json` 再 `l10n.py merge`。缺译回退中文。仅 `l10n/released.json`（现 `zh-CN`、`en`）要求齐全，`l10n.py check --released` 发布必过。`l10n/en.json` 缩进 2 空格（其余 1 空格），直接改时保持原样（`merge` 会重排导致大 diff）；改原文须删 `en.json` 旧键。注释、日志、`expect(...)` 不要包 `t!`（日志写中文，panic 写英文）。
 - **落盘格式只增不删**：配置/会话/定时任务 JSON 为 `snake_case`，只能新增字段。
 - 耗时与 Token 展示统一走 `djg_l10n::units::{duration_ms, duration_secs, tokens}`（桌面端也可用 `kit::duration_ms` / `kit::tokens`），不另写 `{ms}ms`、`{:.1}K` 等格式；输入框回显与 JSON/CSV 导出保留精确数值。
-- **不碰真实数据 `~/.dajieguo`**（含会话与 API Key）；开发测试用 `DAJIEGUO_HOME=/tmp/xxx`。
+- **不碰真实数据 `~/.dajieguo`**（含会话与 API Key）；开发测试用 `DAJIEGUO_HOME=/tmp/xxx`（`scripts/cargo-test.sh` 未设时自动用临时目录并在结束后删除）。
+- **编译产物清理**：Cargo 1.101 新布局产物在 `target/<profile>/build/<包>/<哈希>/`，旧 `deps/`、`.fingerprint/` 与旧哈希单元目录 Cargo 不会及时回收，容易涨到近百 GB。用 `scripts/cargo-test.sh` 跑测试（结束自动调 `scripts/target_clean.py`，用 `cargo --message-format=json` 精确保护活跃单元及 build-script `out_dir`，另保留最近 `DJG_CLEAN_KEEP_HOURS`（默认 4）小时与每组最新 `keep_variants`（默认 2）个变体，60 分钟内改动为硬保护窗口；旧 `deps` 等遗留默认超 6 小时清除；`incremental` 子预算默认 8 GiB；总量上限 `DJG_TARGET_MAX_GB` 默认 30 GiB、超限时按 LRU 回收到 0.85 低水位）。手动预览/清理：`python3 -B scripts/target_clean.py --dry-run` / 去掉 `--dry-run`；`DJG_SKIP_CLEAN=1` 跳过收尾清理；`python3 -B scripts/test_target_clean.py` 跑清理器自身单测。勿用 `cargo clean` 清共享工作区。
 - **禁用 `git stash`**。可能多助手并发改同一工作区：改前重读文件，勿回退他人改动，只提交自己的部分。
 - **测试脚本/临时文件用完即删**，放 `/tmp`；除非用户要求，不主动写文档。
 - **GitHub Actions 触发约定**：`ci.yml` 监听 `main` 的 `push`/`pull_request` 及手动触发；`release.yml` 监听 `v*` tag 推送及手动触发；`windows.yml` 仅手动触发及被 `release.yml` 通过 `workflow_call` 复用。不要添加 `schedule` 等定时触发器。

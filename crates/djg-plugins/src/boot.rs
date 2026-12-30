@@ -146,3 +146,33 @@ pub fn boot_with_plugins(paths: AppPaths, rt: tokio::runtime::Handle, plugins: A
         sync,
     })
 }
+
+/// stdio 预览只接收本进程新建的内存会话。复用接收方、模型、权限和账本，
+/// 不注册工具、工作区提示、外部服务或桌面生命周期任务。
+pub fn headless(paths: AppPaths, rt: tokio::runtime::Handle) -> djg_core::Result<Harness> {
+    paths.ensure().map_err(|e| djg_core::Error::msg(e.to_string()))?;
+    let config = ConfigStore::open(paths.clone());
+    let workbench = crate::workbench::Workbench::open(&paths);
+    let permissions = Arc::new(PermissionHook::new(config.clone()));
+    let b = Harness::builder(rt);
+    let billing = crate::billing::BillingLedger::new(config.clone(), workbench.clone())
+        .with_bus(b.bus())
+        .with_price_catalog(crate::pricing::PriceCatalog::bundled());
+    let settings = config.clone();
+    let mut b = b
+        .providers(config.clone())
+        .project_models(workbench)
+        .policy(permissions.clone())
+        .ledger(Arc::new(billing))
+        .settings(move || {
+            let mut s = settings.runtime_settings();
+            s.auto_title = false;
+            s
+        });
+    b.hook(permissions);
+    b.adapter(Arc::new(crate::openai_chat::OpenAiChat::new(config.clone())));
+    b.adapter(Arc::new(crate::openai_responses::OpenAiResponses::new(config.clone())));
+    b.adapter(Arc::new(crate::anthropic::Anthropic::new(config.clone())));
+    b.adapter(Arc::new(crate::gemini::Gemini::new(config)));
+    b.try_build()
+}

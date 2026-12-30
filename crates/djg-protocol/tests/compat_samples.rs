@@ -85,3 +85,41 @@ fn driver_transition_and_tool_identity_roundtrip_and_reject_unknown_action() {
     };
     assert_eq!(serde_json::from_value::<DriverEvent>(serde_json::to_value(&ev).unwrap()).unwrap(), ev);
 }
+
+#[test]
+fn historical_json_fixtures_roundtrip_and_tolerate_additive_fields() {
+    use djg_protocol::{CLIENT_VERSION, ClientNotification, ClientRequest, DriverRequest, SessionSummary};
+
+    let req: DriverRequest =
+        serde_json::from_str(include_str!("fixtures/v1_driver_request.json")).expect("v1_driver_request");
+    assert_eq!(req.session_id, "s-history-1");
+    assert_eq!(req.step, 1);
+    assert!(matches!(req.event, DriverEvent::Tools { results } if results.len() == 1 && !results[0].is_error));
+
+    let tr: Transition = serde_json::from_str(include_str!("fixtures/v1_transition.json")).expect("v1_transition");
+    assert_eq!(tr.state, json!({"step": 2}));
+    assert!(
+        matches!(tr.action, HostAction::RequestModel { instruction: Some(ref s), .. } if s == "verify boundary cases")
+    );
+
+    let rpc: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/v1_client_rpc.json")).expect("v1_client_rpc");
+    let init: ClientRequest = serde_json::from_value(rpc["initialize"].clone()).expect("initialize");
+    assert!(matches!(init, ClientRequest::Initialize { protocol_version, .. } if protocol_version == CLIENT_VERSION));
+
+    let summary: SessionSummary = serde_json::from_value(rpc["session_summary"].clone()).expect("session_summary");
+    assert_eq!(summary.last_seq.0, (1_u64 << 53) + 1);
+
+    let finished: ClientNotification = serde_json::from_value(rpc["run_finished"].clone()).expect("run_finished");
+    assert!(matches!(finished, ClientNotification::RunFinished { finish_reason: Some(FinishReason::Stop), .. }));
+
+    // 未知 RPC 方法和未知动作必须明确失败。
+    assert!(serde_json::from_value::<ClientRequest>(json!({"method": "unknown/future_method"})).is_err());
+    assert!(serde_json::from_value::<HostAction>(json!({"type": "unknown_future_action"})).is_err());
+
+    // 客户端协议版本协商同样拒绝主版本不匹配和更高的次版本。
+    assert!(CLIENT_VERSION.supports(ProtocolVersion { major: 1, minor: 0 }));
+    assert!(!CLIENT_VERSION.supports(ProtocolVersion { major: 2, minor: 0 }));
+    assert!(!CLIENT_VERSION.supports(ProtocolVersion { major: 0, minor: 9 }));
+    assert!(!CLIENT_VERSION.supports(ProtocolVersion { major: 1, minor: 1 }));
+}

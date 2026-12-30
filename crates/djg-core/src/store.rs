@@ -128,17 +128,23 @@ impl SessionStore for MemoryStore {
     }
 
     fn append(&self, id: &str, event: &SessionEvent) -> io::Result<()> {
-        if let Some((_, events)) = self.data.lock().get_mut(id) {
-            events.push(event.clone());
+        match self.data.lock().get_mut(id) {
+            Some((_, events)) => {
+                events.push(event.clone());
+                Ok(())
+            }
+            None => Err(io::Error::new(io::ErrorKind::NotFound, format!("session not found: {id}"))),
         }
-        Ok(())
     }
 
     fn append_batch(&self, id: &str, batch: &[SessionEvent]) -> (usize, io::Result<()>) {
-        if let Some((_, events)) = self.data.lock().get_mut(id) {
-            events.extend_from_slice(batch);
+        match self.data.lock().get_mut(id) {
+            Some((_, events)) => {
+                events.extend_from_slice(batch);
+                (batch.len(), Ok(()))
+            }
+            None => (0, Err(io::Error::new(io::ErrorKind::NotFound, format!("session not found: {id}")))),
         }
-        (batch.len(), Ok(()))
     }
 
     fn meta(&self, id: &str) -> io::Result<Option<SessionMeta>> {

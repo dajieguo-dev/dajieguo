@@ -98,6 +98,7 @@ impl JsonlStore {
     /// 避免别的线程为探测写锁状态被阻塞；同时用 `claim_lock` 串行化同进程的首次抢锁，
     /// 避免两个线程各自 `open` 同一 `.lock` 文件互相 `flock` 导致假冲突。
     fn writer(&self, id: &str) -> io::Result<Arc<File>> {
+        check_id(id)?;
         let entry = self.entry(id);
         {
             let s = entry.state.lock();
@@ -155,6 +156,7 @@ impl JsonlStore {
         visit: &mut dyn FnMut(SessionEvent),
         record_snapshot: bool,
     ) -> io::Result<Option<SessionMeta>> {
+        check_id(id)?;
         // 磁盘流式扫描在 state 锁之外执行，避免长对话扫描期间阻塞同会话的 writer_state 探测和写入。
         let mut bytes = 0;
         let meta_text = match std::fs::read_to_string(self.meta_path(id)) {
@@ -283,8 +285,23 @@ fn tool_record(buf: &[u8]) -> bool {
     !ts.contains(&b'"') && matches!(fields.next(), Some(br#""type":"tool_result""# | br#""type":"tool_call""#))
 }
 
+fn valid_session_id(id: &str) -> bool {
+    !id.is_empty() && id != "." && id != ".." && !id.chars().any(|c| matches!(c, '/' | '\\' | '\0'))
+}
+
+fn check_id(id: &str) -> io::Result<()> {
+    if valid_session_id(id) {
+        Ok(())
+    } else {
+        Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid session id: {id:?}")))
+    }
+}
+
 impl SessionStore for JsonlStore {
     fn writer_state(&self, id: &str) -> WriterState {
+        if !valid_session_id(id) {
+            return WriterState::Free;
+        }
         if self.entry(id).state.lock().writer.upgrade().is_some() {
             return WriterState::HeldHere;
         }
@@ -314,6 +331,9 @@ impl SessionStore for JsonlStore {
     }
 
     fn append_batch(&self, id: &str, events: &[SessionEvent]) -> (usize, io::Result<()>) {
+        if let Err(e) = check_id(id) {
+            return (0, Err(e));
+        }
         if events.is_empty() {
             return (0, Ok(()));
         }
@@ -366,6 +386,7 @@ impl SessionStore for JsonlStore {
     }
 
     fn meta(&self, id: &str) -> io::Result<Option<SessionMeta>> {
+        check_id(id)?;
         match std::fs::read_to_string(self.meta_path(id)) {
             Ok(text) => serde_json::from_str::<SessionMeta>(&text)
                 .map(Some)
@@ -491,6 +512,7 @@ impl SessionStore for JsonlStore {
     }
 
     fn force_delete(&self, id: &str) -> io::Result<()> {
+        check_id(id)?;
         let entry = self.entry(id);
         let mut state = entry.state.lock();
         state.deleted = true;
@@ -537,6 +559,7 @@ impl SessionStore for JsonlStore {
 
     fn repair(&self, meta: &SessionMeta, events: &[SessionEvent]) -> io::Result<()> {
         let id = &meta.id;
+        check_id(id)?;
         let json = serde_json::to_vec_pretty(meta).map_err(io::Error::other)?;
         let entry = self.entry(id);
         // 如果确实有其他进程正在写这个会话，拒绝覆盖；本进程自己持锁或空闲时允许原子重建。
@@ -644,6 +667,9 @@ impl SessionStore for JsonlStore {
     }
 
     fn artifact_dir(&self, id: &str) -> PathBuf {
+        if !valid_session_id(id) {
+            return self.dir.join(".invalid.artifacts");
+        }
         self.dir.join(format!("{id}.artifacts"))
     }
 

@@ -199,8 +199,8 @@ thread_local! {
 /// 取它最外层的 .app（编辑器的终端进程住在编辑器的 `Frameworks/xxx Helper.app` 里，认的是最外面的编辑器）。
 fn target_app() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
-    if let Some(app) = exe.ancestors().nth(3).filter(|p| p.extension().is_some_and(|e| e == "app")) {
-        return Some(app.to_path_buf());
+    if let Some(app) = own_app_bundle(&exe) {
+        return Some(app);
     }
     let mut pid = i32::try_from(std::process::id()).ok()?;
     for _ in 0..64 {
@@ -209,11 +209,19 @@ fn target_app() -> Option<PathBuf> {
             return None;
         }
         let path = process_path(pid)?;
-        if let Some(end) = path.find(".app/") {
-            return Some(PathBuf::from(&path[..end + ".app".len()]));
+        if let Some(bundle) = outer_app_bundle(&path) {
+            return Some(bundle);
         }
     }
     None
+}
+
+fn own_app_bundle(exe: &std::path::Path) -> Option<PathBuf> {
+    exe.ancestors().nth(3).filter(|p| p.extension().is_some_and(|e| e == "app")).map(PathBuf::from)
+}
+
+fn outer_app_bundle(path: &str) -> Option<PathBuf> {
+    path.find(".app/").map(|end| PathBuf::from(&path[..end + ".app".len()]))
 }
 
 fn parent_pid(pid: i32) -> Option<i32> {
@@ -379,12 +387,10 @@ impl Assist {
     /// 按说明文字的行数决定小窗多高，并把各个控件在竖直方向上居中摆好。
     fn relayout(&mut self) {
         let fit = self.hint.sizeThatFits(NSSize::new(TEXT_W, 1000.0));
-        let hint_h = fit.height.ceil().clamp(HINT_LINE_H, HINT_MAX_H);
-        let content_h = TITLE_H + 4.0 + hint_h;
-        self.height = (content_h + 2.0 * PAD).max(ICON + 2.0 * PAD);
+        let (height, hint_h, title_y) = relayout_metrics(fit.height);
+        self.height = height;
 
         let rect = |x: f64, y: f64, w: f64, h: f64| NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
-        let title_y = self.height - (self.height - content_h) / 2.0 - TITLE_H;
         self.title.setFrame(rect(TEXT_X, title_y, TEXT_W, TITLE_H));
         self.hint.setFrame(rect(TEXT_X, title_y - 4.0 - hint_h, TEXT_W, hint_h));
         self.icon_view.setFrame(rect(PAD, (self.height - ICON) / 2.0, ICON, ICON));
@@ -420,26 +426,9 @@ impl Assist {
             .or_else(|| screens.iter().next().map(|s| to_top_left(s.visibleFrame())));
         let Some(visible) = visible else { return };
 
-        let height = self.height;
-        let (x, y) = match window {
-            Some(w) => {
-                let width = PANEL_W.min(visible.w);
-                let x = (w.x + (w.w - width) / 2.0).clamp(visible.x, visible.x + visible.w - width);
-                let below = w.y + w.h + GAP;
-                let above = w.y - GAP - height;
-                let y = if below + height <= visible.y + visible.h {
-                    below
-                } else if above >= visible.y {
-                    above
-                } else {
-                    (visible.y + visible.h - height - GAP).min(w.y + w.h - height - GAP)
-                };
-                (x, y)
-            }
-            None => (visible.x + (visible.w - PANEL_W) / 2.0, visible.y + visible.h - height - 24.0),
-        };
-        let origin = NSPoint::new(x, primary_h - (y + height));
-        self.panel.setFrame_display(NSRect::new(origin, NSSize::new(PANEL_W, height)), true);
+        let (x, y) = panel_position_top_left(window, visible, PANEL_W, self.height);
+        let origin = NSPoint::new(x, primary_h - (y + self.height));
+        self.panel.setFrame_display(NSRect::new(origin, NSSize::new(PANEL_W, self.height)), true);
         self.panel.invalidateShadow();
         // 系统可能把窗口再夹进屏幕里，记下实际的位置
         self.placed = Some(self.panel.frame().origin);
@@ -546,4 +535,137 @@ fn settings_window() -> Option<Rect> {
         }
     }
     best
+}
+
+/// 由说明文字原始拟合高度算（小窗总高、说明区高度、标题框 y），坐标系 y 向上。
+fn relayout_metrics(hint_fit_height: f64) -> (f64, f64, f64) {
+    let hint_h = hint_fit_height.ceil().clamp(HINT_LINE_H, HINT_MAX_H);
+    let content_h = TITLE_H + 4.0 + hint_h;
+    let height = (content_h + 2.0 * PAD).max(ICON + 2.0 * PAD);
+    let title_y = height - (height - content_h) / 2.0 - TITLE_H;
+    (height, hint_h, title_y)
+}
+
+/// 计算小窗左上角坐标（主屏左上角为原点、y 向下）。优先放系统设置下方，其次上方，再不行盖在底部。
+fn panel_position_top_left(window: Option<Rect>, visible: Rect, panel_w: f64, height: f64) -> (f64, f64) {
+    match window {
+        Some(w) => {
+            let width = panel_w.min(visible.w);
+            let x = (w.x + (w.w - width) / 2.0).clamp(visible.x, visible.x + visible.w - width);
+            let below = w.y + w.h + GAP;
+            let above = w.y - GAP - height;
+            let y = if below + height <= visible.y + visible.h {
+                below
+            } else if above >= visible.y {
+                above
+            } else {
+                (visible.y + visible.h - height - GAP).min(w.y + w.h - height - GAP)
+            };
+            (x, y)
+        }
+        None => (visible.x + (visible.w - panel_w) / 2.0, visible.y + visible.h - height - 24.0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 自身_app_包路径定位() {
+        assert_eq!(
+            own_app_bundle(std::path::Path::new("/Applications/大结果 Computer.app/Contents/MacOS/dajieguo-computer")),
+            Some(PathBuf::from("/Applications/大结果 Computer.app"))
+        );
+        assert_eq!(own_app_bundle(std::path::Path::new("/tmp/plain-bin")), None);
+        assert_eq!(own_app_bundle(std::path::Path::new("/tmp/Foo.app")), None);
+        assert_eq!(own_app_bundle(std::path::Path::new("/tmp/Foo.app/Contents")), None);
+        assert_eq!(
+            own_app_bundle(std::path::Path::new("/Foo.app/Contents/MacOS/Bar.app/Contents/MacOS/bar")),
+            Some(PathBuf::from("/Foo.app/Contents/MacOS/Bar.app"))
+        );
+    }
+
+    #[test]
+    fn 外层_app_路径提取() {
+        assert_eq!(
+            outer_app_bundle("/Applications/Editor.app/Contents/Frameworks/Helper.app/Contents/MacOS/helper"),
+            Some(PathBuf::from("/Applications/Editor.app"))
+        );
+        assert_eq!(
+            outer_app_bundle("/Applications/Terminal.app/Contents/MacOS/Terminal"),
+            Some(PathBuf::from("/Applications/Terminal.app"))
+        );
+        assert_eq!(outer_app_bundle("/usr/bin/zsh"), None);
+        assert_eq!(outer_app_bundle("/Applications/Tool.app"), None);
+        assert_eq!(outer_app_bundle("/tmp/.app/hidden"), Some(PathBuf::from("/tmp/.app")));
+    }
+
+    #[test]
+    fn relayout_metrics_行高夹取与小窗总高() {
+        // HINT_LINE_H=16，TITLE_H=18，PAD=16，ICON=56 → 最小高度 ICON+2*PAD=88
+        let (h1, hh1, ty1) = relayout_metrics(1.0);
+        assert_eq!((h1, hh1), (88.0, 16.0));
+        assert!((ty1 - (88.0 - 25.0 - 18.0)).abs() < 1e-9);
+        // 单行正好 16，ceil 不改变
+        assert_eq!(relayout_metrics(16.0), (h1, hh1, ty1));
+        // 非整数高度向上取整
+        assert_eq!(relayout_metrics(16.2).1, 17.0);
+        // 两行：content=54，总高仍被 88 下限兜底
+        let (h2, hh2, _) = relayout_metrics(32.0);
+        assert_eq!((h2, hh2), (88.0, 32.0));
+        // 超长文本封顶在 HINT_MAX_H=80：content=102，height=max(134,88)=134
+        let (h_max, hh_max, ty_max) = relayout_metrics(1000.0);
+        assert_eq!((h_max, hh_max), (134.0, 80.0));
+        assert!((ty_max - 100.0).abs() < 1e-9);
+        // 非正高度也夹到最小行高
+        assert_eq!(relayout_metrics(-5.0), (h1, hh1, ty1));
+    }
+
+    #[test]
+    fn panel_position_优先下方再上方再覆盖底部() {
+        let visible = Rect { x: 0.0, y: 0.0, w: 1440.0, h: 900.0 };
+        let height = 120.0;
+        // 下方空间充足：水平居中于窗口（100 + (800-540)/2 = 230），y = 100 + 400 + 10 = 510
+        let win = Some(Rect { x: 100.0, y: 100.0, w: 800.0, h: 400.0 });
+        assert_eq!(panel_position_top_left(win, visible, PANEL_W, height), (230.0, 510.0));
+
+        // 下方放不下但上方够：y = above = 700 - 10 - 120 = 570
+        let low_win = Some(Rect { x: 100.0, y: 700.0, w: 800.0, h: 150.0 });
+        assert_eq!(panel_position_top_left(low_win, visible, PANEL_W, height), (230.0, 570.0));
+
+        // 上下都放不下：盖在底部，取屏幕内与窗口底部两种候选的较小 y
+        let tall_win = Some(Rect { x: 100.0, y: 100.0, w: 800.0, h: 700.0 });
+        let (x, y) = panel_position_top_left(tall_win, visible, PANEL_W, height);
+        assert_eq!(x, 230.0);
+        assert_eq!(y, (900.0_f64 - 120.0 - 10.0).min(800.0 - 120.0 - 10.0));
+    }
+
+    #[test]
+    fn panel_position_水平夹取与副屏可见区与兜底位置() {
+        let visible = Rect { x: -1440.0, y: -50.0, w: 1440.0, h: 800.0 };
+        let height = 100.0;
+        // 窗口贴着副屏最左边，水平位置被夹到 visible.x
+        let left_win = Some(Rect { x: -1500.0, y: 50.0, w: 200.0, h: 200.0 });
+        assert_eq!(panel_position_top_left(left_win, visible, PANEL_W, height).0, -1440.0);
+        // 窗口超出副屏右边缘，水平位置被夹到 visible 右边界内
+        let right_win = Some(Rect { x: -10.0, y: 50.0, w: 400.0, h: 200.0 });
+        assert_eq!(panel_position_top_left(right_win, visible, PANEL_W, height).0, -1440.0 + 1440.0 - PANEL_W);
+        // 无窗口时放在可见区底部中间偏上 24 点
+        let (x, y) = panel_position_top_left(None, visible, PANEL_W, height);
+        assert!((x - (-1440.0 + (1440.0 - PANEL_W) / 2.0)).abs() < 1e-9);
+        assert!((y - (-50.0 + 800.0 - height - 24.0)).abs() < 1e-9);
+        // 可见区比小窗窄时也不 panic（clamp 的 min <= max 成立）
+        let narrow = Rect { x: 0.0, y: 0.0, w: 300.0, h: 600.0 };
+        let (nx, _) =
+            panel_position_top_left(Some(Rect { x: -100.0, y: 0.0, w: 50.0, h: 50.0 }), narrow, PANEL_W, height);
+        assert_eq!(nx, 0.0);
+    }
+
+    #[test]
+    fn 系统设置窗口查询_只读且尺寸过滤一致() {
+        if let Some(r) = settings_window() {
+            assert!(r.w >= 300.0 && r.h >= 200.0);
+        }
+    }
 }

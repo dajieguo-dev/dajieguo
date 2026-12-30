@@ -774,3 +774,291 @@ fn menu(state: &mut State, p: &Value) -> Res<String> {
     state.elements.clear();
     Ok(::djg_l10n::t!("在 {} 里执行了菜单「{done}」", app.name; done: done))
 }
+
+#[cfg(test)]
+mod tests {
+    use core_graphics::event::CGEventFlags as F;
+    use serde_json::json;
+
+    use super::*;
+
+    fn ok<T>(r: Result<T, ActionError>) -> T {
+        match r {
+            Ok(v) => v,
+            Err(e) => panic!("期望成功，实际返回 {}: {}", e.code, e.message),
+        }
+    }
+
+    fn err_of<T>(r: Result<T, ActionError>) -> ActionError {
+        match r {
+            Err(e) => e,
+            Ok(_) => panic!("期望失败，实际成功"),
+        }
+    }
+
+    fn app(bundle_id: Option<&str>) -> AppInfo {
+        AppInfo { name: "Demo".into(), bundle_id: bundle_id.map(str::to_string), pid: 1, active: false, hidden: false }
+    }
+
+    fn real_shot() -> (Shot, Display) {
+        let d = crate::display::all().into_iter().next().expect("至少一个显示器");
+        let region = Rect { x: 0.0, y: 0.0, w: d.bounds.w, h: d.bounds.h };
+        let shot = Shot { display_id: d.id, display_bounds: d.bounds, region, out_w: 1000, out_h: 800 };
+        (shot, d)
+    }
+
+    #[test]
+    fn 参数取值_text_trim_number_int() {
+        let p = json!({"s": "  hi  ", "blank": "   ", "n": " 12.5 ", "f": 2.4, "bad": "NaN", "inf": f64::INFINITY, "b": true});
+        assert_eq!(text_of(&p, "s"), Some("  hi  "));
+        assert_eq!(text_of(&p, "missing"), None);
+        assert_eq!(trimmed(&p, "s"), Some("hi"));
+        assert_eq!(trimmed(&p, "blank"), None);
+        assert_eq!(trimmed(&p, "n"), Some("12.5"));
+
+        assert_eq!(number(&p["n"]), Some(12.5));
+        assert_eq!(number(&json!("-3.25")), Some(-3.25));
+        assert_eq!(number(&p["bad"]), None);
+        assert_eq!(number(&p["inf"]), None);
+        assert_eq!(number(&p["b"]), None);
+        assert_eq!(number(&json!(null)), None);
+
+        assert_eq!(int(&p, "f"), Some(2));
+        assert_eq!(int(&json!({"x": 2.6}), "x"), Some(3));
+        assert_eq!(int(&p, "n"), Some(13));
+        assert_eq!(int(&p, "missing"), None);
+    }
+
+    #[test]
+    fn pair_支持三种格式并拒绝非法值() {
+        assert_eq!(ok(pair(&json!({}), "coordinate")), None);
+        assert_eq!(ok(pair(&json!({"coordinate": null}), "coordinate")), None);
+        assert_eq!(ok(pair(&json!({"coordinate": [10, "20.5"]}), "coordinate")), Some((10.0, 20.5)));
+        assert_eq!(ok(pair(&json!({"coordinate": {"x": 1, "y": -2}}), "coordinate")), Some((1.0, -2.0)));
+        assert_eq!(ok(pair(&json!({"coordinate": " 3, 4 "}), "coordinate")), Some((3.0, 4.0)));
+        assert_eq!(ok(pair(&json!({"coordinate": "3  4"}), "coordinate")), Some((3.0, 4.0)));
+
+        for bad_v in [
+            json!([1]),
+            json!([1, 2, 3]),
+            json!({"x": 1}),
+            json!("1,2,3"),
+            json!("1,a"),
+            json!("NaN,2"),
+            json!(5),
+            json!(true),
+        ] {
+            let e = err_of(pair(&json!({"pt": bad_v}), "pt"));
+            assert_eq!(e.code, code::BAD_REQUEST);
+            assert!(e.message.contains("pt"), "错误提示应含参数名：{}", e.message);
+        }
+    }
+
+    #[test]
+    fn quad_四元数组校验() {
+        assert_eq!(ok(quad(&json!({}), "region")), None);
+        assert_eq!(ok(quad(&json!({"region": null}), "region")), None);
+        assert_eq!(ok(quad(&json!({"region": [4, 3, 2, 1]}), "region")), Some([4.0, 3.0, 2.0, 1.0]));
+        assert_eq!(ok(quad(&json!({"region": ["1", "2.5", "3", "4"]}), "region")), Some([1.0, 2.5, 3.0, 4.0]));
+        for bad_v in [json!([1, 2, 3]), json!([1, 2, 3, 4, 5]), json!("1,2,3,4"), json!([1, "x", 3, 4])] {
+            assert_eq!(err_of(quad(&json!({"region": bad_v}), "region")).code, code::BAD_REQUEST);
+        }
+    }
+
+    #[test]
+    fn shot_图像与全局点坐标互换及显示格式() {
+        let (shot, d) = real_shot();
+        // 图像中心 (500, 400) 对应 region 中点
+        let gx = d.bounds.x + shot.region.x + shot.region.w * 0.5;
+        let gy_expected = d.bounds.y + shot.region.y + shot.region.h * 0.5;
+        let (px, py) = shot.to_points(&d, 500.0, 400.0);
+        assert!((px - gx).abs() < 1e-6);
+        assert!((py - gy_expected).abs() < 1e-6);
+        let (ix, iy) = shot.to_image(&d, gx, gy_expected);
+        assert_eq!((ix, iy), (500, 400));
+
+        // 带偏移区域的缩放映射
+        let offset_shot = Shot {
+            display_id: d.id,
+            display_bounds: d.bounds,
+            region: Rect { x: 100.0, y: 50.0, w: 400.0, h: 200.0 },
+            out_w: 200,
+            out_h: 100,
+        };
+        assert_eq!(offset_shot.to_points(&d, 100.0, 50.0), (d.bounds.x + 300.0, d.bounds.y + 150.0));
+        assert_eq!(offset_shot.to_image(&d, d.bounds.x + 300.0, d.bounds.y + 150.0), (100, 50));
+
+        // State::show_point：截图范围内用截图坐标，范围外用屏幕点坐标
+        let mut state = State {
+            shot: Some(Shot { display_id: d.id, display_bounds: d.bounds, region: d.bounds, out_w: 1000, out_h: 1000 }),
+            elements: Vec::new(),
+        };
+        if let Some((shot_ref, d_now)) = state.shot_display() {
+            let gx = d_now.bounds.x + 0.5 * d_now.bounds.w;
+            let gy = d_now.bounds.y + 0.5 * d_now.bounds.h;
+            assert_eq!(shot_ref.to_image(&d_now, gx, gy), (500, 500));
+            assert_eq!(state.show_point(gx, gy), "(500, 500)");
+        }
+        state.shot = None;
+        assert_eq!(state.show_point(123.4, 567.6), ::djg_l10n::t!("屏幕坐标 ({}, {})", 123, 568));
+    }
+
+    #[test]
+    fn observe_模式与纯文本模型回退() {
+        let flags = |p: Value, want_image: bool| {
+            let o = Observe::from(&p, want_image);
+            (o.screenshot, o.snapshot)
+        };
+        assert_eq!(flags(json!({}), true), (true, false));
+        assert_eq!(flags(json!({}), false), (false, true));
+        assert_eq!(flags(json!({"observe": " NONE "}), true), (false, false));
+        assert_eq!(flags(json!({"observe": "SCREENSHOT"}), true), (true, false));
+        assert_eq!(flags(json!({"observe": "snapshot"}), true), (false, true));
+        assert_eq!(flags(json!({"observe": "both"}), true), (true, true));
+        assert_eq!(flags(json!({"observe": "unknown"}), true), (true, false));
+        // want_image=false 时即使指定 screenshot/both 也转成 snapshot
+        assert_eq!(flags(json!({"observe": "screenshot"}), false), (false, true));
+        assert_eq!(flags(json!({"observe": "both"}), false), (false, true));
+        assert_eq!(flags(json!({"observe": "snapshot"}), false), (false, true));
+        assert_eq!(flags(json!({"observe": "none"}), false), (false, false));
+    }
+
+    #[test]
+    fn 隐私应用判定_大小写与未列出应用() {
+        for bid in PRIVATE_APPS {
+            assert!(is_private(&app(Some(&bid.to_uppercase()))), "应识别隐私应用 {bid}");
+            assert!(is_private(&app(Some(bid))));
+        }
+        assert!(!is_private(&app(Some("com.apple.Safari"))));
+        assert!(!is_private(&app(None)));
+        assert!(!is_private(&app(Some("com.1password"))));
+        let note = private_note(&app(Some("com.apple.passwords")));
+        assert!(note.contains("Demo"));
+    }
+
+    #[test]
+    fn 错误码映射_捕获错误转动作错误() {
+        assert_eq!(map_capture(CaptureError::Permission).code, code::NEED_SCREEN_RECORDING);
+        let f = map_capture(CaptureError::Failed("boom".into()));
+        assert_eq!(f.code, code::FAILED);
+        assert!(f.message.contains("boom"));
+        assert_eq!(need_ax().code, code::NEED_ACCESSIBILITY);
+        assert_eq!(bad("b").code, code::BAD_REQUEST);
+        assert_eq!(blocked("x").code, code::BLOCKED);
+    }
+
+    #[test]
+    fn 目标解析_元素编号范围与优先级() {
+        let mut state = State::default();
+        assert!(element_at(&state, 1).is_err());
+        assert_eq!(err_of(element_at(&state, 0)).code, code::BAD_REQUEST);
+        assert_eq!(err_of(element_at(&state, -3)).code, code::BAD_REQUEST);
+
+        // 仅创建指向本进程的 AX 代理对象（不发属性请求、不弹授权框），用于测试编号查表
+        if let Some(el) = crate::ax::Ax::try_application(std::process::id() as i32) {
+            state.elements.push(el);
+            assert_eq!(ok(element_at(&state, 1)).0, 1);
+            assert_eq!(err_of(element_at(&state, 2)).code, code::BAD_REQUEST);
+            // element 参数优先于 coordinate：element 非法时即便 coordinate 合法也报错
+            let e = err_of(target(&state, &json!({"element": 99, "coordinate": [10, 10]}), "coordinate", "element"));
+            assert_eq!(e.code, code::BAD_REQUEST);
+            assert!(e.message.contains("99"));
+        }
+
+        // 有截图时合法截图坐标映射到全局点；越界拒绝
+        let (shot, d) = real_shot();
+        let region = shot.region;
+        state.shot = Some(shot);
+        let t = match ok(target(&state, &json!({"coordinate": [500, 400]}), "coordinate", "element")) {
+            Some(t) => t,
+            None => panic!("期望返回坐标目标"),
+        };
+        assert!(t.element.is_none());
+        let expected_gx = d.bounds.x + region.x + region.w * 0.5;
+        let expected_gy = d.bounds.y + region.y + region.h * 0.5;
+        assert!((t.x - expected_gx).abs() < 1e-6 && (t.y - expected_gy).abs() < 1e-6);
+
+        for coord in [json!([-1, 0]), json!([0, -0.5]), json!([1001, 0]), json!([0, 801])] {
+            let e = err_of(target(&state, &json!({"coordinate": coord}), "coordinate", "element"));
+            assert_eq!(e.code, code::BAD_REQUEST);
+            assert!(e.message.contains("超出截图范围"), "越界提示：{}", e.message);
+        }
+        // 边界上的坐标（0 与 out_w/out_h）按当前规则允许
+        assert!(ok(target(&state, &json!({"coordinate": [0, 0]}), "coordinate", "element")).is_some());
+
+        // 没给 element 也没给 coordinate 时返回 Ok(None)，required_target 转为 BAD_REQUEST
+        assert!(ok(target(&state, &json!({}), "coordinate", "element")).is_none());
+        assert_eq!(err_of(required_target(&state, &json!({}))).code, code::BAD_REQUEST);
+        assert!(required_target(&state, &json!({"coordinate": [1, 2]})).is_ok());
+    }
+
+    #[test]
+    fn 目标解析_无截图时拒绝用坐标() {
+        let state = State::default();
+        let e = err_of(target(&state, &json!({"coordinate": [10, 10]}), "coordinate", "element"));
+        assert_eq!(e.code, code::BAD_REQUEST);
+        assert!(e.message.contains("screenshot"));
+    }
+
+    #[test]
+    fn modifiers_解析与错误码() {
+        assert!(ok(modifiers(&json!({}))).is_empty());
+        assert_eq!(ok(modifiers(&json!({"text": "cmd+shift"}))), F::CGEventFlagCommand | F::CGEventFlagShift);
+        assert_eq!(err_of(modifiers(&json!({"text": "bogus-mod"}))).code, code::BAD_REQUEST);
+    }
+
+    #[test]
+    fn run_与_act_参数错误在动作前返回() {
+        let mut state = State::default();
+        assert_eq!(err_of(run(&mut state, &json!({}))).code, code::BAD_REQUEST);
+        assert_eq!(err_of(run(&mut state, &json!({"action": "   "}))).code, code::BAD_REQUEST);
+        let e = err_of(act(&mut state, "not_a_real_action", &json!({})));
+        assert_eq!(e.code, code::BAD_REQUEST);
+        assert!(e.message.contains("not_a_real_action"));
+        assert!(state.shot.is_none() && state.elements.is_empty());
+    }
+
+    #[test]
+    fn take_screenshot_非法显示器与非法区域在截屏前拒绝() {
+        let mut state = State::default();
+        for idx in [Some(0), Some(999), Some(usize::MAX)] {
+            let e = err_of(take_screenshot(&mut state, idx, None));
+            assert_eq!(e.code, code::BAD_REQUEST);
+        }
+
+        let d = display::all().into_iter().next().unwrap();
+        for region in [
+            [0.0, 0.0, 2.0, 10.0],
+            [0.0, 0.0, 10.0, 2.0],
+            [-1.0, 0.0, 100.0, 100.0],
+            [0.0, -5.0, 100.0, 100.0],
+            [0.0, 0.0, d.bounds.w + 1.0, 100.0],
+            [0.0, 0.0, 100.0, d.bounds.h + 1.0],
+            [0.0, 0.0, f64::NAN, 100.0],
+        ] {
+            let e = err_of(take_screenshot(&mut state, None, Some(region)));
+            assert_eq!(e.code, code::BAD_REQUEST);
+        }
+        assert!(state.shot.is_none(), "参数校验失败绝不应生成截图或修改 State.shot");
+    }
+
+    #[test]
+    fn zoom_非法区域在截屏前拒绝() {
+        let mut state = State::default();
+        assert_eq!(err_of(zoom(&mut state, &json!({}))).code, code::BAD_REQUEST);
+        let e = err_of(zoom(&mut state, &json!({"region": [0, 0, 50, 50]})));
+        assert_eq!(e.code, code::BAD_REQUEST);
+        assert!(e.message.contains("screenshot"));
+
+        let (shot, _) = real_shot();
+        state.shot = Some(shot);
+        assert_eq!(err_of(zoom(&mut state, &json!({"region": [0, 0, 3, 50]}))).code, code::BAD_REQUEST);
+        assert_eq!(err_of(zoom(&mut state, &json!({"region": [0, 0, 50, 3]}))).code, code::BAD_REQUEST);
+        // 写反的坐标先归一化，再检查大小：归一化后只有 2 像素宽仍报太小
+        assert_eq!(err_of(zoom(&mut state, &json!({"region": [10, 10, 8, 40]}))).message, ::djg_l10n::t!("区域太小"));
+        assert!(err_of(zoom(&mut state, &json!({"region": [-1, 0, 50, 50]}))).message.contains("超出截图范围"));
+        assert!(err_of(zoom(&mut state, &json!({"region": [0, 0, 1001, 50]}))).message.contains("超出截图范围"));
+        assert!(err_of(zoom(&mut state, &json!({"region": [0, 0, 50, 801]}))).message.contains("超出截图范围"));
+        assert_eq!(state.shot.as_ref().map(|s| (s.out_w, s.out_h)), Some((1000, 800)), "失败不改变原截图信息");
+    }
+}

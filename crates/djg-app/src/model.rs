@@ -887,14 +887,26 @@ impl Model {
         for event in batch {
             match event {
                 HarnessEvent::Session { session_id, event } => {
-                    let tracker = self.diagnostics.entry(session_id.clone()).or_insert_with(|| {
-                        djg_core::DiagnosticTracker::new(
+                    if matches!(
+                        event.kind,
+                        djg_core::EventKind::UserMessage { injected: false, .. }
+                            | djg_core::EventKind::SleepStarted { .. }
+                    ) && self.diagnostics.get(&session_id).is_none_or(|t| event.seq > t.last_seq())
+                    {
+                        self.diagnostics.insert(
                             session_id.clone(),
-                            event.run_id,
-                            djg_core::DEFAULT_ACTIVITY_CAPACITY,
-                        )
-                    });
-                    tracker.apply_session_event(&session_id, &event);
+                            djg_core::DiagnosticTracker::new(
+                                &session_id,
+                                event.run_id,
+                                djg_core::DEFAULT_ACTIVITY_CAPACITY,
+                            ),
+                        );
+                    }
+                    if let Some(t) = self.diagnostics.get_mut(&session_id)
+                        && event.run_id == t.run_id()
+                    {
+                        t.apply_session_event(&session_id, &event);
+                    }
                     if let Some(view) = self.views.get_mut(&session_id)
                         && event.seq > view.last_seq
                     {
@@ -917,20 +929,12 @@ impl Model {
                             | LiveEvent::ToolProgress { .. }
                             | LiveEvent::Throughput { .. }
                     );
-                    if !is_stream_delta {
-                        let diag_root = match &event {
-                            LiveEvent::ApprovalRequested(r) => r.root_session_id.clone(),
-                            LiveEvent::QuestionRequested(q) => q.root_session_id.clone(),
-                            _ => session_id.clone(),
-                        };
-                        let tracker = self.diagnostics.entry(diag_root.clone()).or_insert_with(|| {
-                            djg_core::DiagnosticTracker::new(
-                                diag_root,
-                                None,
-                                djg_core::DEFAULT_ACTIVITY_CAPACITY,
-                            )
-                        });
-                        tracker.apply_live_event(&session_id, None, &event);
+                    // 仅将带明确运行编号的瞬态活动并入时间线。审批、提问和控制状态直接取宿主快照。
+                    if let LiveEvent::Diagnostic(d) = &event
+                        && let Some(run) = d.run_id()
+                        && let Some(t) = self.diagnostics.get_mut(&session_id)
+                    {
+                        t.apply_live_event(&session_id, Some(run), &event);
                     }
                     // 不可见会话的增量没有对应的卡片。状态、审批、任务等全局变化仍需刷新。
                     if is_stream_delta && !self.views.contains_key(&session_id) {
@@ -1437,11 +1441,7 @@ impl Model {
     }
 
     /// 打开「运行监控」标签。`pin` 为 `Some` 时固定到指定运行；为 `None` 时跟随当前会话。
-    pub fn open_harness_monitor(
-        &mut self,
-        pin: Option<crate::harness_monitor::MonitorPin>,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn open_harness_monitor(&mut self, pin: Option<crate::harness_monitor::MonitorPin>, cx: &mut Context<Self>) {
         self.harness_monitor_pin = pin;
         self.open_page(TabKind::HarnessMonitor, cx);
     }

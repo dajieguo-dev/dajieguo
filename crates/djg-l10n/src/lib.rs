@@ -377,3 +377,140 @@ mod tests {
         assert_eq!(get_in(2, "这条肯定不在表里"), "这条肯定不在表里");
     }
 }
+
+#[cfg(test)]
+mod l10n_edge_tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    #[test]
+    fn 十种语言元数据唯一且代码与标签均可解析() {
+        assert_eq!(LANGUAGES.len(), 10);
+        assert_eq!(LANGUAGES[0].code, "zh-CN");
+        let codes: HashSet<_> = LANGUAGES.iter().map(|l| l.code).collect();
+        let tags: HashSet<_> = LANGUAGES.iter().map(|l| l.tag).collect();
+        let names: HashSet<_> = LANGUAGES.iter().map(|l| l.name).collect();
+        assert_eq!((codes.len(), tags.len(), names.len()), (10, 10, 10));
+        for (ix, lang) in LANGUAGES.iter().enumerate() {
+            assert_eq!(resolve(lang.code), Some(ix), "code {}", lang.code);
+            assert_eq!(resolve(lang.tag), Some(ix), "tag {}", lang.tag);
+        }
+        assert_eq!(AUTO, "auto");
+        assert_eq!(ZH_NAME, "大结果");
+        assert_eq!(EN_NAME, "Dajieguo");
+    }
+
+    #[test]
+    fn 语言标签裁剪大小写与繁简区域规则() {
+        let cases = [
+            ("  EN-US  ", Some(2)),
+            ("ZH", Some(0)),
+            ("zh-Hans-TW", Some(1)),
+            ("zh-hant-HK", Some(1)),
+            ("zh-MO", Some(1)),
+            ("zh-Hant-SG", Some(1)),
+            ("zh-SG", Some(0)),
+            ("zh-Hans", Some(0)),
+            ("pt-AO", Some(8)),
+            ("PT-br", Some(8)),
+            ("ru-RU", Some(9)),
+            ("ko-KR", Some(4)),
+            ("ja-JP", Some(3)),
+            ("", None),
+            ("   ", None),
+            ("auto", None),
+            ("zh_", None),
+            ("unknown-tag", None),
+        ];
+        for (tag, expected) in cases {
+            assert_eq!(resolve(tag), expected, "tag = {tag:?}");
+        }
+    }
+
+    #[test]
+    fn detect与设置解析及已验收语言回退() {
+        assert_eq!(detect_from(Vec::<&str>::new()), 0);
+        assert_eq!(detect_from(["", "xx-YY"]), 2);
+        assert_eq!(detect_from(["", "fr-CA", "en-US"]), 6);
+        assert_eq!(detect_from(["xx", "xx"]), 2);
+
+        assert_eq!(from_setting(Some("fr-CA")), 6);
+        assert_eq!(from_setting(Some("pt")), 8);
+        assert_eq!(from_setting(Some("zh-Hant")), 1);
+        for setting in [None, Some(""), Some(AUTO), Some("unknown"), Some(" auto ")] {
+            let ix = from_setting(setting);
+            assert!(ix < LANGUAGES.len());
+        }
+
+        let released = released_languages();
+        assert_eq!(released, &["zh-CN".to_string(), "en".to_string()]);
+        assert_eq!(released_setting(Some("zh-CN")), 0);
+        assert_eq!(released_setting(Some("en-US")), 2);
+        for setting in [Some("ja"), Some("fr"), None] {
+            let ix = released_setting(setting);
+            assert!(released.iter().any(|code| code == LANGUAGES[ix].code));
+        }
+        if let Some(code) = detected_code() {
+            assert!(resolve(code).is_some());
+        }
+    }
+
+    #[test]
+    fn 嵌入译文查询与跨语言识别() {
+        for ix in 1..LANGUAGES.len() {
+            let map = table(ix).expect("非基准语言表应能解析");
+            assert!(!map.is_empty(), "语言 {ix} 表为空");
+        }
+        assert_eq!(get_in(0, "新会话"), "新会话");
+        assert_eq!(get_in(1, "新会话"), "新工作階段");
+        assert_eq!(get_in(2, "新会话"), "New session");
+        assert_eq!(get_in(3, "新会话"), "新しいワークスペース");
+        assert_eq!(get_in(6, "新会话"), "Nouvelle session");
+        assert_eq!(get_in(99, "不在任何表里的原文"), "不在任何表里的原文");
+
+        assert!(is_translation_of("新会话", "新会话"));
+        assert!(is_translation_of("新会话", "New session"));
+        assert!(is_translation_of("新会话", "Nouvelle session"));
+        assert!(is_translation_of("新会话", "新工作階段"));
+        assert!(!is_translation_of("新会话", "new session"));
+        assert!(!is_translation_of("New session", "新会话"));
+        assert!(is_translation_of("", ""));
+    }
+
+    #[test]
+    fn format混合占位符转义与残缺括号() {
+        let p = ["A".to_string(), "B".to_string(), "C".to_string()];
+        let n = [("name", "N".to_string())];
+        assert_eq!(format("{1} {} {}", &p, &n), "B A B");
+        assert_eq!(format("{0} {name} {} {}", &p, &n), "A N A B");
+        assert_eq!(format("{name}/{name}/{missing}/{-1}/{01}", &p, &n), "N/N/{missing}/{-1}/B");
+        assert_eq!(format("{{}} {{{0}}} {{name}}", &p, &n), "{} {A} {name}");
+        assert_eq!(format("left {", &p, &n), "left {");
+        assert_eq!(format("right }", &p, &n), "right }");
+        assert_eq!(format("}{", &[], &[]), "}{");
+        assert_eq!(format("{{{{}}}}", &[], &[]), "{{}}");
+        assert_eq!(format("{}", &["中".to_string(), "🙂".to_string()], &[]), "中");
+        assert_eq!(format("{} {}", &["中".to_string(), "🙂".to_string()], &[]), "中 🙂");
+    }
+
+    #[test]
+    fn t宏各形态带尾逗号与命名混合参数() {
+        assert_eq!(t!("测试专用不在表里的原文",), "测试专用不在表里的原文");
+        assert_eq!(t!("{}-{}", 1, 2,), "1-2");
+        assert_eq!(t!("{b}-{}", 1; b: "甲",), "甲-1");
+        assert_eq!(t!("{a}-{}-{}", 8, true; a: "首",), "首-8-true");
+    }
+
+    #[test]
+    fn shortcut公开接口遵循平台规则() {
+        static TEXT: &str = "保存（⌘S）或 ⌘⇧Z";
+        if cfg!(target_os = "macos") {
+            assert_eq!(shortcut(TEXT), TEXT);
+        } else {
+            assert_eq!(shortcut(TEXT), "保存（Ctrl+S）或 Ctrl+Shift+Z");
+        }
+        static PLAIN: &str = "不含快捷键";
+        assert_eq!(shortcut(PLAIN), PLAIN);
+    }
+}

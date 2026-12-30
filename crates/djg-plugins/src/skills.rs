@@ -206,7 +206,8 @@ pub(crate) fn split_frontmatter(text: &str) -> (HashMap<String, String>, &str) {
         return (meta, trimmed);
     };
     let head = &rest[..end];
-    let body = rest[end + 4..].trim_start_matches(['\r', '\n', '-']);
+    // 只去掉闭合分隔线后的换行，不能剥掉正文首行的 Markdown 列表符号或水平线
+    let body = rest[end + 4..].trim_start_matches(['\r', '\n']);
 
     let mut key: Option<String> = None;
     for line in head.lines() {

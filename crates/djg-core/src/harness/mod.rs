@@ -47,27 +47,48 @@ pub struct MessageSearchHit {
     pub snippet: String,
 }
 
+fn fold_search_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn search_event_text<'a>(event: &'a SessionEvent, query_lower: &str) -> Option<&'a str> {
+    let q_folded = fold_search_ws(query_lower);
     match &event.kind {
         EventKind::UserMessage { injected: false, parts, .. } => parts.iter().find_map(|part| match part {
-            Part::Text { text } if text.to_lowercase().contains(query_lower) => Some(text.as_str()),
+            Part::Text { text } if fold_search_ws(text).to_lowercase().contains(&q_folded) => Some(text.as_str()),
             _ => None,
         }),
-        EventKind::AssistantMessage { text, .. } if text.to_lowercase().contains(query_lower) => Some(text.as_str()),
+        EventKind::AssistantMessage { text, .. } if fold_search_ws(text).to_lowercase().contains(&q_folded) => {
+            Some(text.as_str())
+        }
         _ => None,
     }
 }
 
 fn extract_search_snippet(text: &str, query_lower: &str) -> String {
-    let folded: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let lower = folded.to_lowercase();
-    let Some(byte_pos) = lower.find(query_lower) else {
+    let folded = fold_search_ws(text);
+    // 小写可能一对多展开（如 İ -> i\u{307}），lower 的字节偏移不等于 folded 的字符下标，显式记录映射避免错位与下溢
+    let mut lower = String::with_capacity(folded.len());
+    let mut char_at_byte = Vec::with_capacity(folded.len() + 1);
+    for (ci, ch) in folded.chars().enumerate() {
+        for lc in ch.to_lowercase() {
+            for _ in 0..lc.len_utf8() {
+                char_at_byte.push(ci);
+            }
+            lower.push(lc);
+        }
+    }
+    let total = folded.chars().count();
+    char_at_byte.push(total);
+    let q_folded = fold_search_ws(query_lower);
+    let q_lower = q_folded.to_lowercase();
+    let Some(byte_pos) = lower.find(&q_lower) else {
         return folded.chars().take(48).collect();
     };
-    let char_pos = lower[..byte_pos].chars().count();
-    let total = folded.chars().count();
-    let start = char_pos.saturating_sub(14);
-    let end = (char_pos + query_lower.chars().count() + 28).min(total);
+    let match_start = char_at_byte[byte_pos];
+    let match_end = char_at_byte[byte_pos + q_lower.len()];
+    let start = match_start.saturating_sub(14);
+    let end = (match_end + 28).min(total).max(start);
     let mut s = String::new();
     if start > 0 {
         s.push('…');
@@ -408,6 +429,17 @@ impl HarnessBuilder {
     pub fn settings(mut self, f: impl Fn() -> RuntimeSettings + Send + Sync + 'static) -> Self {
         self.claim("settings");
         self.settings = Arc::new(f);
+        self
+    }
+
+    /// 在宿主现有设置上收窄步数与并发，不覆盖自定义设置源。
+    pub fn profile_limits(mut self, profile: crate::HarnessProfile) -> Self {
+        let existing = self.settings;
+        self.settings = Arc::new(move || {
+            let mut settings = existing();
+            profile.restrict_settings(&mut settings);
+            settings
+        });
         self
     }
 
@@ -2408,45 +2440,109 @@ impl Harness {
 
     /// 采集指定根会话的只读运行诊断快照（不启动网络记录、审计或额外日志）。
     pub fn run_diagnostics(&self, root_session_id: &str) -> crate::diagnostics::RunDiagnosticSnapshot {
-        let owner = self.run_owner(root_session_id);
-        let snapshot = self.run_snapshot(root_session_id);
-        let status = self.agent_status(root_session_id);
-        let pending = self.pending_interactions(root_session_id);
-        let jobs = self.jobs_of(root_session_id);
-        let (title, project, last_seq, latest, save_failed) = match self.session(root_session_id) {
-            Ok(session) => {
-                let meta = session.meta();
-                let project = meta
-                    .workspace
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .filter(|s| !s.is_empty());
-                let (last_seq, latest) = session.with_events(|events| {
-                    let last_seq = events.last().map_or(0, |e| e.seq);
-                    let latest = events.iter().rev().find_map(|e| match &e.kind {
-                        EventKind::TurnFinished { status, .. } => Some(Some(*status)),
-                        EventKind::UserMessage { injected: false, .. } => Some(None),
-                        _ => None,
-                    });
-                    (last_seq, latest)
-                });
-                (meta.title, project, last_seq, latest, session.save_error().is_some())
-            }
-            Err(_) => (String::new(), None, 0, None, false),
+        self.diagnostics_for_run(root_session_id, None, None)
+    }
+
+    /// 固定历史运行时只读取它自己的事件区间，绝不借用活跃运行的审批、控制或阶段。
+    pub fn diagnostics_for_run(
+        &self,
+        id: &str,
+        pin: Option<uuid::Uuid>,
+        tracker: Option<&crate::DiagnosticTracker>,
+    ) -> crate::RunDiagnosticSnapshot {
+        use crate::diagnostics::{
+            DEFAULT_ACTIVITY_CAPACITY, DiagnosticFacts, DiagnosticTracker, RunDiagnosticSnapshot,
         };
-        crate::diagnostics::RunDiagnosticSnapshot::from_facts(
-            root_session_id.to_owned(),
-            title,
-            project,
-            owner,
-            snapshot.as_ref(),
-            status,
-            &pending,
-            &jobs,
-            latest,
-            last_seq,
-            save_failed,
-        )
+        let active = self.run_snapshot(id);
+        let session = self.session(id).ok();
+        let meta = session.as_ref().map(|s| s.meta());
+        let historical = pin.is_some() && active.as_ref().map(|s| s.run_id) != pin;
+        let snapshot = active.as_ref().filter(|_| !historical);
+        let pending = if historical { Vec::new() } else { self.pending_interactions(id) };
+        let jobs = if historical { Vec::new() } else { self.jobs_of(id) };
+        let owner = if historical { RunOwner::Nobody } else { self.run_owner(id) };
+        let save_failed = session.as_ref().is_some_and(|s| s.save_error().is_some());
+        let status = snapshot.map_or(AgentStatus::Idle, |s| s.status);
+        let render = |events: &[SessionEvent]| {
+            let start_event = |e: &SessionEvent| {
+                matches!(e.kind, EventKind::UserMessage { injected: false, .. } | EventKind::SleepStarted { .. })
+            };
+            let target = pin
+                .or_else(|| snapshot.map(|s| s.run_id))
+                .or_else(|| events.iter().rev().find(|e| start_event(e)).and_then(|e| e.run_id));
+            // 兼容旧日志：只有起止事件带运行编号，中间记录由持久化边界限定。
+            let start = events.iter().rposition(|e| e.run_id == target && start_event(e));
+            let range = if let Some(start) = start {
+                let tail = &events[start..];
+                let end = tail.iter().skip(1).position(|e| {
+                    start_event(e) || matches!(e.kind, EventKind::TurnFinished { .. } | EventKind::SleepFinished { .. })
+                });
+                let len = end.map_or(tail.len(), |i| i + 1 + usize::from(!start_event(&tail[i + 1])));
+                &tail[..len]
+            } else {
+                &[]
+            };
+            let last_seq = range.last().map_or(0, |e| e.seq);
+            let latest = range.last().map(|e| match &e.kind {
+                EventKind::TurnFinished { status, .. } => Some(*status),
+                EventKind::SleepFinished { outcome, .. } => {
+                    Some(if matches!(outcome, crate::sleep::SleepOutcome::Cancelled) {
+                        crate::schedule::RunStatus::Interrupted
+                    } else {
+                        crate::schedule::RunStatus::Done
+                    })
+                }
+                _ => None,
+            });
+            let mut snap = RunDiagnosticSnapshot::from_facts(DiagnosticFacts {
+                root_session_id: id.into(),
+                session_title: meta.as_ref().map(|m| m.title.clone()).unwrap_or_default(),
+                project: meta.as_ref().and_then(|m| m.workspace.file_name()).map(|n| n.to_string_lossy().into_owned()),
+                owner,
+                snapshot,
+                status,
+                pending: &pending,
+                jobs: &jobs,
+                latest,
+                last_seq,
+                save_failed,
+            });
+            snap.run_id = target;
+            snap.started_at_ms = range.first().map(|e| e.ts.timestamp_millis());
+            snap.last_progress_at_ms = range.last().map(|e| e.ts.timestamp_millis());
+            let mut history;
+            let t = if let Some(t) = tracker.filter(|t| {
+                t.root_session_id() == id && t.run_id() == target && t.last_seq() >= last_seq && !t.needs_resnapshot()
+            }) {
+                t
+            } else {
+                history = DiagnosticTracker::new(id, target, DEFAULT_ACTIVITY_CAPACITY);
+                history.seed_from_history(id, range);
+                history.attach_snapshot(&snap);
+                &history
+            };
+            snap.step_index = t.step_index();
+            snap.dropped_activities = t.dropped_activities();
+            snap.anomalies = t.anomalies();
+            if snapshot.is_some() {
+                snap.last_progress_at_ms = snap.last_progress_at_ms.max(t.last_progress_at_ms());
+                snap.throughput_tps = t.throughput_tps();
+                snap.step_tokens = t.step_tokens();
+            }
+            snap.activities = t.activities().cloned().collect();
+            if !snap.source.is_live() {
+                for a in &mut snap.activities {
+                    if matches!(a.state, crate::ActivityState::Running | crate::ActivityState::Waiting) {
+                        a.state = crate::ActivityState::Unknown;
+                    }
+                }
+            }
+            snap
+        };
+        match session.as_ref() {
+            Some(s) => s.with_events(render),
+            None => render(&[]),
+        }
     }
 
     /// 对一次运行下指令，只影响 `target` 指定的那一次。返回结果和被清掉的排队消息（供界面写回草稿）。

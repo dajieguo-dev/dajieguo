@@ -1,6 +1,6 @@
 //! Agent：一个会话对应一个 Agent，负责 turn/step 循环。
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use futures::StreamExt;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::compaction;
@@ -197,6 +197,8 @@ struct TurnStart {
 
 struct Control {
     inbox: VecDeque<Entry>,
+    // 仅在本进程有效，按消息编号关联，排队重排不改变接收方。
+    starts: HashMap<u64, oneshot::Sender<RunTarget>>,
     writer: Option<crate::store::WriterGuard>,
     paused: bool,
     run_id: Option<uuid::Uuid>,
@@ -225,8 +227,9 @@ impl Control {
         self.inbox.iter().filter_map(Entry::to_queued_message).collect()
     }
 
-    fn push(&mut self, msg: Inbound, model: Option<ModelRef>, urgent: bool) {
+    fn push(&mut self, msg: Inbound, model: Option<ModelRef>, urgent: bool) -> u64 {
         let entry = Entry { id: uuid::Uuid::new_v4().as_u128() as u64, msg, model, urgent };
+        let id = entry.id;
         if urgent {
             // 排到最前面，但在已经等着的打断消息后面：连着打断两次，还是先发的先处理
             let at = self.inbox.iter().take_while(|e| e.urgent).count();
@@ -234,6 +237,7 @@ impl Control {
         } else {
             self.inbox.push_back(entry);
         }
+        id
     }
 }
 
@@ -391,6 +395,7 @@ struct TurnState {
     driver: Option<driver::DriverRun>,
     definitions: Vec<Arc<crate::ToolDescriptor>>,
     steps: u32,
+    max_parallel_tools: usize,
     history_floor: u64,
     workflow: Option<Box<dyn crate::plugin::WorkflowTurn>>,
     last_failure: Option<String>,
@@ -439,7 +444,7 @@ impl Agent {
         Agent(Arc::new(AgentInner {
             harness,
             session,
-            control: Mutex::new(Control { inbox, writer: None, paused, run_id: None }),
+            control: Mutex::new(Control { inbox, starts: HashMap::new(), writer: None, paused, run_id: None }),
             status_tx,
             run_control: watch::channel(RunControl::Running).0,
             turn_cancel: Mutex::new(CancellationToken::new()),
@@ -525,6 +530,7 @@ impl Agent {
         users.retain(|m| m.id != id);
         self.0.session.save_queue(users)?;
         if let Some(entry) = c.inbox.remove(ix) {
+            c.starts.remove(&entry.id);
             if c.inbox.is_empty() {
                 c.paused = false;
             }
@@ -596,21 +602,65 @@ impl Agent {
     }
 
     fn deliver(&self, msg: Inbound, model: Option<ModelRef>, interrupt: bool) -> crate::Result<bool> {
+        self.deliver_tracked(msg, model, interrupt, None)
+    }
+
+    /// 订阅这条消息实际出队时的运行目标。排队项被移除时，接收端关闭。
+    pub fn submit_user(&self, parts: Vec<Part>) -> crate::Result<oneshot::Receiver<RunTarget>> {
+        let (tx, rx) = oneshot::channel();
+        let model = self.resolve_model(&self.0.session.meta());
+        self.deliver_tracked(Inbound::User(parts), model, false, Some(tx))?;
+        Ok(rx)
+    }
+
+    /// 需要立即取得运行编号的客户端不隐式排队。检查与启动在同一临界区完成。
+    pub fn try_start_user(&self, parts: Vec<Part>) -> crate::Result<Option<RunTarget>> {
+        let model = self.resolve_model(&self.0.session.meta());
+        let mut c = self.0.control.lock();
+        if c.writer.is_some() || !c.inbox.is_empty() {
+            return Ok(None);
+        }
+        let writer = self.0.session.claim_writer()?;
+        self.launch(&mut c, writer, Inbound::User(parts), model, None);
+        Ok(Some(self.started_target(&c)))
+    }
+
+    fn started_target(&self, c: &Control) -> RunTarget {
+        RunTarget {
+            root_session_id: self.0.session.id.clone(),
+            run_id: c.run_id.expect("turn already started"),
+            expected_revision: self.0.revision.load(Ordering::SeqCst),
+        }
+    }
+
+    fn deliver_tracked(
+        &self,
+        msg: Inbound,
+        model: Option<ModelRef>,
+        interrupt: bool,
+        started: Option<oneshot::Sender<RunTarget>>,
+    ) -> crate::Result<bool> {
         let mut c = self.0.control.lock();
         let writer = self.0.session.claim_writer()?;
         if c.writer.is_none() {
             self.launch(&mut c, writer, msg, model, None);
+            if let Some(tx) = started {
+                let _ = tx.send(self.started_target(&c));
+            }
             return Ok(false);
         }
         let user = matches!(msg, Inbound::User(_) | Inbound::Sleep(_));
         if c.paused && user {
             return Err(crate::Error::msg(::djg_l10n::t!("请先恢复排队任务。")));
         }
-        c.push(msg, model, interrupt);
+        let id = c.push(msg, model, interrupt);
         if user && let Err(e) = self.0.session.save_queue(c.users()) {
             let ix = if interrupt { c.inbox.iter().take_while(|e| e.urgent).count() - 1 } else { c.inbox.len() - 1 };
             c.inbox.remove(ix);
             return Err(e);
+        }
+        if let Some(tx) = started {
+            c.starts.insert(id, tx);
         }
         if interrupt {
             self.0.turn_cancel.lock().cancel();
@@ -666,6 +716,11 @@ impl Agent {
                 None
             }
         };
+        if let Some(id) = id
+            && let Some(tx) = control.starts.remove(&id)
+        {
+            let _ = tx.send(self.started_target(control));
+        }
         let cancel = self.new_turn_token();
         let skip = self.new_sleep_skip_token();
         let workflow = if sleep.is_none() && compact.is_none() {
@@ -781,6 +836,7 @@ impl Agent {
                         return (ControlResult::ReadOnly, Vec::new());
                     }
                     control.inbox.clear();
+                    control.starts.clear();
                     control.paused = false;
                 } else {
                     control.paused = !control.inbox.is_empty();
@@ -853,6 +909,7 @@ impl Agent {
             return Vec::new();
         }
         c.inbox.clear();
+        c.starts.clear();
         c.paused = false;
         dropped
     }
@@ -979,7 +1036,10 @@ impl Agent {
             }
         };
         let elapsed_secs = (chrono::Utc::now() - active.started_at).num_seconds().max(0) as u64;
-        self.0.session.append(EventKind::SleepFinished { sleep_id: active.sleep_id, outcome, elapsed_secs });
+        self.0.session.append_for_run(
+            EventKind::SleepFinished { sleep_id: active.sleep_id, outcome, elapsed_secs },
+            self.run_id(),
+        );
     }
 
     fn append_inbound(&self, msg: Inbound) {
@@ -1115,7 +1175,7 @@ impl Agent {
             return;
         }
 
-        let settings = self.0.harness.settings();
+        let settings = self.0.harness.settings_for(&self.0.session.meta());
         // 子任务的角色可以把单轮步数上限设得比全局的更小，不能更大
         let max_steps = self
             .0
@@ -1126,6 +1186,7 @@ impl Agent {
             .map_or(settings.max_steps, |steps| steps.min(settings.max_steps));
         let mut ts = TurnState {
             driver: self.0.harness.agent_driver().map(|_| self.start_driver(turn_model.as_ref())),
+            max_parallel_tools: settings.max_parallel_tools.max(1),
             history_floor: self.0.session.with_active_events(|events| events.first().map_or(0, |e| e.seq)),
             workflow,
             ..TurnState::default()
@@ -1872,11 +1933,7 @@ impl Agent {
                             attempt,
                             delay_ms,
                         }));
-                        self.live(LiveEvent::Retrying {
-                            attempt,
-                            delay_ms,
-                            message: err.to_string(),
-                        });
+                        self.live(LiveEvent::Retrying { attempt, delay_ms, message: err.to_string() });
                         tokio::select! {
                             _ = cancel.cancelled() => return StepOutcome::Interrupted,
                             _ = tokio::time::sleep(delay) => {}
@@ -1907,16 +1964,19 @@ impl Agent {
         for call in &mut recorded_calls {
             concealed |= crate::memory::omit_memory_argument(call);
         }
-        session.append(EventKind::AssistantMessage {
-            text: text.clone(),
-            reasoning: (!concealed && !reasoning.is_empty()).then(|| reasoning.clone()),
-            tool_calls: recorded_calls,
-            usage,
-            finish,
-            model: Some(model.clone()),
-            provider_data: if concealed { None } else { provider_data },
-            timing,
-        });
+        session.append_for_run(
+            EventKind::AssistantMessage {
+                text: text.clone(),
+                reasoning: (!concealed && !reasoning.is_empty()).then(|| reasoning.clone()),
+                tool_calls: recorded_calls,
+                usage,
+                finish,
+                model: Some(model.clone()),
+                provider_data: if concealed { None } else { provider_data },
+                timing,
+            },
+            self.run_id(),
+        );
 
         // 模型给出的调用尚未审批。完整驱动只能整体接受或拒绝，实际参数由宿主持有。
         if let Some(driver) = &mut ts.driver
@@ -2314,16 +2374,19 @@ impl Agent {
             return;
         }
         let timing = acc.meter.finish(acc.usage.as_ref(), !acc.reasoning.is_empty());
-        self.0.session.append(EventKind::AssistantMessage {
-            text: acc.text,
-            reasoning: (!acc.reasoning.is_empty()).then_some(acc.reasoning),
-            tool_calls: Vec::new(),
-            usage: acc.usage,
-            finish: FinishReason::Interrupted,
-            model: Some(model.clone()),
-            provider_data: None,
-            timing,
-        });
+        self.0.session.append_for_run(
+            EventKind::AssistantMessage {
+                text: acc.text,
+                reasoning: (!acc.reasoning.is_empty()).then_some(acc.reasoning),
+                tool_calls: Vec::new(),
+                usage: acc.usage,
+                finish: FinishReason::Interrupted,
+                model: Some(model.clone()),
+                provider_data: None,
+                timing,
+            },
+            self.run_id(),
+        );
     }
 
     // ---- 工具执行 ----
@@ -2333,22 +2396,25 @@ impl Agent {
         let images = self.save_images(&call.id, out.images);
         self.0
             .session
-            .append_async(EventKind::ToolResult {
-                call_id: call.id.clone(),
-                name: call.name.clone(),
-                content,
-                is_error: out.is_error,
-                status: Some(if !out.is_error {
-                    RunStatus::Done
-                } else if cancel.is_cancelled() {
-                    RunStatus::Interrupted
-                } else {
-                    RunStatus::Failed
-                }),
-                display: out.display,
-                duration_ms: started.elapsed().as_millis() as u64,
-                images,
-            })
+            .append_async_for_run(
+                self.run_id(),
+                EventKind::ToolResult {
+                    call_id: call.id.clone(),
+                    name: call.name.clone(),
+                    content,
+                    is_error: out.is_error,
+                    status: Some(if !out.is_error {
+                        RunStatus::Done
+                    } else if cancel.is_cancelled() {
+                        RunStatus::Interrupted
+                    } else {
+                        RunStatus::Failed
+                    }),
+                    display: out.display,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    images,
+                },
+            )
             .await;
     }
 

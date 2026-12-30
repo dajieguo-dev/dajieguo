@@ -167,11 +167,13 @@ impl McpServer {
     /// 「会运行什么、连到哪里」的指纹（SHA-256）：程序、参数、环境变量的名字和明文值、地址、令牌的键。
     /// 确认绑定的是它；服务的名字、开放的项目、工具规则、超时、预算不在里面。
     pub fn fingerprint(&self) -> String {
+        // IndexMap 保序，转 BTreeMap 保证 env 键序变化不影响「会运行什么」的指纹
+        let env_sorted: std::collections::BTreeMap<_, _> = self.env.iter().collect();
         let identity = serde_json::json!([
             self.transport,
             self.command,
             self.args,
-            self.env,
+            env_sorted,
             self.env_passthrough,
             self.secret_env,
             self.url,

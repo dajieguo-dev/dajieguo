@@ -70,16 +70,19 @@ impl Agent {
     }
 
     fn driver_message(&self, text: String, calls: Vec<ToolCall>) {
-        self.0.session.append(EventKind::AssistantMessage {
-            text,
-            reasoning: None,
-            finish: if calls.is_empty() { FinishReason::Stop } else { FinishReason::ToolCalls },
-            tool_calls: calls,
-            usage: None,
-            model: None,
-            provider_data: None,
-            timing: None,
-        });
+        self.0.session.append_for_run(
+            EventKind::AssistantMessage {
+                text,
+                reasoning: None,
+                finish: if calls.is_empty() { FinishReason::Stop } else { FinishReason::ToolCalls },
+                tool_calls: calls,
+                usage: None,
+                model: None,
+                provider_data: None,
+                timing: None,
+            },
+            self.run_id(),
+        );
     }
 
     fn driver_error(&self, message: impl Into<String>) -> StepOutcome {

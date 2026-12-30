@@ -54,7 +54,8 @@ export class UserSync {
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
-    const body = request.method === "GET" ? {} : ((await request.json().catch(() => ({}))) as Record<string, unknown>);
+    const rawBody: unknown = request.method === "GET" ? {} : await request.json().catch(() => ({}));
+    const body = (rawBody && typeof rawBody === "object" && !Array.isArray(rawBody) ? rawBody : {}) as Record<string, unknown>;
 
     if (url.pathname === "/pull" && request.method === "POST") {
       const rawCursor = Number(body.cursor ?? 0);

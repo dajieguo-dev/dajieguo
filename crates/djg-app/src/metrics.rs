@@ -889,3 +889,90 @@ fn context_panel(f: &Facts, model: &Entity<Model>, cx: &App) -> Div {
         .child(footnote(&notes, cx))
         .child(h_flex().gap_2().child(compact).child(manage))
 }
+
+#[cfg(test)]
+mod metrics_extra_tests {
+    use std::collections::HashSet;
+
+    use chrono::Utc;
+    use djg_core::Usage;
+    use djg_core::transcript::StepStat;
+
+    use super::{MAX_POINTS, Metric, axis_tokens, nice_ceil, rate, recent_steps};
+
+    fn step(seq: u64, input: Option<u64>) -> StepStat {
+        StepStat {
+            seq,
+            ts: Utc::now(),
+            turn: ((seq - 1) / 4 + 1) as u32,
+            usage: input.map(|input| Usage { input_tokens: input, output_tokens: 3, ..Usage::default() }),
+            timing: None,
+            tool_calls: 0,
+            finish: Default::default(),
+        }
+    }
+
+    #[test]
+    fn rate_formats_precision_by_magnitude() {
+        assert_eq!(rate(0.0), "0.0");
+        assert_eq!(rate(7.25), "7.2");
+        assert_eq!(rate(99.94), "99.9");
+        assert_eq!(rate(100.0), "100");
+        assert_eq!(rate(1234.56), "1235");
+    }
+
+    #[test]
+    fn nice_ceil_picks_readable_steps_across_magnitudes() {
+        for (input, expected) in [
+            (-3.0, 1.0),
+            (0.0, 1.0),
+            (1.0, 1.0),
+            (1.01, 2.0),
+            (2.5, 2.5),
+            (2.500_1, 5.0),
+            (5.1, 10.0),
+            (12.0, 20.0),
+            (0.25, 0.25),
+            (0.26, 0.5),
+            (999.0, 1000.0),
+        ] {
+            let got = nice_ceil(input);
+            assert!((got - expected).abs() < 1e-9, "nice_ceil({input}) = {got}, expected {expected}");
+        }
+    }
+
+    #[test]
+    fn axis_tokens_rounds_and_clamps_negative_values() {
+        assert_eq!(axis_tokens(-10.0), crate::kit::tokens(0));
+        assert_eq!(axis_tokens(0.4), crate::kit::tokens(0));
+        assert_eq!(axis_tokens(12_500.4), crate::kit::tokens(12_500));
+        assert_eq!(axis_tokens(12_500.6), crate::kit::tokens(12_501));
+    }
+
+    #[test]
+    fn recent_steps_keeps_step_numbers_and_caps_value_count() {
+        let steps: Vec<_> = (1..=60).map(|i| step(i, Some(i * 10))).collect();
+        let picked = recent_steps(&steps, |s| s.context());
+        assert_eq!(picked.len(), MAX_POINTS);
+        assert_eq!(picked.first().map(|(n, _, v)| (*n, *v)), Some((13, 133)));
+        assert_eq!(picked.last().map(|(n, _, v)| (*n, *v)), Some((60, 603)));
+        assert_eq!(picked[0].1.seq, 13);
+
+        let sparse: Vec<_> = (1..=60).map(|i| step(i, (i % 2 == 1).then_some(i))).collect();
+        let picked = recent_steps(&sparse, |s| s.context());
+        assert_eq!(picked.len(), 30);
+        assert!(picked.iter().all(|(n, _, _)| n % 2 == 1));
+        assert_eq!(recent_steps(&[], |s| s.context()).len(), 0);
+    }
+
+    #[test]
+    fn metric_metadata_keys_are_unique_and_widths_match_layout() {
+        let keys: HashSet<_> = Metric::ALL.iter().map(|m| m.key()).collect();
+        assert_eq!(keys.len(), Metric::ALL.len());
+        assert_eq!(Metric::ALL.len(), 5);
+        for metric in Metric::ALL {
+            assert_eq!(metric.width(), if metric == Metric::Steps { 440.0 } else { 400.0 });
+            assert!(!metric.title().is_empty());
+        }
+    }
+}

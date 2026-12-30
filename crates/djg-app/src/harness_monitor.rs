@@ -13,6 +13,7 @@ use djg_core::runstate::Overlay;
 use djg_plugins::billing::{RequestRow, format_units, request_state_label};
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::scroll::ScrollableElement as _;
+use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::kit::{self, hint, note, tag};
@@ -60,15 +61,6 @@ impl ActivityFilter {
     }
 }
 
-/// 暂停跟随时保存的视图快照：只冻结界面，引擎与 `Model::diagnostics` 继续采集。
-#[derive(Clone, Debug)]
-struct FrozenView {
-    snap: RunDiagnosticSnapshot,
-    activities: Vec<MonitorActivity>,
-    dropped: u64,
-    captured_total: usize,
-}
-
 /// 监控面板视图。
 pub struct HarnessMonitor {
     model: Entity<Model>,
@@ -76,9 +68,10 @@ pub struct HarnessMonitor {
     /// 办公模式下默认折叠技术详情，可手动展开。
     show_technical: bool,
     /// 暂停跟随：有值时界面显示冻结快照，并提示新增条数。
-    frozen: Option<FrozenView>,
+    frozen: Option<Arc<RunDiagnosticSnapshot>>,
+    tick_pending: bool,
     /// 诊断摘要预览文本（确认后才复制到剪贴板，取消不改剪贴板）。
-    summary_preview: Option<String>,
+    summary_preview: Option<(String, Option<Uuid>, String)>,
     /// 最近一次控制操作或复制的结果提示。
     notice: Option<String>,
     /// 账本请求对照缓存（按需后台读取 `run_requests`）。
@@ -99,6 +92,7 @@ impl HarnessMonitor {
             filter: ActivityFilter::All,
             show_technical: false,
             frozen: None,
+            tick_pending: false,
             summary_preview: None,
             notice: None,
             ledger_run_id: None,
@@ -146,37 +140,12 @@ impl HarnessMonitor {
     }
 
     /// 读取当前目标的实时诊断快照与已采集活动列表。
-    fn live_state(&self, m: &Model) -> Option<(RunDiagnosticSnapshot, Vec<MonitorActivity>, u64, bool)> {
+    fn live_state(&self, m: &Model) -> Option<Arc<RunDiagnosticSnapshot>> {
         let (Some(root_id), pinned_run, _) = self.target(m) else {
             return None;
         };
-        let mut snap = m.core.harness.run_diagnostics(&root_id);
-        // 固定到某次历史运行时，如果当前活跃运行不是那一次，标明「仅历史 / 只读」。
-        if let Some(target_run) = pinned_run
-            && snap.run_id != Some(target_run)
-        {
-            snap.run_id = Some(target_run);
-            if snap.source.is_live() {
-                snap.source = DataSource::HistoryOnly;
-            }
-        }
-        let (activities, dropped, needs_resnap) = m.diagnostics.get(&root_id).map_or_else(
-            || (Vec::new(), 0, false),
-            |t| {
-                let items: Vec<MonitorActivity> = t
-                    .activities()
-                    .rev()
-                    .filter(|a| match (pinned_run, a.run_id) {
-                        (Some(target), Some(ev)) => target == ev,
-                        _ => true,
-                    })
-                    .take(200)
-                    .cloned()
-                    .collect();
-                (items, t.dropped_activities(), t.needs_resnapshot())
-            },
-        );
-        Some((snap, activities, dropped, needs_resnap))
+        let snap = m.core.harness.diagnostics_for_run(&root_id, pinned_run, m.diagnostics.get(&root_id));
+        Some(Arc::new(snap))
     }
 }
 
@@ -250,13 +219,6 @@ fn short_id(id: &str) -> String {
     id.chars().take(6).collect()
 }
 
-fn short_run_id(run_id: Option<Uuid>) -> String {
-    match run_id {
-        Some(id) => id.simple().to_string().chars().take(4).collect(),
-        None => "—".into(),
-    }
-}
-
 fn age_text(ts_ms: Option<i64>) -> String {
     let Some(ts) = ts_ms else {
         return ::djg_l10n::t!("未知").to_owned();
@@ -272,11 +234,7 @@ impl Render for HarnessMonitor {
         let is_work = m.is_work_mode();
         let (_, _, pinned) = self.target(m);
         let live = self.live_state(m);
-        let live_total = live.as_ref().map_or(0, |(_, items, dropped, _)| items.len() + (*dropped as usize));
-        let Some((snap, activities, dropped, needs_resnap)) = (match &self.frozen {
-            Some(f) => Some((f.snap.clone(), f.activities.clone(), f.dropped, false)),
-            None => live.clone(),
-        }) else {
+        let Some(snap) = self.frozen.clone().or_else(|| live.clone()) else {
             return v_flex()
                 .size_full()
                 .p_4()
@@ -291,7 +249,31 @@ impl Render for HarnessMonitor {
                 .child(hint(::djg_l10n::t!("打开一个对话或从任务中心进入，即可查看运行状态与等待原因。"), cx))
                 .into_any_element();
         };
-        let frozen_new_count = self.frozen.as_ref().map(|f| live_total.saturating_sub(f.captured_total)).unwrap_or(0);
+        // 只在可见的实时视图安排一次重绘。若关闭面板，后续不会再由 render 续订。
+        if snap.source.is_live() && self.frozen.is_none() && !self.tick_pending {
+            self.tick_pending = true;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.tick_pending = false;
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        let dropped = snap.dropped_activities;
+        let count = |s: &RunDiagnosticSnapshot| s.activities.len() + s.dropped_activities as usize;
+        let frozen_new_count = live
+            .as_ref()
+            .filter(|s| s.run_id == snap.run_id && s.root_session_id == snap.root_session_id)
+            .map_or(0, |s| count(s).saturating_sub(count(&snap)));
+        if self
+            .summary_preview
+            .as_ref()
+            .is_some_and(|(root, run, _)| *root != snap.root_session_id || *run != snap.run_id)
+        {
+            self.summary_preview = None;
+        }
 
         let header_title = match &snap.project {
             Some(project) if !snap.session_title.is_empty() => format!("{project} / {}", snap.session_title),
@@ -323,8 +305,7 @@ impl Render for HarnessMonitor {
         let freeze_button = {
             let this = cx.entity();
             let is_frozen = self.frozen.is_some();
-            let freeze_payload =
-                live.map(|(s, a, d, _)| FrozenView { snap: s, activities: a, dropped: d, captured_total: live_total });
+            let freeze_payload = live;
             Button::new("hm-toggle-freeze")
                 .xsmall()
                 .ghost()
@@ -360,7 +341,7 @@ impl Render for HarnessMonitor {
                     .child(note(
                         ::djg_l10n::t!(
                             "运行 {id} · 更新于 {age}";
-                            id: short_run_id(snap.run_id),
+                            id: snap.run_short_id().unwrap_or_else(|| "—".to_owned()),
                             age: age_text(Some(snap.updated_at_ms))
                         ),
                         cx,
@@ -413,7 +394,7 @@ impl Render for HarnessMonitor {
             .when(matches!(snap.source, DataSource::NotCaptured), |el| {
                 el.child(hint(::djg_l10n::t!("当前运行尚无诊断记录。"), cx))
             })
-            .when(matches!(snap.source, DataSource::Gap { .. }) || needs_resnap, |el| {
+            .when(matches!(snap.source, DataSource::Gap { .. }) || dropped > 0, |el| {
                 el.child(hint(::djg_l10n::t!("部分增量信号已超出缓冲上限，请核对快照。"), cx))
             });
 
@@ -515,8 +496,6 @@ impl Render for HarnessMonitor {
             };
             let preview_btn = {
                 let this = cx.entity();
-                let model = self.model.clone();
-                let root = snap.root_session_id.clone();
                 let snap_for_summary = snap.clone();
                 Button::new("hm-summary-preview")
                     .xsmall()
@@ -524,15 +503,10 @@ impl Render for HarnessMonitor {
                     .icon(IconName::Copy)
                     .label(::djg_l10n::t!("复制诊断摘要"))
                     .on_click(move |_, _, cx| {
-                        let m = model.read(cx);
-                        let text = match m.diagnostics.get(&root) {
-                            Some(t) => t.build_redacted_summary(Some(&snap_for_summary)).to_json_pretty(),
-                            None => djg_core::DiagnosticTracker::new(&root, snap_for_summary.run_id, 1)
-                                .build_redacted_summary(Some(&snap_for_summary))
-                                .to_json_pretty(),
-                        };
+                        let text = snap_for_summary.redacted_summary().to_json_pretty();
                         this.update(cx, |v, cx| {
-                            v.summary_preview = Some(text);
+                            v.summary_preview =
+                                Some((snap_for_summary.root_session_id.clone(), snap_for_summary.run_id, text));
                             cx.notify();
                         });
                     })
@@ -553,13 +527,14 @@ impl Render for HarnessMonitor {
                 .child(preview_btn)
         };
 
-        let preview_panel = self.summary_preview.clone().map(|text| {
+        let preview_panel = self.summary_preview.clone().map(|(_, _, text)| {
             let this_copy = cx.entity();
             let this_cancel = cx.entity();
             let copy_text = text.clone();
             let export_text = text.clone();
             let export_dir = self.model.read(cx).workspace.clone();
-            let export_name = format!("dajieguo-diagnostic-{}.json", short_run_id(snap.run_id));
+            let export_name =
+                format!("dajieguo-diagnostic-{}.json", snap.run_short_id().unwrap_or_else(|| "—".to_owned()));
             v_flex()
                 .w_full()
                 .p_3()
@@ -850,7 +825,8 @@ impl Render for HarnessMonitor {
                 })
         });
 
-        let filtered: Vec<&MonitorActivity> = activities.iter().filter(|a| self.filter.matches(a)).collect();
+        let filtered: Vec<&MonitorActivity> =
+            snap.activities.iter().rev().filter(|a| self.filter.matches(a)).take(200).collect();
         let filter_buttons = ActivityFilter::ALL.iter().copied().map(|f| {
             let this = cx.entity();
             let active = self.filter == f;

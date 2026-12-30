@@ -6,19 +6,21 @@ use std::process::Command;
 fn 离线演示不启动正式内核并同步清理() {
     let root = std::env::temp_dir().join(format!("djg-cli-demo-{}", std::process::id()));
     fs::create_dir(&root).unwrap();
-    let result = Command::new(env!("CARGO_BIN_EXE_djg"))
-        .env("DAJIEGUO_HOME", root.join("unused"))
-        .env("TMPDIR", &root)
-        .env("TMP", &root)
-        .env("TEMP", &root)
-        .current_dir(&root)
-        .arg("demo")
-        .output()
-        .unwrap();
-    assert!(result.status.success(), "{:?}", result);
-    let text = String::from_utf8(result.stdout).unwrap();
-    assert!(text.contains("1/3") && text.contains("2/3") && text.contains("3/3"));
-    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    for args in [&["demo"][..], &["demo", "--auto"]] {
+        let result = Command::new(env!("CARGO_BIN_EXE_djg"))
+            .env("DAJIEGUO_HOME", root.join("unused"))
+            .env("TMPDIR", &root)
+            .env("TMP", &root)
+            .env("TEMP", &root)
+            .current_dir(&root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{:?}", result);
+        let text = String::from_utf8(result.stdout).unwrap();
+        assert!(text.contains("1/3") && text.contains("2/3") && text.contains("3/3"));
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    }
     fs::remove_dir(root).unwrap();
 }
 

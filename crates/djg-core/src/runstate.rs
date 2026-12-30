@@ -258,7 +258,7 @@ impl RunDigest {
 
 /// 把一个会话里属于 `run_id` 的事件折成摘要。事件按序号排好；别的运行的事件一律不碰。
 ///
-/// 会话日志里只有一次运行的开头（用户消息）和结局（`TurnFinished`）带运行编号，中间的回复、调用、结果都没有：
+/// 旧会话日志里只有一次运行的开头（用户消息）和结局（`TurnFinished`）带运行编号，中间的回复、调用、结果都没有：
 /// 按序号往下走，开头之后、结局（或下一次运行的开头）之前没有编号的事件，都归这一次运行。
 pub fn digest(run_id: Uuid, events: &[SessionEvent]) -> RunDigest {
     fold(Some(run_id), events)

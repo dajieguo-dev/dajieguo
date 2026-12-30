@@ -186,6 +186,9 @@ fn dir_size(dir: &Path) -> u64 {
 pub fn clean(sessions_dir: &Path, family: &[String], kinds: &[Kind]) -> io::Result<u64> {
     let mut freed = 0;
     for id in family {
+        if id.is_empty() || id == "." || id == ".." || id.chars().any(|c| matches!(c, '/' | '\\' | '\0')) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid session id: {id:?}")));
+        }
         let artifacts = sessions_dir.join(format!("{id}.artifacts"));
         let entries = match std::fs::read_dir(&artifacts) {
             Ok(entries) => entries,

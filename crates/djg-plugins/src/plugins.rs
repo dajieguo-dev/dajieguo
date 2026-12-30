@@ -110,3 +110,52 @@ pub fn default_plugins() -> AppPlugins {
     }));
     set
 }
+
+/// 只读审查驱动。工具只接受模型提议的原批次，仍经宿主过滤和审批。
+struct Reviewer;
+
+#[async_trait::async_trait]
+impl djg_core::AgentDriver for Reviewer {
+    fn id(&self) -> &str {
+        "reviewer"
+    }
+
+    async fn advance(
+        &self,
+        req: djg_core::protocol::DriverRequest,
+    ) -> std::result::Result<djg_core::protocol::Transition, djg_core::protocol::DriverError> {
+        use djg_core::protocol::{DriverError, DriverEvent, FinishReason, HostAction, Transition};
+        let action = match req.event {
+            DriverEvent::Started { .. } | DriverEvent::Continue { .. } | DriverEvent::Tools { .. } => {
+                HostAction::RequestModel { model: None, instruction: None }
+            }
+            DriverEvent::Model { calls, .. } if !calls.is_empty() => HostAction::ExecutePending,
+            DriverEvent::Model { finish: FinishReason::Stop, .. } => HostAction::Finish { text: None },
+            DriverEvent::Model { finish: FinishReason::Length, .. } => HostAction::Fail {
+                message: ::djg_l10n::t!("模型输出达到长度上限，内容被截断。可以回复「继续」让它接着写。").into(),
+            },
+            _ => return Err(DriverError::InvalidState),
+        };
+        Ok(Transition { state: serde_json::Value::Null, action })
+    }
+}
+
+/// 运行前一次性选择内置驱动，热更新宿主设置时仍然应用本次的上限。
+pub fn configure_profile(plugins: &mut AppPlugins, profile: djg_core::HarnessProfile) -> Result<()> {
+    profile.validate(&["default", "reviewer"]).map_err(|e| Error::msg(::djg_l10n::t!("配置文件有错误：{e}"; e:e)))?;
+    let profile = if profile.driver.as_deref() == Some("reviewer") {
+        plugins.add(AppPlugin::new("driver.reviewer", |b, _| Ok(b.agent_driver(Arc::new(Reviewer)))))?;
+        profile.intersect(&djg_core::HarnessProfile::builtin_reviewer())
+    } else {
+        profile
+    };
+    plugins.add(
+        crate::permission::ToolRules {
+            only: profile.allow_tools.clone(),
+            deny: profile.deny_tools.clone(),
+            confirm: profile.confirm_tools.clone(),
+        }
+        .plugin(),
+    )?;
+    plugins.add(AppPlugin::new("profile.limits", move |b, _| Ok(b.profile_limits(profile))).requires(&["settings"]))
+}

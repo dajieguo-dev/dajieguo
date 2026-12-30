@@ -16,6 +16,7 @@ publish = false
 djg-protocol = { path = "crates/djg-protocol" }
 djg-l10n = { path = "crates/djg-l10n" }
 djg-core = { path = "crates/djg-core" }
+djg-sdk = { path = "crates/djg-sdk" }
 djg-plugins = { path = "crates/djg-plugins" }
 djg-computer = { path = "crates/djg-computer", default-features = false }
 

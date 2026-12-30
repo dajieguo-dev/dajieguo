@@ -78,3 +78,43 @@ pub fn run(action: Option<Command>) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(&items)?);
     Ok(())
 }
+
+#[cfg(test)]
+mod plugins_command_clap_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct PluginsCli {
+        #[command(subcommand)]
+        action: Option<Command>,
+    }
+
+    #[test]
+    fn 社区插件子命令参数解析与必填校验() {
+        assert!(PluginsCli::try_parse_from(["djg"]).unwrap().action.is_none());
+        assert!(matches!(PluginsCli::try_parse_from(["djg", "list"]).unwrap().action, Some(Command::List)));
+        assert!(matches!(PluginsCli::try_parse_from(["djg", "refresh"]).unwrap().action, Some(Command::Refresh)));
+        assert!(matches!(PluginsCli::try_parse_from(["djg", "default"]).unwrap().action, Some(Command::Default)));
+
+        match PluginsCli::try_parse_from(["djg", "enable", "pkg-a"]).unwrap().action {
+            Some(Command::Enable { id, upstream }) => {
+                assert_eq!(id, "pkg-a");
+                assert_eq!(upstream, None);
+            }
+            _ => panic!("解析结果应为 Enable pkg-a"),
+        }
+        match PluginsCli::try_parse_from(["djg", "enable", "pkg-a", "--upstream", "v1.2.3"]).unwrap().action {
+            Some(Command::Enable { id, upstream }) => {
+                assert_eq!(id, "pkg-a");
+                assert_eq!(upstream.as_deref(), Some("v1.2.3"));
+            }
+            _ => panic!("解析结果应为带 upstream 的 Enable pkg-a"),
+        }
+
+        for name in ["disable", "update", "rollback", "remove"] {
+            assert!(PluginsCli::try_parse_from(["djg", name]).is_err(), "{name} 缺少 id 应报错");
+        }
+        assert!(PluginsCli::try_parse_from(["djg", "enable", "pkg-a", "--unknown"]).is_err());
+    }
+}

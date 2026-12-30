@@ -116,11 +116,12 @@ pub fn decimals(currency: &str) -> u32 {
 /// 按币种精度四舍五入后的文字，不带币种符号。只在汇总之后调用。
 pub fn format_units(units: i128, currency: &str) -> String {
     let places = decimals(currency);
-    let step = UNITS / 10i128.pow(places);
+    let scale = 10u128.pow(places);
+    let step = (UNITS as u128) / scale;
     let negative = units < 0;
-    let scaled = (units.unsigned_abs() as i128).saturating_add(step / 2) / step;
-    let whole = scaled / 10i128.pow(places);
-    let fraction = scaled % 10i128.pow(places);
+    let scaled = units.unsigned_abs().saturating_add(step / 2) / step;
+    let whole = scaled / scale;
+    let fraction = scaled % scale;
     let sign = if negative && scaled != 0 { "-" } else { "" };
     if places == 0 {
         format!("{sign}{whole}")
@@ -132,9 +133,9 @@ pub fn format_units(units: i128, currency: &str) -> String {
 /// 无损的十进制文字（最多 12 位小数，去掉多余的末尾零，至少保留两位），用于对账导出。
 pub fn format_exact(units: i128) -> String {
     let negative = units < 0;
-    let n = units.unsigned_abs() as i128;
-    let whole = n / UNITS;
-    let fraction = n % UNITS;
+    let n = units.unsigned_abs();
+    let whole = n / (UNITS as u128);
+    let fraction = n % (UNITS as u128);
     let mut text = format!("{fraction:012}");
     while text.len() > 2 && text.ends_with('0') {
         text.pop();

@@ -24,6 +24,53 @@ use crate::theme::Tone;
 
 const LOAD_LIMIT: usize = 500;
 
+fn network_entry_matches(e: &NetworkEntry, source: Option<NetworkSource>, status: StatusFilter, query: &str) -> bool {
+    if let Some(src) = source
+        && e.source != src
+    {
+        return false;
+    }
+    match status {
+        StatusFilter::All => {}
+        StatusFilter::Ok => {
+            if e.error.is_some() || e.status.is_some_and(|s| s >= 400) {
+                return false;
+            }
+        }
+        StatusFilter::Error => {
+            if e.error.is_none() && e.status.is_none_or(|s| s < 400) {
+                return false;
+            }
+        }
+    }
+    query.is_empty()
+        || e.url.to_lowercase().contains(query)
+        || e.method.to_lowercase().contains(query)
+        || e.label.to_lowercase().contains(query)
+        || e.request_body.to_lowercase().contains(query)
+        || e.response_body.to_lowercase().contains(query)
+        || e.error.as_deref().is_some_and(|s| s.to_lowercase().contains(query))
+}
+
+fn audit_entry_matches(e: &AuditEntry, kind: Option<AuditKind>, status: StatusFilter, query: &str) -> bool {
+    if let Some(kind) = kind
+        && e.kind != kind
+    {
+        return false;
+    }
+    match status {
+        StatusFilter::All => {}
+        StatusFilter::Ok if e.is_error => return false,
+        StatusFilter::Error if !e.is_error => return false,
+        _ => {}
+    }
+    query.is_empty()
+        || e.target.to_lowercase().contains(query)
+        || e.summary.to_lowercase().contains(query)
+        || e.detail.to_lowercase().contains(query)
+        || e.session_id.as_deref().is_some_and(|s| s.to_lowercase().contains(query))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MonitorTab {
     Network,
@@ -282,35 +329,7 @@ impl NetworkMonitor {
         let query = self.search_input.read(cx).value().trim().to_lowercase();
         self.entries
             .iter()
-            .filter(|e| {
-                if let Some(src) = self.source_filter
-                    && e.source != src
-                {
-                    return false;
-                }
-                match self.status_filter {
-                    StatusFilter::All => {}
-                    StatusFilter::Ok => {
-                        if e.error.is_some() || e.status.is_some_and(|s| s >= 400) {
-                            return false;
-                        }
-                    }
-                    StatusFilter::Error => {
-                        if e.error.is_none() && e.status.is_none_or(|s| s < 400) {
-                            return false;
-                        }
-                    }
-                }
-                if query.is_empty() {
-                    return true;
-                }
-                e.url.to_lowercase().contains(&query)
-                    || e.method.to_lowercase().contains(&query)
-                    || e.label.to_lowercase().contains(&query)
-                    || e.request_body.to_lowercase().contains(&query)
-                    || e.response_body.to_lowercase().contains(&query)
-                    || e.error.as_deref().is_some_and(|s| s.to_lowercase().contains(&query))
-            })
+            .filter(|e| network_entry_matches(e, self.source_filter, self.status_filter, &query))
             .collect()
     }
 
@@ -318,26 +337,7 @@ impl NetworkMonitor {
         let query = self.audit_search_input.read(cx).value().trim().to_lowercase();
         self.audit_entries
             .iter()
-            .filter(|e| {
-                if let Some(kind) = self.audit_kind_filter
-                    && e.kind != kind
-                {
-                    return false;
-                }
-                match self.audit_status_filter {
-                    StatusFilter::All => {}
-                    StatusFilter::Ok if e.is_error => return false,
-                    StatusFilter::Error if !e.is_error => return false,
-                    _ => {}
-                }
-                if query.is_empty() {
-                    return true;
-                }
-                e.target.to_lowercase().contains(&query)
-                    || e.summary.to_lowercase().contains(&query)
-                    || e.detail.to_lowercase().contains(&query)
-                    || e.session_id.as_deref().is_some_and(|s| s.to_lowercase().contains(&query))
-            })
+            .filter(|e| audit_entry_matches(e, self.audit_kind_filter, self.audit_status_filter, &query))
             .collect()
     }
 
@@ -1749,4 +1749,112 @@ fn format_time(ms: i64) -> String {
         .single()
         .map(|dt| dt.format("%m-%d %H:%M:%S").to_string())
         .unwrap_or_else(|| "—".to_string())
+}
+
+#[cfg(test)]
+mod network_monitor_extra_tests {
+    use chrono::TimeZone as _;
+    use djg_plugins::auditlog::{AuditEntry, AuditKind};
+    use djg_plugins::netlog::{NetworkEntry, NetworkSource, format_json_if_valid, mask_sensitive_headers};
+
+    use super::{StatusFilter, audit_entry_matches, format_headers, format_time, network_entry_matches};
+
+    #[test]
+    fn network_status_filter_treats_http_400_and_errors_consistently() {
+        let ok_200 = NetworkEntry { status: Some(200), ..Default::default() };
+        let ok_399 = NetworkEntry { status: Some(399), ..Default::default() };
+        let err_400 = NetworkEntry { status: Some(400), ..Default::default() };
+        let http_500 = NetworkEntry { status: Some(500), ..Default::default() };
+        let transport_err = NetworkEntry { status: None, error: Some("timeout".into()), ..Default::default() };
+        let no_response = NetworkEntry::default();
+
+        for ok in [&ok_200, &ok_399, &no_response] {
+            assert!(network_entry_matches(ok, None, StatusFilter::Ok, ""));
+            assert!(!network_entry_matches(ok, None, StatusFilter::Error, ""));
+        }
+        for bad in [&err_400, &http_500, &transport_err] {
+            assert!(!network_entry_matches(bad, None, StatusFilter::Ok, ""));
+            assert!(network_entry_matches(bad, None, StatusFilter::Error, ""));
+        }
+    }
+
+    #[test]
+    fn network_filter_combines_source_and_case_insensitive_fields() {
+        let entry = NetworkEntry {
+            source: NetworkSource::Mcp,
+            label: "SearchTool".into(),
+            method: "POST".into(),
+            url: "https://api.example.com/v1/search".into(),
+            request_body: "{\"query\":\"Rust\"}".into(),
+            response_body: "Result-Body".into(),
+            status: Some(200),
+            ..Default::default()
+        };
+        assert!(network_entry_matches(&entry, Some(NetworkSource::Mcp), StatusFilter::All, "searchtool"));
+        assert!(network_entry_matches(&entry, None, StatusFilter::All, "post"));
+        assert!(network_entry_matches(&entry, None, StatusFilter::All, "rust"));
+        assert!(network_entry_matches(&entry, None, StatusFilter::All, "result-body"));
+        assert!(network_entry_matches(&entry, None, StatusFilter::All, "  api.example.com ".trim()));
+        assert!(!network_entry_matches(&entry, Some(NetworkSource::Llm), StatusFilter::All, "searchtool"));
+        assert!(!network_entry_matches(&entry, None, StatusFilter::All, "missing-keyword"));
+
+        let err = NetworkEntry { error: Some("Certificate Expired".into()), ..Default::default() };
+        assert!(network_entry_matches(&err, None, StatusFilter::All, "expired"));
+    }
+
+    #[test]
+    fn audit_filter_matches_kind_error_flag_and_supported_text_fields() {
+        let entry = AuditEntry {
+            kind: AuditKind::ToolCall,
+            target: "Bash".into(),
+            summary: "Cargo Test".into(),
+            detail: "running unit tests".into(),
+            session_id: Some("Session-ABC".into()),
+            is_error: true,
+            ..Default::default()
+        };
+        assert!(audit_entry_matches(&entry, Some(AuditKind::ToolCall), StatusFilter::Error, "bash"));
+        assert!(audit_entry_matches(&entry, None, StatusFilter::All, "cargo"));
+        assert!(audit_entry_matches(&entry, None, StatusFilter::All, "unit"));
+        assert!(audit_entry_matches(&entry, None, StatusFilter::All, "session-abc"));
+        assert!(!audit_entry_matches(&entry, Some(AuditKind::Config), StatusFilter::Error, ""));
+        assert!(!audit_entry_matches(&entry, None, StatusFilter::Ok, ""));
+
+        let ok = AuditEntry { is_error: false, ..Default::default() };
+        assert!(audit_entry_matches(&ok, None, StatusFilter::Ok, ""));
+        assert!(!audit_entry_matches(&ok, None, StatusFilter::Error, ""));
+    }
+
+    #[test]
+    fn header_and_time_formatting_are_deterministic_and_safe_at_bounds() {
+        assert_eq!(format_headers(&[]), "");
+        let headers = vec![
+            ("Content-Type".to_string(), "application/json".to_string()),
+            ("X-Trace".to_string(), "a:b".to_string()),
+        ];
+        assert_eq!(format_headers(&headers), "Content-Type: application/json\nX-Trace: a:b");
+
+        let dt = chrono::Local.timestamp_millis_opt(0).single().unwrap();
+        assert_eq!(format_time(0), dt.format("%m-%d %H:%M:%S").to_string());
+        assert_eq!(format_time(i64::MAX), "—");
+    }
+
+    #[test]
+    fn sensitive_header_masking_and_json_pretty_printing_preserve_safe_content() {
+        let headers = vec![
+            ("Authorization".to_string(), "bearer secret-token".to_string()),
+            ("X-Api-Key".to_string(), "raw-secret".to_string()),
+            ("Content-Type".to_string(), "application/json".to_string()),
+        ];
+        let masked = mask_sensitive_headers(&headers);
+        assert_eq!(masked[0].1, "Bearer ********");
+        assert_eq!(masked[1].1, "********");
+        assert_eq!(masked[2].1, "application/json");
+        assert_eq!(headers[0].1, "bearer secret-token");
+
+        assert_eq!(format_json_if_valid("{\"b\":2,\"a\":[1]}"), "{\n  \"b\": 2,\n  \"a\": [\n    1\n  ]\n}");
+        for raw in ["{broken", "[1,", "plain text", "123"] {
+            assert_eq!(format_json_if_valid(raw), raw);
+        }
+    }
 }

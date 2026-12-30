@@ -1,0 +1,25 @@
+{
+  "initialize": {
+    "method": "initialize",
+    "params": {
+      "protocol_version": { "major": 1, "minor": 0 },
+      "client_name": "fixture-client",
+      "future_optional_field": 1
+    }
+  },
+  "session_summary": {
+    "session_id": "s-1",
+    "title": "Shipping",
+    "last_seq": "9007199254740993",
+    "future_optional_field": "additive"
+  },
+  "run_finished": {
+    "event": "run_finished",
+    "session_id": "s-1",
+    "run_id": "r-1",
+    "status": "done",
+    "finish_reason": "stop",
+    "text": "ok",
+    "future_optional_field": []
+  }
+}

@@ -367,6 +367,13 @@ impl Bus {
         self.subscribe_inner(true)
     }
 
+    /// 当前仍存活的订阅者数量（顺带清理已释放的弱引用）。
+    pub fn subscriber_count(&self) -> usize {
+        let mut subs = self.inner.subs.lock();
+        subs.retain(|w| w.strong_count() > 0);
+        subs.len()
+    }
+
     fn subscribe_inner(&self, skip_high_freq: bool) -> BusReceiver {
         let (wake_tx, wake_rx) = async_channel::bounded(1);
         let sub =

@@ -634,3 +634,214 @@ pub fn focused_is_secure(app: &AppInfo) -> bool {
     root.set_timeout(1.0);
     root.element("AXFocusedUIElement").is_some_and(|f| f.subrole() == "AXSecureTextField")
 }
+
+#[cfg(test)]
+mod tests {
+    use core_foundation::data::CFData;
+
+    use super::*;
+
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {
+        fn AXValueCreate(value_type: u32, value_ptr: *const c_void) -> CFTypeRef;
+    }
+
+    fn ax_value(type_id: u32, ptr: *const c_void) -> CFType {
+        // SAFETY: ptr 指向与 type_id 对应的结构体，AXValueCreate 复制其内容并返回 +1 引用。
+        let raw = unsafe { AXValueCreate(type_id, ptr) };
+        assert!(!raw.is_null());
+        // SAFETY: 上面非空且为 Create 规则返回值。
+        unsafe { CFType::wrap_under_create_rule(raw) }
+    }
+
+    fn info(role: &str) -> Info {
+        Info {
+            role: role.into(),
+            subrole: String::new(),
+            label: String::new(),
+            value: None,
+            enabled: true,
+            focused: false,
+            selected: false,
+            expanded: None,
+            zero_size: false,
+        }
+    }
+
+    fn walker() -> Walker {
+        Walker {
+            out: String::new(),
+            elements: Vec::new(),
+            max: 10,
+            deadline: Instant::now() + Duration::from_secs(10),
+            cut: false,
+        }
+    }
+
+    #[test]
+    fn clip_换行替换与按字符截断() {
+        assert_eq!(clip("hello", 5), "hello");
+        assert_eq!(clip("abcdef", 3), "abc…");
+        assert_eq!(clip("你好世界", 2), "你好…");
+        assert_eq!(clip("a\nb\rc\r\nd", 20), "a⏎b⏎c⏎⏎d");
+        assert_eq!(clip("abc", 0), "…");
+        assert_eq!(clip("", 5), "");
+    }
+
+    #[test]
+    fn normalize_title_省略号句号与大小写() {
+        assert_eq!(normalize_title("  Save As…  "), "save as");
+        assert_eq!(normalize_title("Export..."), "export");
+        assert_eq!(normalize_title("Export…"), "export");
+        assert_eq!(normalize_title("..."), "");
+        assert_eq!(normalize_title(""), "");
+        assert_eq!(normalize_title("v1.2"), "v1.2");
+        assert_eq!(normalize_title("另存为…"), "另存为");
+    }
+
+    #[test]
+    fn value_text_字符串数字布尔与其他类型() {
+        assert_eq!(value_text(&CFString::new("abc").as_CFType()).as_deref(), Some("abc"));
+        assert_eq!(value_text(&CFString::new("").as_CFType()).as_deref(), Some(""));
+        assert_eq!(value_text(&CFNumber::from(-42i64).as_CFType()).as_deref(), Some("-42"));
+        assert_eq!(value_text(&CFBoolean::true_value().as_CFType()).as_deref(), Some("true"));
+        assert_eq!(value_text(&CFBoolean::false_value().as_CFType()).as_deref(), Some("false"));
+        let frac = value_text(&CFNumber::from(0.75f64).as_CFType());
+        assert_eq!(frac.as_deref(), Some("0.75"));
+        assert_eq!(value_text(&CFData::from_buffer(b"raw").as_CFType()), None);
+    }
+
+    #[test]
+    fn rect_from_读取_axvalue_坐标尺寸与类型不匹配() {
+        let pos = CGPoint::new(12.5, -30.0);
+        let size = CGSize::new(200.0, 88.0);
+        let p = ax_value(sys::AX_VALUE_CGPOINT, (&raw const pos).cast());
+        let s = ax_value(sys::AX_VALUE_CGSIZE, (&raw const size).cast());
+        assert_eq!(rect_from(&p, &s), Some(Rect { x: 12.5, y: -30.0, w: 200.0, h: 88.0 }));
+
+        // 类型互换或传非 AXValue 都返回 None
+        assert_eq!(rect_from(&s, &p), None);
+        assert_eq!(rect_from(&CFString::new("pos").as_CFType(), &s), None);
+        assert_eq!(rect_from(&p, &CFNumber::from(3i32).as_CFType()), None);
+    }
+
+    #[test]
+    fn is_ax_error_识别错误占位值() {
+        let code: i32 = -25211;
+        let err_val = ax_value(sys::AX_VALUE_AXERROR, (&raw const code).cast());
+        assert!(is_ax_error(&err_val));
+        assert!(!is_ax_error(&CFNumber::from(-25211i32).as_CFType()));
+        assert!(!is_ax_error(&CFString::new("err").as_CFType()));
+    }
+
+    #[test]
+    fn role_name_特殊映射与回退() {
+        assert_eq!(role_name("AXTextField", "AXSearchField", ""), "search field");
+        assert_eq!(role_name("AXTextField", "AXSecureTextField", ""), "secure text field");
+        assert_eq!(role_name("AXCheckBox", "AXSwitch", ""), "switch");
+        assert_eq!(role_name("AXCheckBox", "AXToggle", ""), "switch");
+        assert_eq!(role_name("AXRadioButton", "", "AXTabGroup"), "tab");
+        assert_eq!(role_name("AXRadioButton", "", "AXGroup"), "radio button");
+        assert_eq!(role_name("AXButton", "AXCloseButton", ""), "close button");
+        assert_eq!(role_name("AXButton", "AXUnknownSubrole", ""), "button");
+        assert_eq!(role_name("AXStaticText", "", ""), "text");
+        assert_eq!(role_name("AXScrollArea", "", ""), "scroll area");
+        assert_eq!(role_name("AXCustomThing", "", ""), "customthing");
+        assert_eq!(role_name("AX", "", ""), "");
+        assert_eq!(role_name("", "", ""), "");
+    }
+
+    #[test]
+    fn should_print_过滤装饰零尺寸与重复文本() {
+        let w = walker();
+        assert!(!w.should_print(&info(""), ""));
+        assert!(!w.should_print(&info("AXScrollBar"), ""));
+        assert!(!w.should_print(&info("AXHandle"), ""));
+
+        let mut tiny = info("AXButton");
+        tiny.zero_size = true;
+        assert!(!w.should_print(&tiny, ""));
+        let mut tiny_menu = info("AXMenuItem");
+        tiny_menu.zero_size = true;
+        assert!(w.should_print(&tiny_menu, ""));
+        assert!(w.should_print(&info("AXWindow"), ""));
+
+        let mut txt = info("AXStaticText");
+        txt.label = "Hello".into();
+        assert!(w.should_print(&txt, ""));
+        assert!(!w.should_print(&txt, "Hello"));
+        txt.label = "   ".into();
+        assert!(!w.should_print(&txt, ""));
+        // 有非空 value 时优先看 value
+        txt.label = "Label".into();
+        txt.value = Some("Value".into());
+        assert!(w.should_print(&txt, "Label"));
+
+        let mut group = info("AXGroup");
+        assert!(!w.should_print(&group, ""));
+        group.label = "工具栏".into();
+        assert!(w.should_print(&group, ""));
+
+        let mut img = info("AXImage");
+        img.label = "图标".into();
+        assert!(w.should_print(&img, ""));
+        assert!(!w.should_print(&img, "图标"));
+    }
+
+    #[test]
+    fn should_descend_密码框菜单折叠与跳过项() {
+        let w = walker();
+        assert!(w.should_descend(&info("AXGroup")));
+        assert!(!w.should_descend(&info("AXSplitter")));
+        assert!(!w.should_descend(&info("AXMenuBarItem")));
+        assert!(!w.should_descend(&info("AXMenuItem")));
+
+        let mut open_menu = info("AXMenuItem");
+        open_menu.selected = true;
+        assert!(w.should_descend(&open_menu));
+
+        let mut secure = info("AXTextField");
+        secure.subrole = "AXSecureTextField".into();
+        assert!(!w.should_descend(&secure));
+    }
+
+    #[test]
+    fn describe_格式标签值与状态标志() {
+        let mut i = info("AXButton");
+        i.label = "Save".into();
+        assert_eq!(describe(3, &i, ""), "[3] button \"Save\"");
+
+        let mut cb = info("AXCheckBox");
+        cb.value = Some("1".into());
+        assert_eq!(describe(1, &cb, ""), "[1] checkbox (checked)");
+        cb.value = Some("0".into());
+        assert_eq!(describe(2, &cb, ""), "[2] checkbox (unchecked)");
+        cb.value = Some("2".into());
+        assert_eq!(describe(3, &cb, ""), "[3] checkbox (mixed)");
+
+        // value 与 label 相同或为空时不重复输出
+        let mut dup = info("AXTextField");
+        dup.label = "abc".into();
+        dup.value = Some("abc".into());
+        assert_eq!(describe(4, &dup, ""), "[4] text field \"abc\"");
+
+        let mut flags = info("AXSwitch");
+        flags.label = "开关".into();
+        flags.enabled = false;
+        flags.focused = true;
+        flags.selected = true;
+        flags.expanded = Some(false);
+        assert_eq!(describe(5, &flags, ""), "[5] switch \"开关\" (disabled, focused, selected, collapsed)");
+        flags.expanded = Some(true);
+        assert_eq!(describe(6, &flags, ""), "[6] switch \"开关\" (disabled, focused, selected, expanded)");
+
+        let mut long_label = info("AXButton");
+        long_label.label = "a".repeat(90);
+        let line = describe(7, &long_label, "");
+        assert!(line.contains(&format!("\"{}…\"", "a".repeat(80))));
+        let mut long_val = info("AXTextArea");
+        long_val.value = Some("b".repeat(120));
+        let vline = describe(8, &long_val, "");
+        assert!(vline.contains(&format!("value=\"{}…\"", "b".repeat(100))));
+    }
+}

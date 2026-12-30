@@ -1466,10 +1466,7 @@ impl TaskCenter {
 
         let monitor_btn = row.root.as_ref().map(|root_id| {
             let model = model.clone();
-            let pin = crate::harness_monitor::MonitorPin {
-                root_session_id: root_id.clone(),
-                run_id: row.run_id,
-            };
+            let pin = crate::harness_monitor::MonitorPin { root_session_id: root_id.clone(), run_id: row.run_id };
             Button::new("task-drawer-monitor")
                 .xsmall()
                 .outline()

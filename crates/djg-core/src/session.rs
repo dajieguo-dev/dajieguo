@@ -402,12 +402,22 @@ impl Session {
     /// 异步上下文里的追加：把序列化、文件锁与 fsync 卸载到阻塞线程池，不占用 Tokio 工作线程。
     /// 与同步 `append` 一样保证同一会话内按调用顺序落盘与广播（`meta_save` 串行保护）。
     pub async fn append_async(self: &Arc<Self>, kind: EventKind) -> Arc<SessionEvent> {
+        self.append_async_for_run(None, kind).await
+    }
+
+    pub(crate) async fn append_async_for_run(
+        self: &Arc<Self>,
+        run_id: Option<uuid::Uuid>,
+        kind: EventKind,
+    ) -> Arc<SessionEvent> {
         let this = Arc::clone(self);
         match tokio::runtime::Handle::try_current() {
             Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-                tokio::task::spawn_blocking(move || this.append(kind)).await.expect("session append task")
+                tokio::task::spawn_blocking(move || this.append_for_run(kind, run_id))
+                    .await
+                    .expect("session append task")
             }
-            _ => self.append(kind),
+            _ => self.append_for_run(kind, run_id),
         }
     }
 

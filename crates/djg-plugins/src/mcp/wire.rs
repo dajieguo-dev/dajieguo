@@ -344,7 +344,11 @@ pub fn digest_of(value: &Value) -> String {
 
 /// 摘要的前几位，给界面和审批卡片用。
 pub fn short_digest(digest: &str) -> &str {
-    &digest[..digest.len().min(8)]
+    let mut end = digest.len().min(8);
+    while !digest.is_char_boundary(end) {
+        end -= 1;
+    }
+    &digest[..end]
 }
 
 /// 工具名是不是在规范建议的范围里：1 到 128 个字符，只含字母、数字、`_`、`-`、`.`。

@@ -134,3 +134,69 @@ mod tests {
         assert_eq!(convert("Ctrl+N"), "Ctrl+N");
     }
 }
+
+#[cfg(test)]
+mod shortcut_edge_tests {
+    use std::borrow::Cow;
+
+    use super::*;
+
+    #[test]
+    fn 无修饰键时零拷贝且修饰键独占时仍输出键名前缀() {
+        assert!(matches!(convert("普通文本"), Cow::Borrowed(_)));
+        assert!(matches!(convert(""), Cow::Borrowed(_)));
+        assert_eq!(convert("⌘"), "Ctrl");
+        assert_eq!(convert("⇧⌥"), "Alt+Shift");
+        assert_eq!(convert("⌘⇧"), "Ctrl+Shift");
+        assert_eq!(convert("⇧⌥⌘N"), "Ctrl+Alt+Shift+N");
+        assert_eq!(convert("⌘⌃⌘⇧⇧N"), "Ctrl+Shift+N");
+    }
+
+    #[test]
+    fn 特殊键符号与标点键映射完整() {
+        for (symbol, name) in [
+            ("↵", "Enter"),
+            ("⌫", "Backspace"),
+            ("⌦", "Delete"),
+            ("⎋", "Esc"),
+            ("⇥", "Tab"),
+            ("␣", "Space"),
+            ("←", "←"),
+            ("→", "→"),
+            ("↑", "↑"),
+            ("↓", "↓"),
+            ("`", "`"),
+            ("\\", "\\"),
+            ("'", "'"),
+            ("=", "="),
+            ("-", "-"),
+        ] {
+            assert_eq!(convert(&format!("⌥{symbol}")), format!("Alt+{name}"), "symbol {symbol}");
+        }
+    }
+
+    #[test]
+    fn 连续英文数字作为一个键且非键字符留在后面() {
+        assert_eq!(convert("⌘PageUp"), "Ctrl+PageUp");
+        assert_eq!(convert("⌥F12"), "Alt+F12");
+        assert_eq!(convert("⌘N2"), "Ctrl+N2");
+        assert_eq!(convert("⌘!"), "Ctrl!");
+        assert_eq!(convert("⌘中文"), "Ctrl中文");
+        assert_eq!(convert("按 ⌘C、⌘V 或 ⌥⌘Z。"), "按 Ctrl+C、Ctrl+V 或 Ctrl+Alt+Z。");
+        assert_eq!(convert("⌘N!⌘B"), "Ctrl+N!Ctrl+B");
+        assert!(matches!(convert("⌘N"), Cow::Owned(_)));
+    }
+
+    #[test]
+    fn platform缓存与系统分支一致() {
+        static INPUT: &str = "导出（⌥⌘E）";
+        let out = platform(INPUT);
+        if cfg!(target_os = "macos") {
+            assert_eq!(out, INPUT);
+            assert_eq!(platform("纯文本"), "纯文本");
+        } else {
+            assert_eq!(out, "导出（Ctrl+Alt+E）");
+            assert_eq!(platform(INPUT).as_ptr(), out.as_ptr());
+        }
+    }
+}

@@ -247,3 +247,190 @@ fn dispatch(state: &Mutex<State>, req: &Request) -> Response {
         other => Response::failure(id, code::BAD_REQUEST, ::djg_l10n::t!("不认识的方法「{other}」"; other: other)),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::net::Shutdown;
+    use std::sync::atomic::AtomicU64;
+
+    use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let path = PathBuf::from("/tmp").join(format!(
+                "djg-helper-server-{tag}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn req(id: u64, method_name: &str, params: Value) -> Request {
+        Request { token: "tok".into(), id, method: method_name.into(), params }
+    }
+
+    fn run_handle(input: &[u8], dir: &Path, team: Option<&str>) -> Option<Response> {
+        let (server, mut client) = UnixStream::pair().unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let input = input.to_vec();
+        let writer_client = client.try_clone().unwrap();
+        let writer = std::thread::spawn(move || {
+            let mut w = writer_client;
+            w.write_all(&input).unwrap_or(());
+            let _ = w.shutdown(Shutdown::Write);
+        });
+        let state = Mutex::new(State::default());
+        handle(server, &state, dir, team).expect("handle 正常返回");
+        writer.join().unwrap();
+        let mut line = String::new();
+        let n = BufReader::new(&mut client).read_line(&mut line).unwrap();
+        if n == 0 { None } else { Some(serde_json::from_str(line.trim()).unwrap()) }
+    }
+
+    #[test]
+    fn token_matches_常量时间比对与边界() {
+        let dir = TempDir::new("token");
+        assert!(!token_matches(&dir.0, "abc"));
+        std::fs::write(dir.0.join(TOKEN_FILE), "secret-token\n").unwrap();
+        assert!(token_matches(&dir.0, "secret-token"));
+        assert!(!token_matches(&dir.0, " secret-token "), "给定的 token 不做 trim，必须逐字节一致");
+        assert!(!token_matches(&dir.0, "secret-toke"));
+        assert!(!token_matches(&dir.0, "secret-token2"));
+        assert!(!token_matches(&dir.0, ""));
+
+        std::fs::write(dir.0.join(TOKEN_FILE), "\n").unwrap();
+        assert!(!token_matches(&dir.0, ""), "空令牌永远不匹配");
+        std::fs::write(dir.0.join(TOKEN_FILE), "abc\ndef").unwrap();
+        assert!(!token_matches(&dir.0, "abc"), "内嵌换行不 trim，两端字节不同即不匹配");
+    }
+
+    #[test]
+    fn cleanup_只删_socket_文件且可重复调用() {
+        let dir = TempDir::new("cleanup");
+        let sock = dir.0.join(SOCKET_FILE);
+        std::fs::write(&sock, b"placeholder").unwrap();
+        std::fs::write(dir.0.join(TOKEN_FILE), b"keep-me").unwrap();
+        cleanup(&dir.0);
+        assert!(!sock.exists());
+        assert!(dir.0.join(TOKEN_FILE).exists());
+        cleanup(&dir.0);
+        assert!(!sock.exists());
+    }
+
+    #[test]
+    fn touch_重置空闲秒数() {
+        touch();
+        assert!(idle_secs() <= 1);
+        assert_eq!(active_conns(), 0);
+    }
+
+    #[test]
+    fn reply_输出单行换行结尾的_json() {
+        let (mut a, b) = UnixStream::pair().unwrap();
+        b.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        reply(&mut a, &Response::success(11, json!({"x": "换行\n字符"}))).unwrap();
+        let mut buf = String::new();
+        BufReader::new(b).read_line(&mut buf).unwrap();
+        assert!(buf.ends_with('\n'));
+        assert_eq!(buf.matches('\n').count(), 1, "JSON 字符串内的换行须转义，整体只占一行");
+        let parsed: Response = serde_json::from_str(&buf).unwrap();
+        assert_eq!(parsed.id, 11);
+        assert!(parsed.ok);
+    }
+
+    #[test]
+    fn dispatch_无副作用分支的响应与编号() {
+        let state = Mutex::new(State::default());
+
+        let hello = dispatch(&state, &req(7, method::HELLO, json!({})));
+        assert!(hello.ok && hello.id == 7 && hello.error.is_none());
+        let parsed: Hello = serde_json::from_value(hello.result.unwrap()).unwrap();
+        assert_eq!(parsed.protocol, PROTOCOL_VERSION);
+        assert_eq!(parsed.version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(parsed.pid, std::process::id());
+
+        // dispatch 层的 shutdown 只回成功 JSON，退出进程在 handle 层，直接调 dispatch 安全
+        let shut = dispatch(&state, &req(8, method::SHUTDOWN, json!({})));
+        assert!(shut.ok && shut.id == 8);
+        assert_eq!(shut.result, Some(json!({})));
+        assert_eq!(active_conns(), 0);
+
+        let unknown = dispatch(&state, &req(99, "fly_to_moon", json!(null)));
+        assert!(!unknown.ok && unknown.id == 99);
+        let err = unknown.error.unwrap();
+        assert_eq!(err.code, code::BAD_REQUEST);
+        assert!(err.message.contains("fly_to_moon"));
+
+        // 非法 permission 参数在调用 perms::request 之前就返回 BAD_REQUEST
+        for params in [json!({}), json!({"permission": "nope"}), json!({"permission": 123}), json!(null)] {
+            let bad = dispatch(&state, &req(10, method::REQUEST_PERMISSION, params));
+            assert!(!bad.ok && bad.id == 10);
+            assert_eq!(bad.error.unwrap().code, code::BAD_REQUEST);
+        }
+    }
+
+    #[test]
+    fn handle_eof_与非法_json() {
+        let dir = TempDir::new("handle-basic");
+        // 对端直接关闭写端且无字节：正常返回，无响应
+        assert!(run_handle(b"", &dir.0, None).is_none());
+
+        let bad_json = run_handle(b"this is not json\n", &dir.0, None).unwrap();
+        assert!(!bad_json.ok && bad_json.id == 0);
+        assert_eq!(bad_json.error.unwrap().code, code::BAD_REQUEST);
+
+        // 缺少必填字段（token）同样算请求格式错误，不会进入业务分发
+        let missing_token = run_handle(b"{\"id\":5,\"method\":\"hello\"}\n", &dir.0, None).unwrap();
+        assert!(!missing_token.ok && missing_token.id == 0);
+        assert_eq!(missing_token.error.unwrap().code, code::BAD_REQUEST);
+    }
+
+    #[test]
+    fn handle_令牌错误返回_unauthorized_并保留请求_id() {
+        let dir = TempDir::new("handle-auth");
+        std::fs::write(dir.0.join(TOKEN_FILE), "right-token\n").unwrap();
+        let body = serde_json::to_string(&req(1234, method::SHUTDOWN, json!({}))).unwrap();
+        let line = format!("{body}\n");
+        // 即便 method 是 shutdown，令牌不对也绝不触发退出分支
+        let resp = run_handle(line.as_bytes(), &dir.0, None).unwrap();
+        assert!(!resp.ok && resp.id == 1234);
+        assert_eq!(resp.error.unwrap().code, code::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn handle_超大请求行被拒绝() {
+        let dir = TempDir::new("handle-big");
+        let big = vec![b'a'; (MAX_REQUEST + 64) as usize];
+        let resp = run_handle(&big, &dir.0, None).unwrap();
+        assert!(!resp.ok && resp.id == 0);
+        assert_eq!(resp.error.unwrap().code, code::BAD_REQUEST);
+    }
+
+    #[test]
+    fn handle_签名团队校验失败在读取请求前拒绝() {
+        let dir = TempDir::new("handle-team");
+        // 本测试进程无团队签名（或团队不同），配一个不可能匹配的团队 ID
+        for team in ["AAAAAAAAAA", "BAD\"TEAM"] {
+            let (server, mut client) = UnixStream::pair().unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let state = Mutex::new(State::default());
+            handle(server, &state, &dir.0, Some(team)).unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut client).read_line(&mut line).unwrap();
+            let resp: Response = serde_json::from_str(line.trim()).unwrap();
+            assert!(!resp.ok && resp.id == 0);
+            assert_eq!(resp.error.unwrap().code, code::UNAUTHORIZED);
+        }
+    }
+}

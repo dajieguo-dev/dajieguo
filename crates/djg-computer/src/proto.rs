@@ -141,3 +141,149 @@ pub struct RunResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<ImageData>,
 }
+
+#[cfg(test)]
+mod wire_edge_tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn 常量与路径名保持稳定且互不冲突() {
+        assert_eq!(PROTOCOL_VERSION, 1);
+        assert_eq!(HELPER_APP_NAME, "大结果 Computer.app");
+        assert!(HELPER_APP_NAME.ends_with(".app"));
+        assert_eq!(HELPER_BUNDLE_ID, "com.xwzy.dajieguo.computer");
+        assert_eq!(HELPER_EXECUTABLE, "dajieguo-computer");
+
+        let files = [SOCKET_FILE, TOKEN_FILE, LOCK_FILE, LOG_FILE];
+        assert_eq!(files, ["helper.sock", "token", "helper.lock", "helper.log"]);
+        for name in files {
+            assert!(!name.contains('/') && !name.contains('\\'));
+        }
+        let unique = std::collections::HashSet::from(files);
+        assert_eq!(unique.len(), files.len());
+
+        assert_eq!(
+            [method::HELLO, method::STATUS, method::REQUEST_PERMISSION, method::RUN, method::SHUTDOWN],
+            ["hello", "status", "request_permission", "run", "shutdown"]
+        );
+        assert_eq!(
+            [
+                code::UNAUTHORIZED,
+                code::BAD_REQUEST,
+                code::NEED_SCREEN_RECORDING,
+                code::NEED_ACCESSIBILITY,
+                code::BLOCKED,
+                code::FAILED,
+                code::UNSUPPORTED
+            ],
+            [
+                "unauthorized",
+                "bad_request",
+                "need_screen_recording",
+                "need_accessibility",
+                "blocked",
+                "failed",
+                "unsupported"
+            ]
+        );
+    }
+
+    #[test]
+    fn 请求默认参数与序列化边界() {
+        let req: Request = serde_json::from_value(json!({
+            "token": "abc", "id": u64::MAX, "method": "run", "future": 1
+        }))
+        .unwrap();
+        assert_eq!(req.id, u64::MAX);
+        assert_eq!(req.params, Value::Null);
+        assert_eq!(
+            serde_json::to_value(&req).unwrap(),
+            json!({
+                "token": "abc", "id": u64::MAX, "method": "run", "params": null
+            })
+        );
+
+        let explicit =
+            Request { token: "t".into(), id: 9, method: method::RUN.into(), params: json!({"action": "click"}) };
+        let wire = serde_json::to_value(&explicit).unwrap();
+        assert_eq!(wire["params"], json!({"action": "click"}));
+
+        for bad in [
+            json!({"token": "t", "id": 1}),
+            json!({"token": "t", "id": -1, "method": "run"}),
+            json!({"token": "t", "id": "1", "method": "run"}),
+            json!({"token": "t", "id": u64::MAX.to_string(), "method": "run"}),
+        ] {
+            assert!(serde_json::from_value::<Request>(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn 响应构造器与可选字段省略规则() {
+        let ok = Response::success(7, json!({"text": "完成"}));
+        let ok_wire = serde_json::to_value(&ok).unwrap();
+        assert_eq!(ok_wire, json!({"id": 7, "ok": true, "result": {"text": "完成"}}));
+        let ok_back: Response = serde_json::from_value(ok_wire).unwrap();
+        assert!(ok_back.ok && ok_back.error.is_none());
+        assert_eq!(ok_back.result.unwrap(), json!({"text": "完成"}));
+
+        let failed = Response::failure(u64::MAX, code::BLOCKED, "已锁屏");
+        let failed_wire = serde_json::to_value(&failed).unwrap();
+        assert_eq!(
+            failed_wire,
+            json!({
+                "id": u64::MAX,
+                "ok": false,
+                "error": {"code": "blocked", "message": "已锁屏"}
+            })
+        );
+        let failed_back: Response = serde_json::from_value(failed_wire).unwrap();
+        assert!(!failed_back.ok && failed_back.result.is_none());
+        let err = failed_back.error.unwrap();
+        assert_eq!((err.code.as_str(), err.message.as_str()), ("blocked", "已锁屏"));
+
+        let empty: Response = serde_json::from_value(json!({"id": 1, "ok": false})).unwrap();
+        assert!(empty.result.is_none() && empty.error.is_none());
+        assert!(serde_json::from_value::<Response>(json!({"id": 1})).is_err());
+        assert!(serde_json::from_value::<ErrorBody>(json!({"code": "x"})).is_err());
+    }
+
+    #[test]
+    fn 权限枚举与状态默认值和截图结果() {
+        assert_eq!(serde_json::to_value(Permission::ScreenRecording).unwrap(), json!("screen_recording"));
+        assert_eq!(serde_json::to_value(Permission::Accessibility).unwrap(), json!("accessibility"));
+        assert_eq!(serde_json::from_value::<Permission>(json!("accessibility")).unwrap(), Permission::Accessibility);
+        assert!(serde_json::from_value::<Permission>(json!("full_disk")).is_err());
+        assert_eq!(Permission::ScreenRecording.label(), ::djg_l10n::t!("屏幕录制"));
+        assert_eq!(Permission::Accessibility.label(), ::djg_l10n::t!("辅助功能"));
+
+        let hello = Hello::default();
+        assert_eq!(hello, Hello { protocol: 0, version: String::new(), pid: 0 });
+        let status: Status = serde_json::from_value(json!({
+            "protocol": 1, "version": "0.24.0", "pid": 123, "screen_recording": true,
+            "accessibility": false, "os_version": "15.0"
+        }))
+        .unwrap();
+        assert!(status.displays.is_empty());
+        assert_eq!(status.frontmost_app, None);
+        let status_wire = serde_json::to_value(&status).unwrap();
+        assert_eq!(status_wire["frontmost_app"], Value::Null);
+        let roundtrip: Status = serde_json::from_value(status_wire).unwrap();
+        assert_eq!(roundtrip, status);
+
+        let run = RunResult {
+            text: "ok".into(),
+            image: Some(ImageData { media_type: "image/png".into(), data: "aGVsbG8=".into(), width: 800, height: 600 }),
+        };
+        let run_wire = serde_json::to_value(&run).unwrap();
+        let run_back: RunResult = serde_json::from_value(run_wire).unwrap();
+        assert_eq!(run_back.text, "ok");
+        let img = run_back.image.unwrap();
+        assert_eq!((img.width, img.height, img.media_type.as_str()), (800, 600, "image/png"));
+        let no_image: RunResult = serde_json::from_value(json!({"text": "纯文本"})).unwrap();
+        assert!(no_image.image.is_none());
+        assert!(serde_json::from_value::<RunResult>(json!({})).is_err());
+    }
+}

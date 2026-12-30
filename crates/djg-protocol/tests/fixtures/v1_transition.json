@@ -1,0 +1,9 @@
+{
+  "state": { "step": 2 },
+  "action": {
+    "type": "request_model",
+    "model": { "provider": "mock", "model": "scripted" },
+    "instruction": "verify boundary cases"
+  },
+  "future_optional_field": true
+}

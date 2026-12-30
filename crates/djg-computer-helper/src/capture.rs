@@ -256,9 +256,94 @@ fn to_frame(image: &CGImage, w: usize, h: usize) -> Result<Frame, CaptureError> 
 }
 
 pub fn jpeg(frame: &Frame, quality: u8) -> Result<Vec<u8>, String> {
+    // image 的 JpegEncoder 遇到长度不符的缓冲会直接 panic，这里先校验宽高与字节数再编码
+    let expected = u128::from(frame.width) * u128::from(frame.height) * 3;
+    if frame.width == 0 || frame.height == 0 || expected != frame.rgb.len() as u128 {
+        let detail = format!(
+            "expected {expected} bytes for {}x{} image, got {} bytes",
+            frame.width,
+            frame.height,
+            frame.rgb.len()
+        );
+        return Err(::djg_l10n::t!("编码截图失败：{e}"; e: detail));
+    }
     let mut out = Vec::new();
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality)
         .encode(&frame.rgb, frame.width, frame.height, image::ExtendedColorType::Rgb8)
         .map_err(|e| e.to_string())?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fit_size_尺寸上限与最小倍率() {
+        // 长边不超过 1568，同时受总像素约 115 万约束
+        assert_eq!(fit_size(1000.0, 500.0, 2.0), (1517, 758));
+        assert_eq!(fit_size(3000.0, 2000.0, 2.0), (1313, 876));
+        assert_eq!(fit_size(10000.0, 10.0, 2.0), (1568, 2));
+        // 小区域不会被放大超过 max_scale，max_scale 低于 1 时按 1 处理
+        assert_eq!(fit_size(4.0, 4.0, 2.0), (8, 8));
+        assert_eq!(fit_size(4.0, 4.0, 0.5), (4, 4));
+        assert_eq!(fit_size(2000.0, 1000.0, 1.0), (1517, 758));
+        // 退化输入兜底为至少 1×1
+        assert_eq!(fit_size(0.0, 0.0, 2.0), (2, 2));
+        assert_eq!(fit_size(-10.0, 5.0, 0.5), (1, 5));
+    }
+
+    #[test]
+    fn fit_size_批量尺寸约束不变量() {
+        for w in [1.0, 3.0, 50.0, 640.0, 1280.0, 1920.0, 3840.0, 7680.0] {
+            for h in [1.0, 7.0, 33.0, 480.0, 1080.0, 2160.0, 4320.0] {
+                for scale in [1.0, 1.5, 2.0] {
+                    let (ow, oh) = fit_size(w, h, scale);
+                    assert!(ow >= 1 && oh >= 1);
+                    assert!(ow <= 1568 && oh <= 1568, "fit_size({w},{h},{scale}) -> ({ow},{oh})");
+                    assert!((ow as f64) * (oh as f64) <= 1_150_000.0 * 1.01);
+                    // 不超过原生像素（max_scale 倍）
+                    assert!(ow <= (w * scale).round() as u32 && oh <= (h * scale).round() as u32);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn 截屏错误分类_权限与其他失败区分() {
+        assert!(matches!(to_capture_error((-3801, "user declined".into())), CaptureError::Permission));
+        assert!(matches!(to_capture_error((-1, "TCC denied".into())), CaptureError::Permission));
+        assert!(matches!(to_capture_error((0, "contains TCC marker".into())), CaptureError::Permission));
+        match to_capture_error((-3802, "timeout".into())) {
+            CaptureError::Failed(msg) => assert_eq!(msg, "timeout"),
+            CaptureError::Permission => panic!("普通失败不应归为权限错误"),
+        }
+    }
+
+    #[test]
+    fn jpeg_编码可解码且尺寸一致() {
+        let (w, h) = (16u32, 12u32);
+        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                rgb.extend_from_slice(&[(x * 15) as u8, (y * 20) as u8, 128]);
+            }
+        }
+        let frame = Frame { rgb, width: w, height: h };
+        let bytes = jpeg(&frame, 85).expect("编码 JPEG");
+        assert_eq!(&bytes[..2], &[0xFF, 0xD8]);
+        let decoded = image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg).expect("解码 JPEG");
+        assert_eq!((decoded.width(), decoded.height()), (w, h));
+        assert!(jpeg(&frame, 100).is_ok());
+    }
+
+    #[test]
+    fn jpeg_像素缓冲长度不匹配时报错而非_panic() {
+        let bad = Frame { rgb: vec![0u8; 10], width: 4, height: 4 };
+        let err = jpeg(&bad, 80).expect_err("长度不符应返回 Err");
+        assert!(err.contains("编码截图失败"), "{err}");
+        // 零尺寸与超大尺寸乘法溢出都走 Err 分支
+        assert!(jpeg(&Frame { rgb: Vec::new(), width: 0, height: 0 }, 80).is_err());
+        assert!(jpeg(&Frame { rgb: vec![0; 12], width: u32::MAX, height: u32::MAX }, 80).is_err());
+    }
 }

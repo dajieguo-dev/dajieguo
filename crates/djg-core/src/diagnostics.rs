@@ -303,6 +303,21 @@ pub enum DiagnosticEvent {
     },
 }
 
+impl DiagnosticEvent {
+    pub fn run_id(&self) -> Option<Uuid> {
+        match self {
+            Self::ModelAttemptStarted { run_id, .. }
+            | Self::ModelFirstChunk { run_id, .. }
+            | Self::ModelAttemptEnded { run_id, .. }
+            | Self::BackoffStarted { run_id, .. }
+            | Self::ToolDispatched { run_id, .. }
+            | Self::ToolExecuted { run_id, .. }
+            | Self::ToolWaiting { run_id, .. }
+            | Self::ToolCommitted { run_id, .. } => *run_id,
+        }
+    }
+}
+
 /// 时间线上的有界结构化活动记录（无正文、无参数、无任意 JSON）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MonitorActivity {
@@ -362,28 +377,49 @@ pub struct RunDiagnosticSnapshot {
     pub step_tokens: u64,
 }
 
+pub(crate) struct DiagnosticFacts<'a> {
+    pub root_session_id: String,
+    pub session_title: String,
+    pub project: Option<String>,
+    pub owner: RunOwner,
+    pub snapshot: Option<&'a RunSnapshot>,
+    pub status: AgentStatus,
+    pub pending: &'a [PendingInteraction],
+    pub jobs: &'a [JobInfo],
+    pub latest: Option<Option<RunStatus>>,
+    pub last_seq: u64,
+    pub save_failed: bool,
+}
+
 impl RunDiagnosticSnapshot {
-    /// 用于界面标题的运行短 ID（取 UUID 前 4 字节十六进制）。
-    pub fn run_short_id(&self) -> Option<String> {
-        self.run_id.map(|id| {
-            let hex = id.simple().to_string();
-            hex.chars().take(4).collect()
-        })
+    /// 冻结视图与历史记录直接由同一份快照生成摘要，不再回看当前运行。
+    pub fn redacted_summary(&self) -> RedactedDiagnosticSummary {
+        let mut t = DiagnosticTracker::new(&self.root_session_id, self.run_id, DEFAULT_ACTIVITY_CAPACITY);
+        t.activities = self.activities.iter().cloned().collect();
+        t.dropped_activities = self.dropped_activities;
+        t.anomalies = self.anomalies;
+        t.build_redacted_summary(Some(self))
     }
 
-    pub fn from_facts(
-        root_session_id: String,
-        session_title: String,
-        project: Option<String>,
-        owner: RunOwner,
-        snapshot: Option<&RunSnapshot>,
-        status: AgentStatus,
-        pending: &[PendingInteraction],
-        jobs: &[JobInfo],
-        latest: Option<Option<RunStatus>>,
-        last_seq: u64,
-        save_failed: bool,
-    ) -> Self {
+    /// 用于界面标题的运行短 ID（取 UUID 末 4 字节，避开 v7 共享的时间前缀）。
+    pub fn run_short_id(&self) -> Option<String> {
+        self.run_id.map(|id| id.simple().to_string()[24..].to_owned())
+    }
+
+    pub(crate) fn from_facts(input: DiagnosticFacts<'_>) -> Self {
+        let DiagnosticFacts {
+            root_session_id,
+            session_title,
+            project,
+            owner,
+            snapshot,
+            status,
+            pending,
+            jobs,
+            latest,
+            last_seq,
+            save_failed,
+        } = input;
         let approvals = pending.iter().filter(|p| matches!(p, PendingInteraction::Approval(_))).count();
         let questions = pending.iter().filter(|p| matches!(p, PendingInteraction::Question(_))).count();
         let background = jobs.iter().any(|j| matches!(j.status, JobStatus::Running));
@@ -459,7 +495,7 @@ impl RunDiagnosticSnapshot {
             max_steps: None,
             last_seq,
             started_at_ms: None,
-            last_progress_at_ms: Some(now_ms),
+            last_progress_at_ms: None,
             updated_at_ms: now_ms,
             waiting,
             activities: Vec::new(),
@@ -569,6 +605,7 @@ impl DiagnosticTracker {
         let switched = self.root_session_id != snap.root_session_id || self.run_id != snap.run_id;
         if switched {
             self.activities.clear();
+            self.last_seq = 0;
             self.next_activity_id = 1;
             self.step_index = snap.step_index;
             self.step_tokens = 0;
@@ -582,7 +619,8 @@ impl DiagnosticTracker {
         self.phase = snap.phase;
         self.source = snap.source;
         self.waiting = snap.waiting.clone();
-        self.last_progress_at_ms = snap.last_progress_at_ms;
+        self.last_progress_at_ms =
+            if switched { snap.last_progress_at_ms } else { self.last_progress_at_ms.max(snap.last_progress_at_ms) };
         self.needs_resnapshot = false;
     }
 
@@ -750,6 +788,12 @@ impl DiagnosticTracker {
     fn apply_diagnostic(&mut self, session_id: &str, diag: &DiagnosticEvent, now_ms: i64) {
         match diag {
             DiagnosticEvent::ModelAttemptStarted { run_id, attempt, request_id } => {
+                self.waiting.retain(|w| !matches!(w, WaitTarget::ModelRetry { .. }));
+                if let Some(a) = self.activities.back_mut()
+                    && a.kind == ActivityKind::Backoff
+                {
+                    a.state = ActivityState::Done;
+                }
                 self.push_activity(MonitorActivity {
                     id: 0,
                     parent_id: None,
@@ -918,6 +962,14 @@ impl DiagnosticTracker {
         match &event.kind {
             EventKind::AssistantMessage { timing, .. } => {
                 self.step_index = self.step_index.saturating_add(1);
+                if let Some(a) = self.activities.back_mut()
+                    && a.kind == ActivityKind::ModelAttempt
+                    && a.request_id.is_some()
+                    && a.seq.is_none()
+                {
+                    a.seq = Some(event.seq);
+                    return true;
+                }
                 let duration_ms = timing.as_ref().map(|t| u64::from(t.ttft_ms).saturating_add(u64::from(t.gen_ms)));
                 self.push_activity(MonitorActivity {
                     id: 0,
@@ -942,6 +994,17 @@ impl DiagnosticTracker {
                 });
             }
             EventKind::ToolCall { call_id, name, .. } => {
+                if let Some(a) = self.activities.iter_mut().rev().find(|a| {
+                    a.kind == ActivityKind::ToolCall && a.call_id.as_ref() == Some(call_id) && a.seq.is_none()
+                }) {
+                    a.seq = Some(event.seq);
+                    self.waiting.push(WaitTarget::Tool {
+                        session_id: session_id.into(),
+                        call_id: call_id.clone(),
+                        tool: name.clone(),
+                    });
+                    return true;
+                }
                 self.push_activity(MonitorActivity {
                     id: 0,
                     parent_id: None,
@@ -1061,6 +1124,15 @@ impl DiagnosticTracker {
                 {
                     a.failure = Some(*f);
                 }
+                for a in &mut self.activities {
+                    if matches!(a.state, ActivityState::Waiting | ActivityState::Running) {
+                        a.state = if *status == RunStatus::Interrupted {
+                            ActivityState::Cancelled
+                        } else {
+                            ActivityState::Unknown
+                        };
+                    }
+                }
                 self.waiting.clear();
                 self.throughput_tps = None;
             }
@@ -1088,6 +1160,12 @@ impl DiagnosticTracker {
             return false;
         }
 
+        if let LiveEvent::Diagnostic(d) = event
+            && self.run_id.is_some()
+            && d.run_id() != self.run_id
+        {
+            return false;
+        }
         let now_ms = Utc::now().timestamp_millis();
         match event {
             LiveEvent::Status(status) => {
@@ -1109,6 +1187,12 @@ impl DiagnosticTracker {
                 self.waiting.retain(|w| !matches!(w, WaitTarget::ModelRetry { .. }));
             }
             LiveEvent::Retrying { attempt, delay_ms, .. } => {
+                // 旧客户端仍接收 Retrying，不能重复计入结构化退避。
+                if self.activities.back().is_some_and(|a| {
+                    a.kind == ActivityKind::Backoff && a.attempt == Some(*attempt) && a.state == ActivityState::Waiting
+                }) {
+                    return false;
+                }
                 self.anomalies = self.anomalies.saturating_add(1);
                 self.waiting.retain(|w| !matches!(w, WaitTarget::ModelRetry { .. }));
                 self.waiting.push(WaitTarget::ModelRetry { attempt: *attempt, delay_ms: *delay_ms });
@@ -1263,12 +1347,12 @@ mod tests {
         let run_a = Uuid::new_v4();
         let run_b = Uuid::new_v4();
         let mut t = DiagnosticTracker::new("s1", Some(run_a), 16);
-        let snap = RunDiagnosticSnapshot::from_facts(
-            "s1".into(),
-            "demo".into(),
-            None,
-            RunOwner::ThisProcess,
-            Some(&RunSnapshot {
+        let snap = RunDiagnosticSnapshot::from_facts(DiagnosticFacts {
+            root_session_id: "s1".into(),
+            session_title: "demo".into(),
+            project: None,
+            owner: RunOwner::ThisProcess,
+            snapshot: Some(&RunSnapshot {
                 run_id: run_a,
                 control: RunControl::Running,
                 revision: 1,
@@ -1276,13 +1360,13 @@ mod tests {
                 queued: 0,
                 queue_paused: false,
             }),
-            AgentStatus::Thinking,
-            &[],
-            &[],
-            None,
-            5,
-            false,
-        );
+            status: AgentStatus::Thinking,
+            pending: &[],
+            jobs: &[],
+            latest: None,
+            last_seq: 5,
+            save_failed: false,
+        });
         t.attach_snapshot(&snap);
 
         let ev_old = SessionEvent {
@@ -1423,6 +1507,20 @@ mod tests {
             Some(run),
             &LiveEvent::Diagnostic(DiagnosticEvent::BackoffStarted { run_id: Some(run), attempt: 2, delay_ms: 2000 }),
         );
+        assert!(!t.apply_live_event(
+            "s1",
+            None,
+            &LiveEvent::Retrying { attempt: 2, delay_ms: 2000, message: String::new() }
+        ));
+        assert!(!t.apply_live_event(
+            "s1",
+            None,
+            &LiveEvent::Diagnostic(DiagnosticEvent::BackoffStarted {
+                run_id: Some(Uuid::new_v4()),
+                attempt: 5,
+                delay_ms: 1
+            })
+        ));
         t.apply_live_event(
             "s1",
             Some(run),
@@ -1453,6 +1551,7 @@ mod tests {
             }),
         );
 
+        assert!(!t.waiting().iter().any(|w| matches!(w, WaitTarget::ModelRetry { .. })));
         let attempts: Vec<_> = t.activities().filter(|a| a.kind == ActivityKind::ModelAttempt).collect();
         assert_eq!(attempts.len(), 2);
         assert_eq!(attempts[0].request_id.as_deref(), Some("req-1"));

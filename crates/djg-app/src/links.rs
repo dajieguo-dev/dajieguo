@@ -76,3 +76,29 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod links_extra_tests {
+    use std::collections::HashSet;
+
+    use super::{DOWNLOAD, HELP, LICENSES, PRIVACY, SITE, bundled_licenses};
+
+    #[test]
+    fn fixed_site_urls_are_distinct_https_pages_under_the_same_origin() {
+        let urls = [SITE, HELP, DOWNLOAD, PRIVACY, LICENSES];
+        assert_eq!(urls.iter().collect::<HashSet<_>>().len(), urls.len());
+        for url in urls {
+            let path = url.strip_prefix("https://dajieguo.dev").expect("固定官网地址应使用 HTTPS 同源");
+            assert!(path.is_empty() || path.starts_with('/'), "{url}");
+            assert!(!path.contains(' ') && !path.contains('\\'), "{url}");
+        }
+    }
+
+    #[test]
+    fn bundled_license_probe_never_returns_non_files() {
+        if let Some(path) = bundled_licenses() {
+            assert!(path.is_file());
+            assert_eq!(path.file_name().and_then(|s| s.to_str()), Some("licenses.html"));
+        }
+    }
+}

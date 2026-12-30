@@ -359,7 +359,8 @@ Respects .gitignore, protected directories, and project context exclusion rules.
         let cancel = cx.cancel.clone();
 
         let task = tokio::task::spawn_blocking(move || -> Result<String, String> {
-            let protected = crate::sandbox::sensitive_paths(&app_home);
+            let protected: Vec<PathBuf> =
+                crate::sandbox::sensitive_paths(&app_home).iter().map(|p| crate::sandbox::canonical_lossy(p)).collect();
 
             if let Some(glob_pat) = glob_opt {
                 let discovered = discover_glob_files(&root, &glob_pat, max_files, &protected, &rules)?;
@@ -394,7 +395,10 @@ Respects .gitignore, protected directories, and project context exclusion rules.
                     return Err(::djg_l10n::t!("任务已中断。").to_string());
                 }
                 let label = display_path(&workspace, &spec.path);
-                if protected.iter().any(|p| spec.path.starts_with(p)) || rules.path_excluded(&spec.path) {
+                let spec_real = crate::sandbox::canonical_lossy(&spec.path);
+                if protected.iter().any(|p| crate::sandbox::path_starts_with(&spec_real, p))
+                    || rules.path_excluded(&spec.path)
+                {
                     let note = format!("=== {label} (skipped: excluded or protected) ===\n\n");
                     let note_chars = note.chars().count();
                     if out_chars + note_chars <= max_chars {

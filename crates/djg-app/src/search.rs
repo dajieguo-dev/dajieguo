@@ -53,6 +53,41 @@ enum Hit {
     Body,
 }
 
+/// 标题/目录匹配排在前，纯内容命中排在后；未查过正文时末尾附「在对话内容里搜索」。
+fn rank_hits(metas: &[SessionMeta], raw_query: &str, body: Option<&HashMap<String, MessageSearchHit>>) -> Vec<Hit> {
+    let query = raw_query.trim().to_lowercase();
+    if query.is_empty() {
+        return metas
+            .iter()
+            .filter(|meta| !meta.is_archived())
+            .take(RECENT)
+            .map(|meta| Hit::Session { meta: Box::new(meta.clone()), body_hit: None })
+            .collect();
+    }
+    let mut by_title = Vec::new();
+    let mut by_body = Vec::new();
+    for meta in metas {
+        if meta.title.to_lowercase().contains(&query)
+            || meta.workspace.to_string_lossy().to_lowercase().contains(&query)
+        {
+            by_title.push(Hit::Session { meta: Box::new(meta.clone()), body_hit: None });
+            if by_title.len() == LIMIT {
+                break;
+            }
+        } else if by_body.len() < LIMIT
+            && let Some(hit) = body.and_then(|hits| hits.get(&meta.id))
+        {
+            by_body.push(Hit::Session { meta: Box::new(meta.clone()), body_hit: Some(hit.clone()) });
+        }
+    }
+    by_title.extend(by_body);
+    by_title.truncate(LIMIT);
+    if body.is_none() {
+        by_title.push(Hit::Body);
+    }
+    by_title
+}
+
 struct SearchPalette {
     model: Entity<Model>,
     input: Entity<InputState>,
@@ -105,38 +140,7 @@ impl SearchPalette {
     /// 现在列出的行：搜索框空着是最近的会话；否则是标题或项目名对得上的，加上查过内容之后对得上的。
     fn hits(&self, cx: &App) -> Vec<Hit> {
         let m = self.model.read(cx);
-        let query = self.query(cx).to_lowercase();
-        if query.is_empty() {
-            return m
-                .sessions()
-                .iter()
-                .filter(|meta| !meta.is_archived())
-                .take(RECENT)
-                .map(|meta| Hit::Session { meta: Box::new(meta.clone()), body_hit: None })
-                .collect();
-        }
-        let mut by_title = Vec::new();
-        let mut by_body = Vec::new();
-        for meta in m.sessions() {
-            if meta.title.to_lowercase().contains(&query)
-                || meta.workspace.to_string_lossy().to_lowercase().contains(&query)
-            {
-                by_title.push(Hit::Session { meta: Box::new(meta.clone()), body_hit: None });
-                if by_title.len() == LIMIT {
-                    break;
-                }
-            } else if by_body.len() < LIMIT
-                && let Some(hit) = self.body.as_ref().and_then(|hits| hits.get(&meta.id))
-            {
-                by_body.push(Hit::Session { meta: Box::new(meta.clone()), body_hit: Some(hit.clone()) });
-            }
-        }
-        by_title.extend(by_body);
-        by_title.truncate(LIMIT);
-        if self.body.is_none() {
-            by_title.push(Hit::Body);
-        }
-        by_title
+        rank_hits(m.sessions(), &self.query(cx), self.body.as_ref())
     }
 
     fn step(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -346,5 +350,124 @@ mod tests {
             cx.notify();
         });
         draw(cx, window);
+    }
+}
+
+#[cfg(test)]
+mod search_extra_tests {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    use chrono::Utc;
+    use djg_core::{MessageSearchHit, SessionMeta};
+
+    use super::{Hit, LIMIT, RECENT, rank_hits};
+
+    fn meta(id: &str, title: &str, workspace: &str) -> SessionMeta {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "title": title,
+            "workspace": workspace,
+            "created_at": "2026-12-01T00:00:00Z",
+            "updated_at": "2026-12-01T00:00:00Z"
+        }))
+        .unwrap()
+    }
+
+    fn body_hit(id: &str, seq: u64, snippet: &str) -> MessageSearchHit {
+        MessageSearchHit { session_id: id.into(), seq, snippet: snippet.into() }
+    }
+
+    fn ids(hits: &[Hit]) -> Vec<String> {
+        hits.iter()
+            .filter_map(|hit| match hit {
+                Hit::Session { meta, .. } => Some(meta.id.clone()),
+                Hit::Body => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn empty_or_whitespace_query_lists_recent_unarchived_sessions_in_order() {
+        let mut metas = Vec::new();
+        for i in 0..12 {
+            let mut m = meta(&format!("s{i}"), &format!("title {i}"), "/tmp/ws");
+            if i == 2 || i == 5 {
+                m.archived_at = Some(Utc::now());
+            }
+            metas.push(m);
+        }
+        let hits = rank_hits(&metas, "  \n ", None);
+        assert_eq!(hits.len(), RECENT);
+        assert_eq!(
+            ids(&hits),
+            (0..12).filter(|i| *i != 2 && *i != 5).take(RECENT).map(|i| format!("s{i}")).collect::<Vec<_>>()
+        );
+        assert!(!hits.iter().any(|hit| matches!(hit, Hit::Body)));
+    }
+
+    #[test]
+    fn title_and_workspace_matches_precede_body_hits_without_duplicates() {
+        let metas = vec![
+            meta("body-first", "完全不相关", "/tmp/other"),
+            meta("ws-hit", "标题无关", "/tmp/My-Rust-Work"),
+            meta("title-hit", "Rust 入门", "/tmp/plain"),
+        ];
+        let mut body = HashMap::new();
+        body.insert("body-first".to_string(), body_hit("body-first", 9, "正文片段"));
+        body.insert("title-hit".to_string(), body_hit("title-hit", 3, "标题里也有"));
+        let hits = rank_hits(&metas, " RUST ", Some(&body));
+        assert_eq!(ids(&hits), ["ws-hit", "title-hit", "body-first"]);
+        let mut body_flags: Vec<bool> = hits
+            .iter()
+            .filter_map(|hit| match hit {
+                Hit::Session { body_hit, .. } => Some(body_hit.is_some()),
+                Hit::Body => None,
+            })
+            .collect();
+        body_flags.sort_unstable();
+        assert_eq!(body_flags, [false, false, true]);
+        assert!(!hits.iter().any(|hit| matches!(hit, Hit::Body)));
+    }
+
+    #[test]
+    fn archived_sessions_are_searchable_by_query_but_not_listed_when_empty() {
+        let mut archived = meta("arch", "UniqueArchivedTitle", "/tmp/ws");
+        archived.archived_at = Some(Utc::now());
+        assert!(rank_hits(std::slice::from_ref(&archived), "", None).is_empty());
+        assert_eq!(ids(&rank_hits(&[archived], "uniquearchived", None)), ["arch"]);
+    }
+
+    #[test]
+    fn body_search_state_controls_action_row_and_body_snippets() {
+        let metas =
+            vec![meta("s1", "Title", "/tmp/ws"), meta("s2", "Other", PathBuf::from("/tmp/ws2").to_str().unwrap())];
+        assert!(matches!(rank_hits(&metas, "none-of-these", None).as_slice(), [Hit::Body]));
+        let empty = HashMap::new();
+        assert!(rank_hits(&metas, "none-of-these", Some(&empty)).is_empty());
+
+        let mut body = HashMap::new();
+        body.insert("s2".to_string(), body_hit("s2", 42, "needle snippet"));
+        let hits = rank_hits(&metas, "needle", Some(&body));
+        assert_eq!(hits.len(), 1);
+        match &hits[0] {
+            Hit::Session { meta, body_hit } => {
+                assert_eq!(meta.id, "s2");
+                assert_eq!(body_hit.as_ref().map(|h| (h.seq, h.snippet.as_str())), Some((42, "needle snippet")));
+            }
+            Hit::Body => panic!("expected session hit"),
+        }
+    }
+
+    #[test]
+    fn session_results_respect_the_limit_and_skip_title_matches_when_filling_body() {
+        let metas: Vec<_> = (0..70).map(|i| meta(&format!("m{i}"), "needle title", "/tmp/ws")).collect();
+        let mut body = HashMap::new();
+        for m in &metas {
+            body.insert(m.id.clone(), body_hit(&m.id, 1, "needle in body"));
+        }
+        let hits = rank_hits(&metas, "needle", Some(&body));
+        assert_eq!(hits.len(), LIMIT);
+        assert!(hits.iter().all(|hit| matches!(hit, Hit::Session { body_hit: None, .. })));
     }
 }

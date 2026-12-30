@@ -7,7 +7,7 @@ mod extension;
 mod shell;
 mod summary;
 
-pub use extension::{PermissionPolicy, Restriction, ToolRules};
+pub use extension::{PermissionPolicy, Restriction, ScopeRules, ToolRules};
 pub use summary::recipient_of;
 
 use std::collections::HashMap;
@@ -912,7 +912,11 @@ fn denied_edit(call: &PendingToolCall, deny: &[String]) -> Option<String> {
 /// 命中禁止规则（`bash:<命令前缀>`）的命令。
 fn denied_bash(a: &shell::Analysis, deny: &[String]) -> Option<String> {
     let prefixes = bash_prefixes(deny);
-    let p = a.segments.iter().find_map(|seg| prefixes.iter().find(|p| shell::matches_deny_prefix(&seg.words, p)))?;
+    let p = a
+        .segments
+        .iter()
+        .chain(a.wrappers.iter())
+        .find_map(|seg| prefixes.iter().find(|p| shell::matches_deny_prefix(&seg.words, p)))?;
     Some(::djg_l10n::t!("命令被权限规则禁止（bash:{}）。", p.join(" ")))
 }
 

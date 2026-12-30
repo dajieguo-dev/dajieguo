@@ -878,3 +878,117 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod deliverables_extra_tests {
+    use std::path::{Path, PathBuf};
+
+    use djg_core::transcript::Transcript;
+    use djg_core::{EventKind, SessionEvent, ToolDisplay, ToolKind};
+
+    use super::{DeliverableAction, collect_deliverables, deliverable_action, file_type_label};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("djg-deliver-extra-{}", djg_core::new_id()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn push_write(events: &mut Vec<SessionEvent>, id: &str, name: &str, path: &str, removed: u32, is_error: bool) {
+        let seq = events.len() as u64 + 1;
+        events.push(SessionEvent {
+            seq,
+            ts: chrono::Utc::now(),
+            run_id: None,
+            kind: EventKind::ToolCall {
+                call_id: id.into(),
+                name: name.into(),
+                arguments: serde_json::Value::Null,
+                tool_kind: ToolKind::Edit,
+                summary: path.into(),
+            },
+        });
+        events.push(SessionEvent {
+            seq: seq + 1,
+            ts: chrono::Utc::now(),
+            run_id: None,
+            kind: EventKind::ToolResult {
+                call_id: id.into(),
+                name: name.into(),
+                content: String::new(),
+                is_error,
+                status: None,
+                display: Some(ToolDisplay::Diff {
+                    path: path.into(),
+                    diff: String::new(),
+                    added: 1,
+                    removed,
+                    checkpoint: None,
+                    unprotected: None,
+                }),
+                duration_ms: 1,
+                images: Vec::new(),
+            },
+        });
+    }
+
+    #[test]
+    fn file_type_labels_uppercase_extensions_and_fallback_for_missing_ones() {
+        assert_eq!(file_type_label(Path::new("report.md")), "MD");
+        assert_eq!(file_type_label(Path::new("archive.tar.gz")), "GZ");
+        assert_eq!(file_type_label(Path::new(".gitignore")), "文件");
+        assert_eq!(file_type_label(Path::new("no_extension")), "文件");
+        assert_eq!(file_type_label(Path::new("trailing.dot.")), "文件");
+    }
+
+    #[test]
+    fn deliverable_action_recognizes_english_overwrite_prefix_and_other_tools() {
+        assert_eq!(deliverable_action("office_write", 0, Some("Overwrote report.docx")), DeliverableAction::Modified);
+        assert_eq!(deliverable_action("office_write", 0, Some("Overwritten copy")), DeliverableAction::Created);
+        assert_eq!(deliverable_action("unknown_tool", 0, None), DeliverableAction::Modified);
+    }
+
+    #[test]
+    fn collect_deliverables_handles_outside_paths_directories_and_lexical_aliases() {
+        let tmp = TempDir::new();
+        let ws = tmp.0.join("ws");
+        std::fs::create_dir_all(ws.join("adir")).unwrap();
+        std::fs::create_dir_all(ws.join("sub")).unwrap();
+        let outside = tmp.0.join("outside.txt");
+        std::fs::write(&outside, b"12345").unwrap();
+
+        let mut events = Vec::new();
+        push_write(&mut events, "c1", "write", outside.to_str().unwrap(), 0, false);
+        push_write(&mut events, "c2", "write", "adir", 0, false);
+        push_write(&mut events, "c3", "edit", "sub/../norm.txt", 2, false);
+        push_write(&mut events, "c4", "write", "failed.txt", 0, true);
+        push_write(&mut events, "c5", "edit", "./norm.txt", 1, false);
+
+        let transcript = Transcript::from_events(&events);
+        let list = collect_deliverables(&ws, &transcript.items);
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].path, ws.join("norm.txt"));
+        assert_eq!(list[0].display_path, "norm.txt");
+        assert_eq!(list[0].touches, 2);
+        assert!(!list[0].exists);
+
+        let dir_item = list.iter().find(|d| d.path == ws.join("adir")).unwrap();
+        assert!(!dir_item.exists);
+        assert_eq!(dir_item.size, None);
+
+        let out_item = list.iter().find(|d| d.path == outside).unwrap();
+        assert_eq!(out_item.display_path, outside.display().to_string());
+        assert_eq!(out_item.size, Some(5));
+        assert!(out_item.exists);
+    }
+}

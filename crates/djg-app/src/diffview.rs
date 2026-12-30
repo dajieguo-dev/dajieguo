@@ -540,11 +540,86 @@ pub(crate) fn clip(patch: String) -> (String, bool) {
     if let Some(ix) = text.rfind('\n') {
         text = &text[..ix + 1];
     }
-    if let Some(start) = text.rfind("\ndiff --git ") {
+    let last_file = text.rfind("\ndiff --git ").map(|i| i + 1).or_else(|| text.starts_with("diff --git ").then_some(0));
+    if let Some(start) = last_file {
         let tail = &text[start..];
         if !tail.contains("\n@@ ") && !tail.contains("\nBinary files ") && !tail.contains("\nGIT binary patch") {
-            text = &text[..start + 1];
+            text = &text[..start];
         }
     }
     (text.to_string(), true)
+}
+
+#[cfg(test)]
+mod diffview_extra_tests {
+    use super::{PATCH_LIMIT, clip};
+    use gpui_kit::component::diff::{DiffFile, DiffParseOptions};
+
+    fn header(name: &str) -> String {
+        format!("diff --git a/{name} b/{name}\n--- a/{name}\n+++ b/{name}\n")
+    }
+
+    #[test]
+    fn small_and_boundary_patches_are_not_clipped() {
+        for size in [0, 1, PATCH_LIMIT] {
+            let patch = "x".repeat(size);
+            let (out, truncated) = clip(patch.clone());
+            assert!(!truncated);
+            assert_eq!(out, patch);
+        }
+    }
+
+    #[test]
+    fn multibyte_boundary_and_line_boundary_are_respected() {
+        let mut patch = header("a.txt");
+        patch.push_str("@@ -1 +1 @@\n");
+        let head_len = patch.len();
+        let filler = "汉".repeat((PATCH_LIMIT - head_len) / 3 + 5);
+        patch.push_str(&filler);
+        assert!(patch.len() > PATCH_LIMIT);
+        let (out, truncated) = clip(patch);
+        assert!(truncated);
+        assert!(out.is_char_boundary(out.len()));
+        assert!(out.ends_with('\n'));
+        assert!(!out.contains('\u{FFFD}'));
+        assert!(DiffFile::parse_with(&out, DiffParseOptions::new().truncated_hunks(truncated)).is_ok());
+    }
+
+    #[test]
+    fn incomplete_second_file_header_is_dropped_but_first_file_survives() {
+        let mut patch = header("first.txt");
+        patch.push_str("@@ -1 +1 @@\n-old\n+new\n");
+        let first_part = patch.clone();
+        patch.push_str(&header("second.txt"));
+        patch.push_str(&format!("index {}\n", "1234567".repeat(PATCH_LIMIT / 7 + 2)));
+        let (out, truncated) = clip(patch);
+        assert!(truncated);
+        assert!(out.contains("diff --git a/first.txt b/first.txt"));
+        assert!(!out.contains("second.txt"));
+        assert_eq!(out.trim_end_matches('\n'), first_part.trim_end_matches('\n'));
+        assert!(DiffFile::parse_with(&out, DiffParseOptions::new().truncated_hunks(true)).is_ok());
+    }
+
+    #[test]
+    fn incomplete_first_file_header_is_dropped_entirely() {
+        let mut patch = header("huge-name.txt");
+        patch.push_str(&"index 1234567\n".repeat(PATCH_LIMIT / 13 + 2));
+        assert!(patch.len() > PATCH_LIMIT);
+        let (out, truncated) = clip(patch);
+        assert!(truncated);
+        assert!(out.is_empty(), "只有半截文件头时应当清空，实际剩下 {} 字节", out.len());
+    }
+
+    #[test]
+    fn binary_and_git_binary_tails_are_kept() {
+        for marker in ["Binary files a/x and b/x differ\n", "GIT binary patch\nliteral 0\n"] {
+            let mut patch = header("bin.dat");
+            patch.push_str(marker);
+            patch.push_str(&"z".repeat(PATCH_LIMIT));
+            let (out, truncated) = clip(patch);
+            assert!(truncated);
+            assert!(out.contains("bin.dat"), "{out:?}");
+            assert!(out.contains(marker.trim()));
+        }
+    }
 }

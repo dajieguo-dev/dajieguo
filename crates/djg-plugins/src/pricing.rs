@@ -947,9 +947,11 @@ pub fn parse_free_match_reply(reply: &str, allowed: &[CatalogPrice]) -> Option<S
     for item in allowed {
         let needle = item.source.to_lowercase();
         if let Some(pos) = lower_reply.find(&needle) {
-            let before_ok = pos == 0 || !lower_reply.as_bytes()[pos - 1].is_ascii_alphanumeric();
+            // 型号里的连字符、下划线、点号、斜杠属于名称组成部分，不能当成词边界（防止 gpt-4 误配 gpt-4-turbo）
+            let is_sep = |b: u8| !(b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/'));
+            let before_ok = pos == 0 || is_sep(lower_reply.as_bytes()[pos - 1]);
             let after_pos = pos + needle.len();
-            let after_ok = after_pos >= lower_reply.len() || !lower_reply.as_bytes()[after_pos].is_ascii_alphanumeric();
+            let after_ok = after_pos >= lower_reply.len() || is_sep(lower_reply.as_bytes()[after_pos]);
             if before_ok && after_ok && best.is_none_or(|b| item.source.len() > b.source.len()) {
                 best = Some(item);
             }

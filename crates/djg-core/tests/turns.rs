@@ -316,12 +316,22 @@ async fn 摘要能从真实会话日志里按运行找回回复与步数() {
     let second = s.meta().latest_run.unwrap().id;
     assert_ne!(first, second);
     let events = s.events();
-    // 真实日志里只有运行的开头和结局带编号，回复没有：这就是摘要必须能处理的形状
-    assert!(events.iter().any(|e| matches!(e.kind, EventKind::AssistantMessage { .. }) && e.run_id.is_none()));
-    let (a, b) = (runstate::digest(first, &events), runstate::digest(second, &events));
-    assert_eq!((a.reply.as_str(), a.steps, a.status), ("output1", 1, Some(RunStatus::Done)));
-    assert_eq!((b.reply.as_str(), b.steps, b.status), ("output2", 1, Some(RunStatus::Done)));
-    assert!(a.last_seq < b.first_seq, "events of the two runs must not mix");
+    // 新日志显式关联回复，旧日志仍须按起止边界得到相同摘要。
+    let ids: Vec<_> =
+        events.iter().filter(|e| matches!(e.kind, EventKind::AssistantMessage { .. })).map(|e| e.run_id).collect();
+    assert_eq!(ids, [Some(first), Some(second)]);
+    let mut legacy = events.clone();
+    for e in &mut legacy {
+        if matches!(e.kind, EventKind::AssistantMessage { .. }) {
+            e.run_id = None;
+        }
+    }
+    for log in [&events, &legacy] {
+        let (a, b) = (runstate::digest(first, log), runstate::digest(second, log));
+        assert_eq!((a.reply.as_str(), a.steps, a.status), ("output1", 1, Some(RunStatus::Done)));
+        assert_eq!((b.reply.as_str(), b.steps, b.status), ("output2", 1, Some(RunStatus::Done)));
+        assert!(a.last_seq < b.first_seq, "events of the two runs must not mix");
+    }
 }
 
 /// 记录有没有真的执行的工具，种类可以换。

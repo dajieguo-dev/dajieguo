@@ -61,3 +61,24 @@ pub fn screen_locked() -> bool {
     let key = CFString::from_static_string("CGSSessionScreenIsLocked");
     dict.find(&key).and_then(|v| v.downcast::<CFBoolean>()).is_some_and(bool::from)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // 只测只读查询（preflight / 会话字典），绝不调用会弹框或写授权记录的 request / open_settings。
+    #[test]
+    fn 只读权限查询可重复调用且不弹窗() {
+        let sr1 = screen_recording();
+        let sr2 = screen_recording();
+        assert_eq!(sr1, sr2);
+        let ax1 = accessibility();
+        let ax2 = accessibility();
+        assert_eq!(ax1, ax2);
+    }
+
+    #[test]
+    fn 锁屏状态查询返回布尔值() {
+        let _ = screen_locked();
+    }
+}

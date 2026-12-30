@@ -255,13 +255,18 @@ fn modifier(name: &str) -> Option<CGEventFlags> {
 }
 
 fn parse_chord(spec: &str) -> Result<Chord, String> {
-    // 「+」本身是个键：`cmd++` 或单独的 `+`
-    let (mods, key) = match spec.rfind('+') {
-        Some(0) if spec.len() == 1 => ("", "+"),
-        Some(i) if i + 1 == spec.len() => (spec[..i].trim_end_matches('+'), "+"),
-        Some(i) => (&spec[..i], &spec[i + 1..]),
-        None => ("", spec),
+    // 「+」本身是个键：`cmd++` 或单独的 `+`；只有单个末尾 `+`（如 `"cmd+"`）说明缺了按键
+    let (mods, key) = if spec == "+" || spec.ends_with("++") {
+        (spec[..spec.len() - 1].trim_end_matches('+'), "+")
+    } else {
+        match spec.rfind('+') {
+            Some(i) => (&spec[..i], &spec[i + 1..]),
+            None => ("", spec),
+        }
     };
+    if key.is_empty() {
+        return Err(::djg_l10n::t!("没有指定按键").to_string());
+    }
     let flags = if mods.is_empty() { CGEventFlags::empty() } else { parse_modifiers(mods)? };
     let name = key.to_lowercase();
     let code = key_code(&name)
@@ -371,4 +376,128 @@ pub fn press(chords: &[Chord]) -> Result<(), String> {
         ms(40);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core_graphics::event::CGEventFlags as F;
+
+    #[test]
+    fn button_映射到正确的系统事件类型() {
+        assert_eq!(Button::Left.cg() as u32, CGMouseButton::Left as u32);
+        assert_eq!(Button::Right.cg() as u32, CGMouseButton::Right as u32);
+        assert_eq!(Button::Middle.cg() as u32, CGMouseButton::Center as u32);
+
+        assert_eq!(Button::Left.down() as u32, CGEventType::LeftMouseDown as u32);
+        assert_eq!(Button::Left.up() as u32, CGEventType::LeftMouseUp as u32);
+        assert_eq!(Button::Right.down() as u32, CGEventType::RightMouseDown as u32);
+        assert_eq!(Button::Right.up() as u32, CGEventType::RightMouseUp as u32);
+        assert_eq!(Button::Middle.down() as u32, CGEventType::OtherMouseDown as u32);
+        assert_eq!(Button::Middle.up() as u32, CGEventType::OtherMouseUp as u32);
+    }
+
+    #[test]
+    fn 修饰键解析_别名大小写与分隔符() {
+        assert_eq!(parse_modifiers("").unwrap(), F::empty());
+        assert_eq!(parse_modifiers(" , +  ").unwrap(), F::empty());
+        let f = parse_modifiers("Command+CONTROL, option shift Fn").unwrap();
+        assert!(f.contains(
+            F::CGEventFlagCommand
+                | F::CGEventFlagControl
+                | F::CGEventFlagAlternate
+                | F::CGEventFlagShift
+                | F::CGEventFlagSecondaryFn
+        ));
+        for alias in ["cmd", "command", "super", "meta", "win"] {
+            assert_eq!(parse_modifiers(alias).unwrap(), F::CGEventFlagCommand);
+        }
+        for alias in ["ctrl", "control"] {
+            assert_eq!(parse_modifiers(alias).unwrap(), F::CGEventFlagControl);
+        }
+        for alias in ["alt", "option", "opt"] {
+            assert_eq!(parse_modifiers(alias).unwrap(), F::CGEventFlagAlternate);
+        }
+        let err = parse_modifiers("cmd+hyper").unwrap_err();
+        assert!(err.contains("hyper"), "错误信息应包含不认识的修饰键：{err}");
+    }
+
+    #[test]
+    fn 键码表_常用键与别名() {
+        assert_eq!(key_code("a"), Some(0x00));
+        assert_eq!(key_code("z"), Some(0x06));
+        assert_eq!(key_code("0"), Some(0x1D));
+        assert_eq!(key_code("return"), Some(KEY_RETURN));
+        assert_eq!(key_code("enter"), Some(KEY_RETURN));
+        assert_eq!(key_code("tab"), Some(KEY_TAB));
+        assert_eq!(key_code("backspace"), Some(0x33));
+        assert_eq!(key_code("delete"), Some(0x33));
+        assert_eq!(key_code("forwarddelete"), Some(0x75));
+        assert_eq!(key_code("del"), Some(0x75));
+        assert_eq!(key_code("esc"), Some(0x35));
+        assert_eq!(key_code("f1"), Some(0x7A));
+        assert_eq!(key_code("f12"), Some(0x6F));
+        assert_eq!(key_code("left"), Some(0x7B));
+        assert_eq!(key_code("up"), Some(0x7E));
+        assert_eq!(key_code("+"), Some(0x18));
+        assert_eq!(key_code("等于"), None);
+        assert_eq!(key_code(""), None);
+    }
+
+    #[test]
+    fn parse_keys_组合键多键与加号键() {
+        let one = parse_keys("  cmd+s  ").unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].code, 0x01);
+        assert_eq!(one[0].flags, F::CGEventFlagCommand);
+        assert_eq!(one[0].label, "cmd+s");
+
+        let seq = parse_keys("cmd+a Delete").unwrap();
+        assert_eq!(seq.len(), 2);
+        assert_eq!(seq[0].code, 0x00);
+        assert_eq!(seq[1].code, 0x33);
+        assert!(seq[1].flags.is_empty());
+
+        // 加号本身是按键（注释里的 `cmd++` 与单独的 `+`）
+        let plus = parse_keys("cmd++").unwrap();
+        assert_eq!(plus[0].flags, F::CGEventFlagCommand);
+        assert_eq!(plus[0].code, 0x18);
+        let bare_plus = parse_keys("+").unwrap();
+        assert_eq!(bare_plus[0].flags, F::empty());
+        assert_eq!(bare_plus[0].code, 0x18);
+        let shift_plus = parse_keys("shift++").unwrap();
+        assert_eq!(shift_plus[0].flags, F::CGEventFlagShift);
+        assert_eq!(shift_plus[0].code, 0x18);
+
+        assert!(parse_keys("").is_err());
+        assert!(parse_keys("   \t ").is_err());
+        assert!(parse_keys("cmd+definitelynotakey").is_err());
+        assert!(parse_keys("cmd+a notakey").is_err());
+        assert!(parse_keys("hyper+a").is_err());
+        // 只有一个末尾「+」时缺少真正的按键，不能把修饰键当成 + 号键发出去
+        assert_eq!(parse_keys("cmd+").unwrap_err(), ::djg_l10n::t!("没有指定按键"));
+        assert_eq!(parse_keys("shift+").unwrap_err(), ::djg_l10n::t!("没有指定按键"));
+        assert_eq!(parse_keys("ctrl+cmd+").unwrap_err(), ::djg_l10n::t!("没有指定按键"));
+        // 多字节字符后接 + 也不破坏 UTF-8 边界
+        assert!(parse_keys("你+").is_err());
+        assert!(parse_keys("cmd++").is_ok());
+    }
+
+    #[test]
+    fn blocked_reason_拦截危险组合键并允许普通键() {
+        let chord = |flags, code| Chord { flags, code, label: "test".into() };
+        assert!(blocked_reason(&chord(F::CGEventFlagCommand | F::CGEventFlagControl, 0x0C)).is_some());
+        assert!(blocked_reason(&chord(F::CGEventFlagCommand | F::CGEventFlagShift, 0x0C)).is_some());
+        assert!(blocked_reason(&chord(F::CGEventFlagCommand | F::CGEventFlagAlternate, 0x35)).is_some());
+        // cmd+ctrl+shift+q 优先报锁屏原因
+        assert_eq!(
+            blocked_reason(&chord(F::CGEventFlagCommand | F::CGEventFlagControl | F::CGEventFlagShift, 0x0C)),
+            Some(::djg_l10n::t!("这个组合键会锁定屏幕"))
+        );
+
+        assert!(blocked_reason(&chord(F::CGEventFlagCommand, 0x0C)).is_none());
+        assert!(blocked_reason(&chord(F::CGEventFlagControl | F::CGEventFlagShift, 0x0C)).is_none());
+        assert!(blocked_reason(&chord(F::CGEventFlagCommand, 0x35)).is_none());
+        assert!(blocked_reason(&chord(F::CGEventFlagCommand | F::CGEventFlagControl, 0x00)).is_none());
+    }
 }

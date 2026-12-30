@@ -1,0 +1,21 @@
+{
+  "protocol": { "major": 1, "minor": 0 },
+  "session_id": "s-history-1",
+  "run_id": "r-history-1",
+  "step": 1,
+  "max_steps": 10,
+  "state": { "phase": "review" },
+  "event": {
+    "type": "tools",
+    "results": [
+      {
+        "call_id": "call_1",
+        "name": "read",
+        "content": "def free_shipping(total):\n    return total > 50\n",
+        "is_error": false
+      }
+    ]
+  },
+  "injected": [],
+  "future_optional_field": "ignored"
+}

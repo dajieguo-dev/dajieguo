@@ -90,7 +90,8 @@ export default {
       }
 
       if (url.pathname === "/sync/v1/keys" && request.method === "PUT") {
-        const body = (await request.json().catch(() => ({}))) as { salt?: string; wrapped_dek?: string };
+        const rawBody = (await request.json().catch(() => ({}))) as { salt?: string; wrapped_dek?: string } | null;
+        const body = rawBody && typeof rawBody === "object" ? rawBody : {};
         const salt = typeof body.salt === "string" ? body.salt.trim() : "";
         const wrapped = typeof body.wrapped_dek === "string" ? body.wrapped_dek.trim() : "";
         if (!/^[A-Za-z0-9+/=_-]{20,40}$/.test(salt) || !/^[A-Za-z0-9+/=_-]{40,200}$/.test(wrapped)) {

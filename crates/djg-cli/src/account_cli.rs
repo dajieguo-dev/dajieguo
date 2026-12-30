@@ -314,3 +314,65 @@ fn open_system_browser(url: &str) {
     let res = std::process::Command::new("xdg-open").arg(url).spawn();
     let _ = res;
 }
+
+#[cfg(test)]
+mod account_cli_clap_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct AuthCli {
+        #[command(flatten)]
+        args: AuthArgs,
+    }
+
+    #[derive(Parser)]
+    struct SyncCli {
+        #[command(flatten)]
+        args: SyncArgs,
+    }
+
+    #[test]
+    fn auth_login_code_status_logout_clap_解析() {
+        let cli = AuthCli::try_parse_from(["djg", "login"]).unwrap();
+        let AuthAction::Login(login) = cli.args.action else { panic!("应为 login 子命令") };
+        assert_eq!(login.code, None);
+
+        let cli = AuthCli::try_parse_from(["djg", "login", "--code", " 12345678 "]).unwrap();
+        let AuthAction::Login(login) = cli.args.action else { panic!("应为 login 子命令") };
+        assert_eq!(login.code.as_deref(), Some(" 12345678 "));
+
+        assert!(matches!(AuthCli::try_parse_from(["djg", "status"]).unwrap().args.action, AuthAction::Status));
+        assert!(matches!(AuthCli::try_parse_from(["djg", "logout"]).unwrap().args.action, AuthAction::Logout));
+
+        assert!(AuthCli::try_parse_from(["djg"]).is_err());
+        assert!(AuthCli::try_parse_from(["djg", "login", "--code"]).is_err());
+        assert!(AuthCli::try_parse_from(["djg", "login", "12345678"]).is_err());
+    }
+
+    #[test]
+    fn sync_子命令默认值与标志位_clap_解析() {
+        let cli = SyncCli::try_parse_from(["djg", "pair"]).unwrap();
+        let SyncAction::Pair(pair) = cli.args.action else { panic!("应为 pair 子命令") };
+        assert_eq!(pair.mode, "merge-local");
+
+        let cli = SyncCli::try_parse_from(["djg", "pair", "--mode", "push-local"]).unwrap();
+        let SyncAction::Pair(pair) = cli.args.action else { panic!("应为 pair 子命令") };
+        assert_eq!(pair.mode, "push-local");
+
+        let cli = SyncCli::try_parse_from(["djg", "status", "--json"]).unwrap();
+        let SyncAction::Status(st) = cli.args.action else { panic!("应为 status 子命令") };
+        assert!(st.json);
+
+        let cli = SyncCli::try_parse_from(["djg", "secrets", "--disable", "--passphrase", "pw"]).unwrap();
+        let SyncAction::Secrets(sec) = cli.args.action else { panic!("应为 secrets 子命令") };
+        assert!(sec.disable);
+        assert_eq!(sec.passphrase.as_deref(), Some("pw"));
+
+        let cli = SyncCli::try_parse_from(["djg", "now"]).unwrap();
+        assert!(matches!(cli.args.action, SyncAction::Now));
+
+        assert!(SyncCli::try_parse_from(["djg"]).is_err());
+        assert!(SyncCli::try_parse_from(["djg", "status", "--extra"]).is_err());
+    }
+}

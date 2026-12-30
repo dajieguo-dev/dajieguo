@@ -1786,3 +1786,196 @@ mod tests {
         assert!(!work.contains(&Tab::Efficiency));
     }
 }
+
+#[cfg(test)]
+mod cost_center_extra_tests {
+    use std::collections::{BTreeMap, HashMap};
+
+    use djg_core::schedule::{Schedule, Task, WorkflowMember};
+    use djg_plugins::Config;
+    use djg_plugins::billing::{
+        Budget, BudgetMode, BudgetPeriod, BudgetScope, DailyLimit, LEGACY_DAILY, ModelRate, RequestRow,
+    };
+    use djg_plugins::workbench::Project;
+
+    use super::{
+        amounts_text, budget_text, cache_miss_label, clock, effective_prices, label_map, mode_label, mode_word, money,
+        parse_budget, purpose_label, remove_budget, state_label, state_tone,
+    };
+    use crate::theme::Tone;
+
+    fn row(state: &str, currency: Option<&str>, amount: Option<i128>, reserved: Option<i128>) -> RequestRow {
+        RequestRow {
+            request_id: "r1".into(),
+            started_at: 0,
+            state: state.into(),
+            purpose: "chat".into(),
+            attempt: 1,
+            provider_id: "p".into(),
+            model_id: "m".into(),
+            project_id: None,
+            project_name: None,
+            session_id: None,
+            root_session_id: None,
+            run_id: None,
+            task_id: None,
+            currency: currency.map(str::to_string),
+            amount,
+            reserved,
+            usage: Default::default(),
+            has_usage: false,
+            price_version: None,
+            price: None,
+            anomaly: None,
+        }
+    }
+
+    fn rate(provider: &str, model: &str, input: u64) -> ModelRate {
+        ModelRate {
+            provider_id: provider.into(),
+            model_id: model.into(),
+            currency: "USD".into(),
+            input,
+            cache_read: input / 2,
+            cache_write: input,
+            output: input * 2,
+            confirmed_on: None,
+            images_as_input: false,
+        }
+    }
+
+    #[test]
+    fn budget_parser_accepts_fullwidth_commas_case_and_window_extras() {
+        let parsed = parse_budget(" usd ， 12.345678 ， WARN ， month ， utc ", true).unwrap();
+        assert_eq!(parsed.currency, "USD");
+        assert_eq!(parsed.amount_micros, 12_345_678);
+        assert_eq!(parsed.mode, BudgetMode::Warn);
+        assert_eq!(parsed.period, BudgetPeriod::Month);
+        assert!(parsed.utc);
+
+        let text = budget_text(&parsed.currency, parsed.amount_micros, parsed.mode, parsed.period, parsed.utc);
+        let roundtrip = parse_budget(&text, true).unwrap();
+        assert_eq!(roundtrip.currency, parsed.currency);
+        assert_eq!(roundtrip.amount_micros, parsed.amount_micros);
+        assert_eq!(roundtrip.mode, parsed.mode);
+        assert_eq!(roundtrip.period, parsed.period);
+        assert_eq!(roundtrip.utc, parsed.utc);
+    }
+
+    #[test]
+    fn budget_parser_rejects_invalid_syntax_and_disallowed_extras() {
+        for bad in [
+            "",
+            "CNY, 10",
+            "CNY, 10, maybe",
+            "US, 10, stop",
+            "US1, 10, stop",
+            "CNY, -1, stop",
+            "CNY, 1.1234567, stop",
+            "CNY, abc, stop",
+            "CNY, 10, stop, year",
+        ] {
+            assert!(parse_budget(bad, true).is_err(), "should reject {bad:?}");
+        }
+        for extra in ["month", "day", "utc"] {
+            assert!(parse_budget(&format!("CNY, 10, stop, {extra}"), false).is_err());
+        }
+        assert!(parse_budget("CNY, 0, stop", false).is_ok());
+        assert_eq!(mode_word(BudgetMode::Stop), "stop");
+        assert_eq!(mode_word(BudgetMode::Warn), "warn");
+        assert!(!mode_label(BudgetMode::Stop).is_empty());
+    }
+
+    #[test]
+    fn amounts_text_skips_zero_entries_and_formats_sorted_currencies() {
+        let mut map = BTreeMap::new();
+        map.insert("USD".to_string(), 2_000_000_000_000i128);
+        map.insert("JPY".to_string(), 0);
+        map.insert("CNY".to_string(), 1_250_000_000_000i128);
+        assert_eq!(amounts_text(&map), "CNY 1.25 · USD 2.00");
+        assert_eq!(amounts_text(&BTreeMap::new()), "");
+    }
+
+    #[test]
+    fn request_money_and_state_mappings_cover_priced_and_unpriced_rows() {
+        let settled = row("settled", Some("CNY"), Some(1_230_000_000_000), None);
+        assert_eq!(money(&settled), "CNY 1.23");
+        assert_eq!(state_tone(&settled), Tone::Good);
+
+        let reserved = row("reserved", Some("USD"), None, Some(2_500_000_000_000));
+        assert!(money(&reserved).contains("USD 2.50"));
+        assert_eq!(state_tone(&reserved), Tone::Info);
+
+        let uncertain_priced = row("uncertain", Some("USD"), None, Some(1_000_000_000_000));
+        assert_eq!(state_tone(&uncertain_priced), Tone::Warn);
+        let uncertain_unpriced = row("uncertain", None, None, None);
+        assert_eq!(state_tone(&uncertain_unpriced), Tone::Quiet);
+        assert_eq!(state_label(&uncertain_unpriced), "未计价");
+
+        assert_eq!(money(&row("released", Some("USD"), Some(1), Some(1))), "无费用");
+        assert_eq!(money(&row("settled", Some("USD"), None, None)), "未计价");
+        assert!(!clock(0).is_empty());
+    }
+
+    #[test]
+    fn label_map_disambiguates_duplicate_projects_and_keeps_first_group_name() {
+        let projects = vec![
+            Project { id: "p1".into(), path: "/tmp/alpha/same".into(), name: "same".into(), present: true },
+            Project { id: "p2".into(), path: "/tmp/beta/same".into(), name: "same".into(), present: true },
+            Project { id: "p3".into(), path: "/tmp/solo".into(), name: "solo".into(), present: true },
+        ];
+        let mut t1 = Task::new("任务一", "p", Schedule::Daily { hour: 9, minute: 0 }, 0);
+        t1.id = "t1".into();
+        t1.workflow = Some(WorkflowMember::new("g1", "检查组甲"));
+        let mut t2 = Task::new("任务二", "p", Schedule::Daily { hour: 10, minute: 0 }, 0);
+        t2.id = "t2".into();
+        t2.workflow = Some(WorkflowMember::new("g1", "后出现的组名"));
+        let names: HashMap<String, String> = label_map(&projects, &[t1, t2]);
+        assert_ne!(names["p1"], names["p2"]);
+        assert!(names["p1"].contains("alpha"));
+        assert!(names["p2"].contains("beta"));
+        assert_eq!(names["p3"], "solo");
+        assert_eq!(names["t1"], "任务一");
+        assert_eq!(names["g1"], "检查组甲");
+    }
+
+    #[test]
+    fn effective_prices_and_budget_removal_keep_latest_and_clean_legacy() {
+        let mut cfg = Config::default();
+        cfg.billing.prices =
+            vec![rate("p1", "m1", 10), rate("p1", "m2", 20), rate("p1", "m1", 99), rate("p2", "m1", 7)];
+        let prices = effective_prices(&cfg);
+        assert_eq!(prices.len(), 3);
+        assert_eq!(prices.iter().find(|r| r.provider_id == "p1" && r.model_id == "m1").map(|r| r.input), Some(99));
+        assert_eq!(cfg.billing.rate_for("p1", "m1").map(|r| r.input), Some(99));
+
+        cfg.billing.daily_limit = Some(DailyLimit { currency: "CNY".into(), amount_micros: 1_000_000 });
+        for id in ["b1", LEGACY_DAILY] {
+            cfg.billing.budgets.push(Budget {
+                id: id.into(),
+                name: id.into(),
+                scope: BudgetScope::Global,
+                target: None,
+                period: BudgetPeriod::Day,
+                currency: "CNY".into(),
+                amount_micros: 1_000_000,
+                mode: BudgetMode::Stop,
+                utc: false,
+            });
+        }
+        remove_budget(&mut cfg, "b1");
+        assert_eq!(cfg.billing.budgets.len(), 1);
+        assert!(cfg.billing.daily_limit.is_some());
+        remove_budget(&mut cfg, LEGACY_DAILY);
+        assert!(cfg.billing.budgets.is_empty());
+        assert!(cfg.billing.daily_limit.is_none());
+    }
+
+    #[test]
+    fn labels_fall_back_or_return_localized_nonempty_text() {
+        assert_eq!(purpose_label("custom_purpose"), "custom_purpose");
+        assert!(!purpose_label("chat").is_empty());
+        assert_eq!(cache_miss_label("some_future_reason"), cache_miss_label("other_unknown"));
+        assert!(!cache_miss_label("compacted").is_empty());
+    }
+}

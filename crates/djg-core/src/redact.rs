@@ -490,10 +490,14 @@ impl Redactor {
         }
 
         for rule in config.custom_rules.iter().take(MAX_CUSTOM_RULES) {
-            let kind = rule.kind.trim();
-            if kind.is_empty() || rule.regex.is_empty() {
+            let raw_kind = rule.kind.trim();
+            if raw_kind.is_empty() || rule.regex.is_empty() {
                 continue;
             }
+            // 未先过 validate 时把非法 kind 字符替换为 _：既保证占位符可还原、不破坏 JSON，又不漏掉密钥脱敏
+            let kind: String =
+                raw_kind.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect();
+            let kind = kind.as_str();
             if !rule.prefix.is_empty() && !text.contains(&rule.prefix) {
                 continue;
             }
@@ -686,7 +690,7 @@ impl OwnedStreamingUnredactor {
 /// 检查字符串末尾是否有可能是尚未接收完的 `{{KIND_xxxxxxxx}}` 占位符前缀；
 /// 返回应该保留到下一个 chunk 的字节长度。
 fn holdback_len(s: &str) -> usize {
-    let max_lookback = 64.min(s.len());
+    let max_lookback = 128.min(s.len());
     let start_floor = s.len() - max_lookback;
     // 从末尾向前找 `{{`，同时保证切点落在 UTF-8 字符边界上
     let bytes = s.as_bytes();
@@ -694,7 +698,10 @@ fn holdback_len(s: &str) -> usize {
     while i > start_floor {
         if i >= 2 && bytes[i - 2] == b'{' && bytes[i - 1] == b'{' {
             let candidate = &s[i - 2..];
-            if !candidate.contains("}}") && candidate[2..].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            // 允许末尾已收到第一个右花括号（两个 `}` 被切到不同 chunk 的情形）
+            let inner = &candidate[2..];
+            let body = inner.strip_suffix('}').unwrap_or(inner);
+            if !candidate.contains("}}") && body.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
                 return candidate.len();
             }
             return 0;

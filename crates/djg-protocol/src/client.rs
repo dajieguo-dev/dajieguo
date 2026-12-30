@@ -52,31 +52,41 @@ pub enum ClientApprovalDecision {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", rename_all = "snake_case")]
 pub enum ClientRequest {
+    Ping,
+    Shutdown,
     Initialize {
         protocol_version: ProtocolVersion,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         client_name: Option<String>,
     },
+    #[serde(rename = "session/create", alias = "session_create")]
     SessionCreate {
         workspace: String,
     },
+    #[serde(rename = "session/list", alias = "session_list")]
     SessionList,
+    #[serde(rename = "session/resume", alias = "session_resume")]
     SessionResume {
         session_id: String,
     },
+    #[serde(rename = "run/start", alias = "run_start")]
     RunStart {
         session_id: String,
         text: String,
     },
+    #[serde(rename = "run/cancel", alias = "run_cancel")]
     RunCancel {
         target: ClientRunTarget,
     },
+    #[serde(rename = "run/pause", alias = "run_pause")]
     RunPause {
         target: ClientRunTarget,
     },
+    #[serde(rename = "run/resume", alias = "run_resume")]
     RunResume {
         target: ClientRunTarget,
     },
+    #[serde(rename = "approval/resolve", alias = "approval_resolve")]
     ApprovalResolve {
         interaction_id: String,
         call_id: String,
@@ -84,6 +94,7 @@ pub enum ClientRequest {
         policy_revision: WireRevision,
         decision: ClientApprovalDecision,
     },
+    #[serde(rename = "question/resolve", alias = "question_resolve")]
     QuestionResolve {
         interaction_id: String,
         call_id: String,
@@ -92,6 +103,7 @@ pub enum ClientRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         answers: Option<Vec<Vec<String>>>,
     },
+    #[serde(rename = "event/subscribe", alias = "event_subscribe")]
     EventSubscribe {
         session_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -124,6 +136,9 @@ pub struct ClientError {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientResponse {
+    Pong {
+        pong: bool,
+    },
     Initialized {
         protocol_version: ProtocolVersion,
         capabilities: Vec<String>,
@@ -132,6 +147,8 @@ pub enum ClientResponse {
         session_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_seq: Option<WireRevision>,
     },
     Sessions {
         sessions: Vec<SessionSummary>,
@@ -140,6 +157,8 @@ pub enum ClientResponse {
         session_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         run_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<ClientRunTarget>,
     },
     Control {
         result: String,
@@ -198,6 +217,8 @@ pub enum ClientNotification {
         status: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         finish_reason: Option<FinishReason>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
     },
 }
 

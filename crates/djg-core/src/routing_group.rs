@@ -242,8 +242,10 @@ fn has_cycle<'a>(
     stack: &mut Vec<&'a str>,
     depth: usize,
 ) -> bool {
-    if depth >= MAX_GROUP_DEPTH {
-        return true;
+    // 与 expand_inner 的深度口径一致：超过展开深度的成员本就不展开，不能当成循环误报；
+    // 真正的环由下面 stack.contains 判定。
+    if depth > MAX_GROUP_DEPTH {
+        return false;
     }
     let Some(group) = map.get(id) else { return false };
     for member in &group.members {

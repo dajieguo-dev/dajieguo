@@ -56,3 +56,6 @@ office_oxide = "0.1.17"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+djg-sdk.workspace = true

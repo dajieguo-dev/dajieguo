@@ -24,9 +24,9 @@ pub struct HarnessProfile {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub driver: Option<String>,
-    /// 仅允许的工具名集合；为空表示不额外收窄。
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub allow_tools: BTreeSet<String>,
+    /// 省略表示不额外限制；显式空集合表示禁止全部工具。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_tools: Option<BTreeSet<String>>,
     /// 禁止的工具名集合（优先于 `allow_tools`）。
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub deny_tools: BTreeSet<String>,
@@ -61,7 +61,7 @@ impl HarnessProfile {
             version: HARNESS_PROFILE_VERSION,
             name: "minimal".into(),
             driver: None,
-            allow_tools: ["read", "list", "grep"].into_iter().map(str::to_owned).collect(),
+            allow_tools: Some(["read", "ls", "grep"].into_iter().map(str::to_owned).collect()),
             deny_tools: BTreeSet::new(),
             confirm_tools: BTreeSet::new(),
             max_steps: Some(20),
@@ -74,8 +74,8 @@ impl HarnessProfile {
         Self {
             version: HARNESS_PROFILE_VERSION,
             name: "reviewer".into(),
-            driver: None,
-            allow_tools: ["read", "list", "grep"].into_iter().map(str::to_owned).collect(),
+            driver: Some("reviewer".into()),
+            allow_tools: Some(["read", "ls", "grep"].into_iter().map(str::to_owned).collect()),
             deny_tools: ["edit", "write", "bash", "delete"].into_iter().map(str::to_owned).collect(),
             confirm_tools: BTreeSet::new(),
             max_steps: Some(30),
@@ -89,7 +89,7 @@ impl HarnessProfile {
             version: HARNESS_PROFILE_VERSION,
             name: "plan-execute-verify".into(),
             driver: None,
-            allow_tools: BTreeSet::new(),
+            allow_tools: None,
             deny_tools: BTreeSet::new(),
             confirm_tools: ["edit", "write", "bash"].into_iter().map(str::to_owned).collect(),
             max_steps: Some(40),
@@ -116,6 +116,15 @@ impl HarnessProfile {
                 return Err(ProfileError { field: "driver", message: format!("unknown driver '{driver}'") });
             }
         }
+        for (field, names) in [
+            ("allow_tools", self.allow_tools.as_ref()),
+            ("deny_tools", Some(&self.deny_tools)),
+            ("confirm_tools", Some(&self.confirm_tools)),
+        ] {
+            if names.is_some_and(|ns| ns.iter().any(|n| !Self::valid_tool_name(n))) {
+                return Err(ProfileError { field, message: "invalid tool name".into() });
+            }
+        }
         if let Some(steps) = self.max_steps
             && (steps == 0 || steps > MAX_PROFILE_STEPS)
         {
@@ -135,22 +144,41 @@ impl HarnessProfile {
         Ok(())
     }
 
+    pub fn valid_tool_name(name: &str) -> bool {
+        !name.is_empty()
+            && !name.contains([',', '*', '?', '[', ']'])
+            && !name.contains(char::is_control)
+            && !name.contains(char::is_whitespace)
+    }
+
     /// 按工具名交集/差集语义判断该 Profile 是否允许调用某工具。
     pub fn allows_tool(&self, name: &str) -> bool {
         if self.deny_tools.contains(name) {
             return false;
         }
-        self.allow_tools.is_empty() || self.allow_tools.contains(name)
+        self.allow_tools.as_ref().is_none_or(|allowed| allowed.contains(name))
+    }
+
+    /// 限额作用于每次读取的宿主设置，不改写配置，也不能提高宿主上限。
+    pub fn restrict_settings(&self, settings: &mut crate::RuntimeSettings) {
+        if let Some(limit) = self.max_steps {
+            settings.max_steps = settings.max_steps.min(limit as u32);
+        }
+        if let Some(limit) = self.max_parallel_tools {
+            settings.max_parallel_tools = settings.max_parallel_tools.min(limit);
+        }
+    }
+
+    pub fn restrict_allow(&self, other: Option<&BTreeSet<String>>) -> Option<BTreeSet<String>> {
+        match (&self.allow_tools, other) {
+            (Some(a), Some(b)) => Some(a.intersection(b).cloned().collect()),
+            (a, b) => a.clone().or_else(|| b.cloned()),
+        }
     }
 
     /// 与另一份 Profile 合并（收窄交集，限额取最小值）。
     pub fn intersect(&self, other: &Self) -> Self {
-        let allow_tools = match (self.allow_tools.is_empty(), other.allow_tools.is_empty()) {
-            (true, true) => BTreeSet::new(),
-            (true, false) => other.allow_tools.clone(),
-            (false, true) => self.allow_tools.clone(),
-            (false, false) => self.allow_tools.intersection(&other.allow_tools).cloned().collect(),
-        };
+        let allow_tools = self.restrict_allow(other.allow_tools.as_ref());
         let mut deny_tools = self.deny_tools.clone();
         deny_tools.extend(other.deny_tools.iter().cloned());
         let mut confirm_tools = self.confirm_tools.clone();
@@ -227,13 +255,25 @@ mod tests {
     }
 
     #[test]
+    fn disjoint_allow_lists_deny_everything_even_after_roundtrip() {
+        let a = HarnessProfile::builtin_minimal();
+        let b: HarnessProfile =
+            serde_json::from_value(json!({"version":1,"name":"other","allow_tools":["edit"]})).unwrap();
+        let merged: HarnessProfile = serde_json::from_value(serde_json::to_value(a.intersect(&b)).unwrap()).unwrap();
+        for tool in ["read", "edit", "bash"] {
+            assert!(!merged.allows_tool(tool));
+            assert!(!merged.intersect(&a).allows_tool(tool));
+        }
+    }
+
+    #[test]
     fn intersect_narrows_tools_and_takes_min_limits() {
         let a = HarnessProfile::builtin_minimal();
         let b = HarnessProfile {
             version: 1,
             name: "tight".into(),
             driver: None,
-            allow_tools: ["read", "edit"].into_iter().map(str::to_owned).collect(),
+            allow_tools: Some(["read", "edit"].into_iter().map(str::to_owned).collect()),
             deny_tools: ["grep"].into_iter().map(str::to_owned).collect(),
             confirm_tools: BTreeSet::new(),
             max_steps: Some(5),

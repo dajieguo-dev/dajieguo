@@ -353,6 +353,7 @@ struct Translator {
     last_index: usize,
     next_index: usize,
     seen_tool_ids: Vec<String>,
+    tool_id_indices: std::collections::HashMap<String, usize>,
 }
 
 fn parse_usage(u: &Value) -> Usage {
@@ -424,19 +425,23 @@ impl Translator {
                     let index = match tc.get("index").and_then(Value::as_u64) {
                         Some(i) => i as usize,
                         None => match &id {
-                            // 没有 index 的服务：靠 id 变化判断是不是新调用。
-                            Some(id) if !self.seen_tool_ids.contains(id) => {
-                                let i = self.next_index;
-                                self.next_index += 1;
-                                i
-                            }
-                            _ => self.last_index,
+                            // 没有 index 的服务：记住每个 id 对应的下标，交错续片才能归回原工具。
+                            Some(id) => match self.tool_id_indices.get(id) {
+                                Some(&i) => i,
+                                None => {
+                                    let i = self.next_index;
+                                    self.tool_id_indices.insert(id.clone(), i);
+                                    i
+                                }
+                            },
+                            None => self.last_index,
                         },
                     };
                     if let Some(id) = &id
                         && !self.seen_tool_ids.contains(id)
                     {
                         self.seen_tool_ids.push(id.clone());
+                        self.tool_id_indices.entry(id.clone()).or_insert(index);
                         self.next_index = self.next_index.max(index + 1);
                     }
                     self.last_index = index;

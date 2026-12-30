@@ -212,13 +212,15 @@ fn parse_cron(expr: &str) -> Result<Calendar, String> {
     if weekdays & (1 << 7) != 0 {
         weekdays = (weekdays | 1) & !(1 << 7);
     }
+    // `?` 与 `*` 一样表示该段不限制，不能把 `?` 当成受限字段触发「日或周」二选一逻辑
+    let wildcard = |s: &str| s.starts_with('*') || s == "?";
     Ok(Calendar {
         minutes: parse_field(minute, ::djg_l10n::t!("分"), 0, 59, &[])?,
         hours: parse_field(hour, ::djg_l10n::t!("时"), 0, 23, &[])? as u32,
         days: parse_field(day, ::djg_l10n::t!("日"), 1, 31, &[])? as u32,
         months: parse_field(month, ::djg_l10n::t!("月"), 1, 12, &MONTH_NAMES)? as u16,
         weekdays: weekdays as u8,
-        either_day: !day.starts_with('*') && !weekday.starts_with('*'),
+        either_day: !wildcard(day) && !wildcard(weekday),
         clamp_day: false,
     })
 }
@@ -495,7 +497,9 @@ impl Schedule {
     /// 同 [`Schedule::next_after`]，时区由调用方给。
     pub fn next_in<Tz: TimeZone>(&self, tz: &Tz, after_ms: i64) -> Option<i64> {
         match self {
-            Schedule::Every { minutes } => Some(after_ms + i64::from((*minutes).max(1)) * 60_000),
+            Schedule::Every { minutes } => {
+                Some(after_ms.saturating_add(i64::from((*minutes).max(1)).saturating_mul(60_000)))
+            }
             Schedule::Once { at } => (*at > after_ms).then_some(*at),
             _ => {
                 let calendar = self.calendar().ok()??;

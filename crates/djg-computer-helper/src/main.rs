@@ -81,8 +81,12 @@ mod app {
     }
 
     fn parse_args() -> Args {
+        parse_args_from(std::env::args().skip(1))
+    }
+
+    fn parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> Args {
         let mut args = Args { dir: None, parent_pid: None, status: false, locale: None };
-        let mut it = std::env::args().skip(1);
+        let mut it = iter.into_iter();
         while let Some(a) = it.next() {
             match a.as_str() {
                 "--dir" => args.dir = it.next().map(PathBuf::from),
@@ -97,11 +101,20 @@ mod app {
 
     /// 主程序默认的数据目录：`$DAJIEGUO_HOME/computer`，没设就是 `~/.dajieguo/computer`。
     fn default_dir() -> Option<PathBuf> {
-        let home = std::env::var_os("DAJIEGUO_HOME")
+        default_dir_from(std::env::var_os("DAJIEGUO_HOME"), std::env::var_os("HOME"))
+    }
+
+    fn default_dir_from(home: Option<std::ffi::OsString>, user_home: Option<std::ffi::OsString>) -> Option<PathBuf> {
+        let home = home
             .map(PathBuf::from)
             .filter(|p| !p.as_os_str().is_empty())
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".dajieguo")))?;
+            .or_else(|| user_home.map(|h| PathBuf::from(h).join(".dajieguo")))?;
         Some(home.join("computer"))
+    }
+
+    /// 可执行文件外面套了两层以上 `.app`（例如位于另一个 App 的 Helpers 里）。
+    fn nested_in_app(exe: &Path) -> bool {
+        exe.ancestors().filter(|p| p.extension().is_some_and(|e| e == "app")).count() > 1
     }
 
     /// 同一时刻只留一个辅助进程。重启窗口中旧进程删掉 socket 后可能尚未完全 exit 释放 flock，
@@ -196,7 +209,7 @@ mod app {
         ));
         // 住在别的 App 包里面时，系统会把「屏幕录制」算到最外层的 App 头上，用户给辅助程序打的勾不会生效
         // （主程序会把它复制到包外面再启动，见 djg-computer 的 client.rs）。
-        if exe.ancestors().filter(|p| p.extension().is_some_and(|e| e == "app")).count() > 1 {
+        if nested_in_app(&exe) {
             log("注意：辅助程序在另一个 App 包里面运行，屏幕录制授权会被系统算在最外层的 App 头上");
         }
 
@@ -215,6 +228,134 @@ mod app {
         let app = NSApplication::sharedApplication(mtm);
         app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
         app.run();
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use super::*;
+
+        struct TempDir(PathBuf);
+
+        impl TempDir {
+            fn new(tag: &str) -> Self {
+                static NEXT: AtomicU64 = AtomicU64::new(0);
+                let path = PathBuf::from("/tmp").join(format!(
+                    "djg-helper-main-{tag}-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                ));
+                std::fs::create_dir_all(&path).unwrap();
+                Self(path)
+            }
+        }
+
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn args(list: &[&str]) -> Args {
+            parse_args_from(list.iter().map(|s| s.to_string()))
+        }
+
+        #[test]
+        fn 参数解析_各选项与缺省值() {
+            let empty = args(&[]);
+            assert!(empty.dir.is_none() && empty.parent_pid.is_none() && !empty.status && empty.locale.is_none());
+
+            let full = args(&[
+                "--dir",
+                "/tmp/djg-test",
+                "--parent-pid",
+                "4242",
+                "--status",
+                "--locale",
+                "en",
+                "--unknown-flag",
+                "ignored",
+            ]);
+            assert_eq!(full.dir.as_deref(), Some(Path::new("/tmp/djg-test")));
+            assert_eq!(full.parent_pid, Some(4242));
+            assert!(full.status);
+            assert_eq!(full.locale.as_deref(), Some("en"));
+
+            // 非数字 pid 与缺失参数值不 panic，落到默认值
+            assert_eq!(args(&["--parent-pid", "abc"]).parent_pid, None);
+            assert_eq!(args(&["--parent-pid", "-1"]).parent_pid, Some(-1));
+            let trailing = args(&["--dir"]);
+            assert!(trailing.dir.is_none());
+            assert_eq!(args(&["--locale"]).locale, None);
+            // 重复指定以后面的为准
+            assert_eq!(args(&["--dir", "/tmp/a", "--dir", "/tmp/b"]).dir.as_deref(), Some(Path::new("/tmp/b")));
+        }
+
+        #[test]
+        fn 默认目录_环境变量优先级与空值回退() {
+            assert_eq!(
+                default_dir_from(Some("/tmp/custom".into()), Some("/Users/x".into())),
+                Some(PathBuf::from("/tmp/custom/computer"))
+            );
+            assert_eq!(
+                default_dir_from(Some("".into()), Some("/Users/x".into())),
+                Some(PathBuf::from("/Users/x/.dajieguo/computer"))
+            );
+            assert_eq!(
+                default_dir_from(None, Some("/Users/x".into())),
+                Some(PathBuf::from("/Users/x/.dajieguo/computer"))
+            );
+            assert_eq!(default_dir_from(Some("".into()), None), None);
+            assert_eq!(default_dir_from(None, None), None);
+        }
+
+        #[test]
+        fn 嵌套_app_包判断() {
+            assert!(!nested_in_app(Path::new("/Applications/Foo.app/Contents/MacOS/foo")));
+            assert!(nested_in_app(Path::new("/Applications/Foo.app/Contents/Helpers/Bar.app/Contents/MacOS/bar")));
+            assert!(!nested_in_app(Path::new("/usr/local/bin/foo")));
+            // 只有目录名含 .app 字样但扩展名不同不算
+            assert!(!nested_in_app(Path::new("/tmp/app.dir/Foo.app/Contents/MacOS/foo")));
+        }
+
+        #[test]
+        fn 日志初始化_大文件截断小文件追加() {
+            let dir = TempDir::new("log");
+            let path = dir.0.join(LOG_FILE);
+            std::fs::write(&path, vec![b'x'; 513 * 1024]).unwrap();
+            init_log(&dir.0);
+            log("after truncate");
+            // File 无缓冲，writeln 已直接写入 fd
+            let meta = std::fs::metadata(&path).unwrap();
+            assert!(meta.len() < 1024, "超过 512 KiB 的日志应被截断，实际 {} 字节", meta.len());
+            let content = std::fs::read_to_string(&path).unwrap();
+            assert!(content.contains("after truncate"));
+
+            // 小文件不截断，继续追加
+            std::fs::write(&path, b"old line\n").unwrap();
+            // 先把全局句柄清掉再重新打开同一文件
+            *LOG.lock().unwrap() = None;
+            init_log(&dir.0);
+            log("new line");
+            let content = std::fs::read_to_string(&path).unwrap();
+            assert!(content.starts_with("old line\n"), "小日志应保留原有内容：{content}");
+            assert!(content.contains("new line"));
+            *LOG.lock().unwrap() = None;
+        }
+
+        #[test]
+        fn 单实例锁_冲突时返回_none() {
+            let dir = TempDir::new("lock");
+            let first = acquire_lock(&dir.0).expect("首次加锁成功");
+            assert!(dir.0.join(LOCK_FILE).exists());
+            // 同进程内另开一个文件描述符再抢锁，flock 同样互斥（重试约 1.5s 后放弃）
+            let second = acquire_lock(&dir.0);
+            assert!(second.is_none());
+            drop(first);
+            let third = acquire_lock(&dir.0).expect("释放后能重新加锁");
+            drop(third);
+        }
     }
 }
 

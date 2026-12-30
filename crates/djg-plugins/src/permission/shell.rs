@@ -17,6 +17,8 @@ pub struct Segment {
 #[derive(Debug, Clone, Default)]
 pub struct Analysis {
     pub segments: Vec<Segment>,
+    /// 被展开分析的 `sh -c` / `eval` 外层包装命令段，供禁止规则同时检查外层命令本身。
+    pub wrappers: Vec<Segment>,
     /// 含命令替换、heredoc、进程替换、子 shell、未闭合引号等无法静态分析的结构。
     pub complex: bool,
     /// 有写文件的重定向（`> f`、`>> f`；`> /dev/null` 与 `2>&1` 不算）。
@@ -126,10 +128,12 @@ fn push_segment(words: Vec<String>, piped: bool, a: &mut Analysis, depth: usize)
             && let Some(pos) = words.iter().position(|t| t.starts_with('-') && !t.starts_with("--") && t.contains('c'))
             && let Some(script) = words.get(pos + 1)
         {
+            a.wrappers.push(Segment { words: words.clone(), piped });
             parse_into(script, a, depth + 1);
             return;
         }
         if name == "eval" && words.len() > 1 {
+            a.wrappers.push(Segment { words: words.clone(), piped });
             parse_into(&words[1..].join(" "), a, depth + 1);
             return;
         }
@@ -333,8 +337,18 @@ fn parse_into(cmd: &str, a: &mut Analysis, depth: usize) {
 
 // ---------------------------------------------------------------- 只读判断
 
-fn has_flag(tokens: &[String], flags: &[&str]) -> bool {
-    tokens.iter().skip(1).any(|t| flags.contains(&t.as_str()))
+fn lexical_normalize(path: &str) -> std::path::PathBuf {
+    let mut out = std::path::PathBuf::new();
+    for comp in Path::new(path).components() {
+        match comp {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 fn positional_count(tokens: &[String]) -> usize {
@@ -407,10 +421,15 @@ const SIMPLE_READONLY: &[&str] = &[
 ];
 
 fn trusted_dir(cmd: &str) -> bool {
-    !cmd.contains('/')
-        || ["/bin/", "/usr/bin/", "/usr/local/bin/", "/opt/homebrew/bin/", "/usr/sbin/", "/sbin/"]
-            .iter()
-            .any(|d| cmd.starts_with(d))
+    if !cmd.contains('/') {
+        return true;
+    }
+    // 先做词法归一化，避免 /usr/bin/../tmp/... 靠字符串前缀混进可信目录
+    let normalized = lexical_normalize(cmd);
+    let text = normalized.to_string_lossy();
+    ["/bin/", "/usr/bin/", "/usr/local/bin/", "/opt/homebrew/bin/", "/usr/sbin/", "/sbin/"]
+        .iter()
+        .any(|d| text.starts_with(d))
 }
 
 fn git_readonly(t: &[String]) -> bool {
@@ -481,7 +500,7 @@ pub fn readonly_segment(t: &[String]) -> bool {
         return true;
     }
     match name {
-        "sort" => !has_flag(t, &["-o"]) && !t.iter().any(|x| x.starts_with("--output")),
+        "sort" => !t.iter().skip(1).any(|x| x.starts_with("-o") || x.starts_with("--output")),
         "uniq" => positional_count(t) <= 1,
         "find" => !t.iter().any(|x| {
             matches!(
@@ -491,8 +510,8 @@ pub fn readonly_segment(t: &[String]) -> bool {
         }),
         "git" => git_readonly(t),
         "rg" | "grep" | "egrep" | "fgrep" | "ag" => !t.iter().any(|x| x.starts_with("--pre")),
-        "date" => !has_flag(t, &["-s", "--set"]),
-        "tree" => !has_flag(t, &["-o"]),
+        "date" => !t.iter().skip(1).any(|x| x.starts_with("-s") || x.starts_with("--set")),
+        "tree" => !t.iter().skip(1).any(|x| x.starts_with("-o")),
         "cargo" => matches!(
             t.get(1).map(String::as_str),
             Some("metadata") | Some("tree") | Some("--version") | Some("-V") | Some("version")
