@@ -1147,7 +1147,7 @@ mod tests {
         let cut = truncate_preview(&raw, MAX_PREVIEW_CHARS);
         assert!(cut.chars().count() > MAX_PREVIEW_CHARS);
         assert!(cut.starts_with(&"中".repeat(100)));
-        assert!(cut.contains("预览内容过长已截断"));
+        assert!(cut.contains(::djg_l10n::t!("（预览内容过长已截断，完整内容请点击「用默认应用打开」查看）")));
         assert_eq!(truncate_preview("短文本", MAX_PREVIEW_CHARS), "短文本");
     }
 
@@ -1161,7 +1161,10 @@ mod tests {
         assert!(!md.contains("尾空列"), "all-empty trailing column should be dropped: {md}");
 
         let no_header = csv_markdown_preview(",值\n甲,乙\n", ',');
-        assert!(no_header.starts_with("| 列 1 | 值 |"), "empty header should get 列 N: {no_header}");
+        assert!(
+            no_header.starts_with(&format!("| {} | 值 |", ::djg_l10n::t!("列 {}", 1))),
+            "empty header should get 列 N: {no_header}"
+        );
 
         let tsv = csv_markdown_preview("列A\t列B\n1\t\"2\t3\"\n", '\t');
         assert!(tsv.contains("| 1 | 2 3 |"), "tsv delimiter failed: {tsv}");
@@ -1178,7 +1181,7 @@ mod tests {
         let wide_md = csv_markdown_preview(&wide, ',');
         assert!(wide_md.contains("64"), "col limit hint missing");
 
-        assert_eq!(csv_markdown_preview("", ','), "没有可预览的表格内容");
+        assert_eq!(csv_markdown_preview("", ','), ::djg_l10n::t!("没有可预览的表格内容"));
     }
 
     #[test]
@@ -1328,13 +1331,15 @@ mod tests {
         assert!(sections[0].title.contains('1') && sections[0].title.contains("10"), "{}", sections[0].title);
         assert!(sections[1].title.contains("11"), "{}", sections[1].title);
         assert!(
-            sections[0].markdown.contains("## 第 1 页") && sections[0].markdown.contains("PageNumber10"),
+            sections[0].markdown.contains(&format!("## {}", ::djg_l10n::t!("第 {} 页", 1)))
+                && sections[0].markdown.contains("PageNumber10"),
             "{}",
             sections[0].markdown
         );
         assert!(!sections[0].markdown.contains("PageNumber11"), "第 11 页不应混进前 10 页组");
         assert!(
-            sections[1].markdown.contains("## 第 11 页") && sections[1].markdown.contains("PageNumber11"),
+            sections[1].markdown.contains(&format!("## {}", ::djg_l10n::t!("第 {} 页", 11)))
+                && sections[1].markdown.contains("PageNumber11"),
             "{}",
             sections[1].markdown
         );

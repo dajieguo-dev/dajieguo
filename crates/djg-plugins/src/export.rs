@@ -1566,10 +1566,11 @@ mod tests {
             total: 3, exported: 1, empty: 1, failed: 1
         )));
         assert!(index.contains(&format!("## {}", ::djg_l10n::t!("没有导出的会话"))));
-        assert!(index.contains(&format!(
-            "空的会话（{}）：{}",
-            &empty[empty.len() - ID_SUFFIX..],
-            ::djg_l10n::t!("没有对话内容")
+        assert!(index.contains(&::djg_l10n::t!(
+            "{title}（{id}）：{reason}";
+            title: "空的会话",
+            id: &empty[empty.len() - ID_SUFFIX..],
+            reason: ::djg_l10n::t!("没有对话内容")
         )));
         assert!(index.contains(&::djg_l10n::t!("失败：{reason}"; reason: ::djg_l10n::t!("会话不存在或已被删除"))));
         assert!(index.contains(::djg_l10n::t!(
@@ -1746,7 +1747,16 @@ mod tests {
         assert!(text.contains(::djg_l10n::t!("记录文件有异常，下面是能读出来的部分，可能不完整。")));
         let index = read(&folder, "index.md");
         assert!(index.contains(::djg_l10n::t!("记录有异常，可能不完整")));
-        assert!(index.contains(&format!("读不了（{}）", &unreadable[unreadable.len() - ID_SUFFIX..])));
+        let unreadable_reason = match &report.items[1].outcome {
+            Outcome::Failed(reason) => ::djg_l10n::t!("失败：{reason}"; reason: reason.as_str()),
+            other => panic!("expected Failed outcome, got {other:?}"),
+        };
+        assert!(index.contains(&::djg_l10n::t!(
+            "{title}（{id}）：{reason}";
+            title: "读不了",
+            id: &unreadable[unreadable.len() - ID_SUFFIX..],
+            reason: cell(&unreadable_reason)
+        )));
     }
 
     fn snapshot(dir: &Path) -> Vec<(String, Vec<u8>)> {
@@ -2019,7 +2029,8 @@ mod answer_zip_tests {
             assert!(name.split('/').all(|seg| seg != ".."), "不能有 .. 分量：{name}");
             assert!(!name.contains(':'), "不能有盘符：{name}");
         }
-        assert!(names.contains(&"清单.md".to_owned()));
+        let manifest_name = ::djg_l10n::t!("清单.md");
+        assert!(names.contains(&manifest_name.to_owned()));
 
         let read_entry = |archive: &mut zip::ZipArchive<fs::File>, name: &str| {
             let mut buf = Vec::new();
@@ -2030,7 +2041,7 @@ mod answer_zip_tests {
         assert_eq!(read_entry(&mut archive, "同名-2.txt"), text2);
         assert_eq!(read_entry(&mut archive, "子目录/数据.bin"), bytes_bin);
         assert_eq!(read_entry(&mut archive, "evil.sh"), b"echo hello");
-        let manifest = String::from_utf8(read_entry(&mut archive, "清单.md")).unwrap();
+        let manifest = String::from_utf8(read_entry(&mut archive, manifest_name)).unwrap();
         assert!(manifest.contains(::djg_l10n::t!("未找到已跳过")), "{manifest}");
         assert!(manifest.contains(&missing.display().to_string()), "{manifest}");
         assert!(manifest.contains("同名-2.txt"), "{manifest}");
