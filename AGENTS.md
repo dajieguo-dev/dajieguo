@@ -106,6 +106,8 @@ git tag v0.8.0 && git push origin v0.8.0
 
 GitHub Actions 发版（`.github/workflows/release.yml`）可选 Secrets：
 - macOS 签名与公证（齐全且存在 `packaging/release-notes/<版本>.html` 时自动启用 `--sparkle`；缺失则自动降级为 ad-hoc 签名打 `.dmg`）：`APPLE_CERTIFICATE`、`APPLE_CERTIFICATE_PASSWORD`、`APPLE_SIGNING_IDENTITY`（可选），以及公证凭据二选一：`APPLE_API_KEY` + `APPLE_API_ISSUER` + `APPLE_API_KEY_BASE64`，或 `APPLE_ID` + `APPLE_PASSWORD` + `APPLE_TEAM_ID`。
+- Sparkle 更新源签名（可选）：`SPARKLE_PRIVATE_KEY`（通过 stdin 传给 `sign_update --ed-key-file -`，不落盘）；配置后 `release.yml` 会同时生成并上传 `appcast-arm64.xml` / `appcast-x64.xml`；各平台 `<target>.json` 由 `scripts/generate-release-feeds.py` 自动生成并上传至 GitHub Release。
+- Cloudflare 域名转发：`packaging/release-proxy/`（`dajieguo-releases` Worker）使用 `cd packaging/release-proxy && cf build && cf deploy` 部署，将 `dajieguo.dev/releases/*`、`dajieguo.dev/download/*`（及 `www.`）和 `download.dajieguo.dev/*` 转发到 GitHub Releases，未发布到 GitHub 的旧版本/元数据自动回退原 `dajieguo-site` 与 R2。
 - 推送带预发布后缀的 tag（如 `v0.8.0-rc.1`）会自动标记为 GitHub Pre-release；也可手动触发 `release.yml` 并选择 `draft` / `prerelease`。
 
 各平台构建与打包约定：

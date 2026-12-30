@@ -6,8 +6,8 @@
 #     --binary <路径>              用指定的二进制，不按 --arch 去 target/ 下找
 #     --helper <路径>              用指定的电脑操作辅助程序二进制（默认同样按 --arch 找）
 #     --notarize | --no-notarize   强制公证（缺凭据就报错）/ 只签名不公证；默认有凭据才公证
-#     --sparkle                    官网发布用：带上 Sparkle 自动更新，并额外生成更新用的 .zip 与更新说明 .html
-#                                  （要求 Developer ID 签名和公证；更新说明取自 packaging/release-notes/<版本>.html）
+#     --sparkle                    发布用：带上 Sparkle 自动更新，并额外生成更新用的 .zip 与更新说明 .html
+#                                  （要求 Developer ID 签名和公证；更新说明取自 packaging/release-notes/<版本>.html；更新源由 GitHub Releases 发布并经 Cloudflare 转发）
 #     --app-only --out <目录>      只生成签好名的 大结果.app 放进目录，不打 dmg（本机试用、测试更新用）
 #
 # 签名和公证全靠环境变量；一个都不设时只做 ad-hoc 签名：本机能跑，发给别人会被 Gatekeeper 拦下。

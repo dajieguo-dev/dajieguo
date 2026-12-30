@@ -26,6 +26,7 @@ dist/
 # Cloudflare 本地开发状态与依赖
 .wrangler/
 account/node_modules/
+packaging/release-proxy/node_modules/
 
 # 本地开发和账号联调凭据，保留可提交的示例文件
 .env.*

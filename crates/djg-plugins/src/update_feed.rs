@@ -1,7 +1,8 @@
-//! 检查官网上有没有新版本：Windows 与 Linux 用（macOS 的更新由 Sparkle 负责）。
+//! 检查有没有新版本：Windows 与 Linux 用（macOS 的更新由 Sparkle 负责）。
 //!
-//! 官网给每个平台发布一份 `releases/<系统>-<架构>.json`，里面有最新版本号。
-//! 这里只负责取到它、和当前版本比一比；下载与安装由用户到官网的下载页自己完成。
+//! 更新源（`releases/<系统>-<架构>.json`）由 GitHub Releases 发布，经 Cloudflare Worker
+//! 保持在 `https://dajieguo.dev/releases` 对外转发。
+//! 这里只负责取到它、和当前版本比一比；下载与安装由用户到下载页自己完成。
 
 use std::time::Duration;
 

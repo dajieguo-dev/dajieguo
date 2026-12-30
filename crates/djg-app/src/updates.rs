@@ -1,12 +1,12 @@
 //! 自动更新。
 //!
 //! macOS 上用打进 .app 的 Sparkle 2：更新源、验签公钥与检查周期写在 Info.plist 里，
-//! 官网的 `releases/appcast-<架构>.xml` 指向签过名的更新包；检查、下载、验签、安装与重启的界面都是 Sparkle 自带的。
+//! `releases/appcast-<架构>.xml` 由 GitHub Releases 发布并经 Cloudflare 转发在原域名 `dajieguo.dev` 下，指向签过名的更新包；检查、下载、验签、安装与重启的界面都是 Sparkle 自带的。
 //!
 //! Sparkle.framework 只有 `scripts/macos/package.sh --sparkle` 打出来的包里才有。
 //! `cargo run` 的开发版没有它：这时「检查更新」改为打开官网的下载页。
 //!
-//! Windows 与 Linux 没有 Sparkle：启动时和之后每天一次，从官网的 `releases/<系统>-<架构>.json` 看最新版本号，
+//! Windows 与 Linux 没有 Sparkle：启动时和之后每天一次，从 `releases/<系统>-<架构>.json`（由 GitHub Releases 发布并经 Cloudflare 转发）看最新版本号，
 //! 比当前版本新就问用户要不要去下载页（同一个新版本只自动问一次）。安装包由用户自己下载安装，应用不会改动自己。
 
 #[cfg(target_os = "macos")]

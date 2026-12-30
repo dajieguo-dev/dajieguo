@@ -177,6 +177,7 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
         run: |
           has_cert=0
           if [ -n "${APPLE_CERTIFICATE:-}" ] && [ -n "${APPLE_CERTIFICATE_PASSWORD:-}" ]; then
@@ -193,6 +194,19 @@ jobs:
           if [ "$has_cert" = 1 ] && [ "$has_notary" = 1 ] && [ -f "$notes" ]; then
             echo "检测到完整 Apple 签名与公证凭据及更新说明，启用 --sparkle 打包"
             bash scripts/macos/package.sh --arch "$ARCH" --sparkle
+            zip_file="dist/Dajieguo-${VERSION}-macos-${ARCH}.zip"
+            if [ -f "$zip_file" ]; then
+              if [ -n "${SPARKLE_PRIVATE_KEY:-}" ]; then
+                sparkle="$(bash scripts/macos/sparkle.sh)"
+                sig_line="$(printf '%s' "$SPARKLE_PRIVATE_KEY" | "$sparkle/bin/sign_update" --ed-key-file - "$zip_file")"
+                ed_sig="$(printf '%s\n' "$sig_line" | sed -n 's/.*sparkle:edSignature="\([^"]*\)".*/\1/p')"
+                [ -n "$ed_sig" ] || { echo "error: sign_update 未输出有效的 sparkle:edSignature" >&2; exit 1; }
+                printf '%s\n' "$ed_sig" > "dist/Dajieguo-${VERSION}-macos-${ARCH}.sparkle-ed-sig"
+                echo "已生成 Sparkle 更新包签名：Dajieguo-${VERSION}-macos-${ARCH}.sparkle-ed-sig"
+              else
+                echo "未配置 SPARKLE_PRIVATE_KEY secret，跳过 appcast-${ARCH}.xml 签名生成"
+              fi
+            fi
           else
             if [ "$has_cert" = 1 ]; then
               echo "检测到签名证书（未启用 --sparkle），执行常规签名打包"
@@ -217,6 +231,7 @@ jobs:
           path: |
             dist/*.dmg
             dist/*.zip
+            dist/*.sparkle-ed-sig
           if-no-files-found: error
 
   linux:
@@ -358,6 +373,15 @@ jobs:
           name: linux-arm64
           path: release-assets
 
+      - name: 分离 Sparkle 签名辅助文件
+        run: |
+          mkdir -p sparkle-sigs
+          shopt -s nullglob
+          for f in release-assets/*.sparkle-ed-sig; do
+            mv "$f" sparkle-sigs/
+          done
+          ls -la sparkle-sigs
+
       - name: 生成 SHA256 校验文件
         run: |
           ls -lh release-assets
@@ -369,6 +393,32 @@ jobs:
             [ -s SHA256SUMS.txt ] || { echo "error: 没有可校验的发布产物" >&2; exit 1; }
             cat SHA256SUMS.txt
           )
+
+      - name: 生成更新源元数据（JSON 与 Sparkle Appcast）
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          mkdir -p prev-appcasts
+          gh release download --pattern "appcast-*.xml" --dir prev-appcasts 2>/dev/null || true
+
+          if [ "$REPO" = "dajieguo-dev/dajieguo" ]; then
+            download_base="https://download.dajieguo.dev/dajieguo/${VERSION}"
+          else
+            download_base="https://github.com/${REPO}/releases/download/${TAG}"
+          fi
+
+          python3 -B scripts/generate-release-feeds.py \
+            --version "$VERSION" \
+            --tag "$TAG" \
+            --assets-dir release-assets \
+            --download-base "$download_base" \
+            --sparkle-sig-dir sparkle-sigs \
+            --existing-appcast-dir prev-appcasts
+
+          ls -lh release-assets/*.json release-assets/*.xml 2>/dev/null || true
 
       - name: 生成 Release 说明
         env:
