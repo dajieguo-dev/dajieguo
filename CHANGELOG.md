@@ -1,5 +1,11 @@
 # Changes · 更新记录
 
+## 0.24.0
+
+- Add a plugin center with turn-scoped Rust Wasm workflow updates, rollback, kernel scheduling/recovery drivers, and upstream Git tag verification. 新增插件中心（设置页与 `djg plugins`）、回合级 Rust Wasm 工作流热更新与回滚、版本化 Wasm 插件驱动内核调度与恢复，以及上游 Git tag 校验。
+- Serve update feeds (`<target>.json`, `SHA256SUMS.txt`, optional Sparkle appcast) and five-platform installers from GitHub Releases, forwarded through the `dajieguo-releases` Cloudflare Worker to preserve `dajieguo.dev` and `download.dajieguo.dev`. 软件更新源与五平台安装包迁移至 GitHub Releases，并通过 Cloudflare Worker 保持原域名平滑转发。
+- Upgrade Rust toolchain to `1.101.0` and workspace dependencies; fix locale-dependent assertions in `export` and `file_parse` tests. 升级 Rust 工具链至 `1.101.0` 并更新工作区依赖，修复英文环境下导出与文档预览测试断言问题。
+
 ## 0.23.0
 
 - Link folders in one workspace with its own `workspace.md`. 新增多目录工作区、跨目录文件树和补全、独立记忆及命令行管理。

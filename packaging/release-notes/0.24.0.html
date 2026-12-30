@@ -1,0 +1,6 @@
+<h2>大结果（Dajieguo）0.24.0</h2>
+<ul>
+  <li><b>插件中心与回合级 Wasm 工作流扩展</b>：新增插件中心（设置页与 <code>djg plugins</code>），支持回合级 Rust Wasm 工作流热更新与回滚、由版本化 Wasm 插件驱动内核调度与恢复，并新增上游 Git tag 校验。</li>
+  <li><b>GitHub Releases 发布源与原域名转发</b>：软件更新源（各平台 <code>&lt;target&gt;.json</code>、<code>SHA256SUMS.txt</code> 与可选 Sparkle Appcast）及五平台安装包统一发布至 GitHub Releases，并通过 Cloudflare Worker（<code>dajieguo-releases</code>）保持 <code>dajieguo.dev</code> 与 <code>download.dajieguo.dev</code> 原域名平滑转发。</li>
+  <li><b>Rust 1.101.0 与依赖升级及测试稳定性修复</b>：升级 Rust 工具链至 <code>1.101.0</code> 并更新工作区依赖，修复英文环境下导出与文档预览单元测试断言问题。</li>
+</ul>
