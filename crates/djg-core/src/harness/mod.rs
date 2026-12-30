@@ -211,6 +211,9 @@ pub use llm::SideQuestionChunk;
 pub(crate) use llm::TextCompletion;
 
 pub struct HarnessBuilder {
+    pub(crate) installing: Option<&'static str>,
+    owners: HashMap<&'static str, &'static str>,
+    conflict: Option<String>,
     rt: tokio::runtime::Handle,
     bus: Bus,
     store: Arc<dyn SessionStore>,
@@ -242,64 +245,86 @@ pub struct HarnessBuilder {
 }
 
 impl HarnessBuilder {
+    fn claim(&mut self, slot: &'static str) {
+        let owner = self.installing.unwrap_or("host");
+        if let Some(previous) = self.owners.insert(slot, owner) {
+            // 最终账本和权限由宿主强制绑定。普通单例通过替换整个具名插件来换实现。
+            if self.installing.is_none() && matches!(slot, "ledger" | "policy") {
+                return;
+            }
+            self.conflict.get_or_insert_with(|| format!("{slot} ({previous}, {owner})"));
+        }
+    }
+
     pub fn store(mut self, s: Arc<dyn SessionStore>) -> Self {
+        self.claim("store");
         self.store = s;
         self
     }
 
     pub fn providers(mut self, p: Arc<dyn ProviderDirectory>) -> Self {
+        self.claim("providers");
         self.providers = p;
         self
     }
 
     /// 本地「不支持图片输入」的模型缓存；默认仅内存、空集合（所有模型默认支持图片）。
     pub fn image_support_cache(mut self, cache: Arc<crate::llm::ImageSupportCache>) -> Self {
+        self.claim("image_cache");
         self.image_cache = cache;
         self
     }
 
     pub fn ledger(mut self, ledger: Arc<dyn RequestLedger>) -> Self {
+        self.claim("ledger");
         self.ledger = Some(ledger);
         self
     }
 
     /// 权限版本的来源（审批绑定它）。
     pub fn policy(mut self, policy: Arc<dyn PolicySource>) -> Self {
+        self.claim("policy");
         self.policy = Some(policy);
         self
     }
 
     /// 项目级模型偏好的来源（没有就都跟随全局默认）。
     pub fn project_models(mut self, source: Arc<dyn ProjectModels>) -> Self {
+        self.claim("project_models");
         self.project_models = Some(source);
         self
     }
 
     /// 项目级上下文规则（固定的文件、排除规则）的来源（没有就没有任何固定和排除）。
     pub fn project_context(mut self, source: Arc<dyn ProjectContext>) -> Self {
+        self.claim("project_context");
         self.project_context = Some(source);
         self
     }
 
     /// 项目级长期记忆的来源（没有就没有记忆，也不给模型提出记忆的工具）。
     pub fn project_memory(mut self, source: Arc<dyn ProjectMemory>) -> Self {
+        self.claim("project_memory");
         self.project_memory = Some(source);
         self
     }
 
     /// 用户自己建的子任务角色的来源（没有就只有内置角色）。
     pub fn roles(mut self, source: Arc<dyn RoleDirectory>) -> Self {
+        self.claim("roles");
         self.roles = source;
         self
     }
 
     /// 多模型比较记录的存放处（没有就只在内存里留最近几次，退出就没了）。
     pub fn comparison_store(mut self, store: Arc<dyn ComparisonStore>) -> Self {
+        self.claim("comparison_store");
         self.comparison_store = Some(store);
         self
     }
 
     pub fn message_search(mut self, source: Arc<dyn crate::store::MessageSearch>) -> Self {
+        self.claim("message_search");
         self.message_search = Some(source);
         self
     }
@@ -335,16 +360,19 @@ impl HarnessBuilder {
     }
 
     pub fn sandbox(mut self, s: Arc<dyn Sandbox>) -> Self {
+        self.claim("sandbox");
         self.sandbox = s;
         self
     }
 
     pub fn skills(mut self, s: Arc<dyn SkillCatalog>) -> Self {
+        self.claim("skills");
         self.skills = Some(s);
         self
     }
 
     pub fn subagent_backend(mut self, s: Arc<dyn SubagentBackend>) -> Self {
+        self.claim("subagent");
         self.subagent = s;
         self
     }
@@ -353,16 +381,19 @@ impl HarnessBuilder {
         mut self,
         lookup: impl Fn(&str) -> Option<crate::settings::ProjectCompaction> + Send + Sync + 'static,
     ) -> Self {
+        self.claim("project_compaction");
         self.project_compaction = Some(Arc::new(lookup));
         self
     }
 
     pub fn settings(mut self, f: impl Fn() -> RuntimeSettings + Send + Sync + 'static) -> Self {
+        self.claim("settings");
         self.settings = Arc::new(f);
         self
     }
 
     pub fn workspaces(mut self, source: Arc<dyn crate::workspace::WorkspaceSource>) -> Self {
+        self.claim("workspace_source");
         self.workspace_source = Some(source);
         self
     }
@@ -391,11 +422,13 @@ impl HarnessBuilder {
     }
 
     pub fn workflow(mut self, workflow: Arc<dyn crate::plugin::Workflow>) -> Self {
+        self.claim("workflow");
         self.workflow = Some(workflow);
         self
     }
 
     pub fn retention_policy(mut self, policy: Arc<dyn crate::compaction::RetentionPolicy>) -> Self {
+        self.claim("retention");
         self.retention = policy;
         self
     }
@@ -436,6 +469,9 @@ impl HarnessBuilder {
     }
 
     pub fn try_build(mut self) -> Result<Harness> {
+        if let Some(conflict) = self.conflict {
+            return Err(Error::msg(::djg_l10n::t!("组件名称无效或重复：{} / {}", "singleton", conflict)));
+        }
         self.hooks.sort_by_key(|h| h.priority());
         if self.workspace_source.is_some() {
             self.sections.push(Arc::new(crate::workspace::WorkspaceSection));
@@ -526,6 +562,9 @@ impl HarnessBuilder {
 impl Harness {
     pub fn builder(rt: tokio::runtime::Handle) -> HarnessBuilder {
         HarnessBuilder {
+            installing: None,
+            owners: HashMap::new(),
+            conflict: None,
             rt,
             bus: Bus::default(),
             store: Arc::new(MemoryStore::default()),

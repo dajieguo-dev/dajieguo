@@ -116,8 +116,10 @@ impl<C> PluginSet<C> {
         }
         for id in order {
             let plugin = self.entries.remove(self.position(id)?);
+            builder.installing = Some(id);
             builder = (plugin.install)(builder, context)
                 .map_err(|e| Error::msg(::djg_l10n::t!("插件 {} 初始化失败：{}", id, e)))?;
+            builder.installing = None;
             builder.record_plugin(id)?;
         }
         Ok(builder)

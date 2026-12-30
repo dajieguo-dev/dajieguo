@@ -119,7 +119,10 @@ impl Agent {
     async fn commit_call(&self, mut done: Completed, cancel: &CancellationToken) {
         if let Some((pending, cx)) = done.post {
             for hook in self.0.harness.hooks() {
-                hook.post_tool(&pending, &cx, &mut done.out).await;
+                if cancel.run_until_cancelled(hook.post_tool(&pending, &cx, &mut done.out)).await.is_none() {
+                    done.out = ToolOutput::err(::djg_l10n::t!("任务已中断。"));
+                    break;
+                }
             }
         }
         self.record_result(&done.call, done.out, done.started, cancel).await;
@@ -266,8 +269,12 @@ impl Agent {
 
         let mut denied: Option<String> = None;
         for hook in h.hooks() {
-            if let ToolGate::Deny(reason) = hook.pre_tool(&pending, &cx).await {
+            let gate = cancel.run_until_cancelled(hook.pre_tool(&pending, &cx)).await;
+            if let Some(ToolGate::Deny(reason)) = gate {
                 denied = Some(reason);
+                break;
+            }
+            if gate.is_none() {
                 break;
             }
         }

@@ -1133,7 +1133,13 @@ impl Agent {
                 self.append_inbound(Inbound::Injected(text));
             }
             for hook in self.0.harness.hooks() {
-                hook.pre_step(self).await;
+                if cancel.run_until_cancelled(hook.pre_step(self)).await.is_none() {
+                    break;
+                }
+            }
+            if cancel.is_cancelled() {
+                interrupted = true;
+                break;
             }
             ts.steps += 1;
             if ts.steps > max_steps {
@@ -1155,10 +1161,16 @@ impl Agent {
                     }
                     let mut again: Option<String> = None;
                     for hook in self.0.harness.hooks() {
-                        if let TurnVerdict::Continue(msg) = hook.turn_stopping(self).await {
+                        if let Some(TurnVerdict::Continue(msg)) =
+                            cancel.run_until_cancelled(hook.turn_stopping(self)).await
+                        {
                             again = Some(msg);
                             break;
                         }
+                    }
+                    if cancel.is_cancelled() {
+                        interrupted = true;
+                        break;
                     }
                     match again {
                         Some(msg) => {
@@ -1881,14 +1893,13 @@ impl Agent {
         let fingerprint = crate::tool::content_digest(&serde_json::to_vec(&signature).unwrap_or_default());
         let count = tool_calls.len();
         let only_reads = tool_calls.iter().all(|c| {
-            h.tools()
-                .get(&c.name)
+            h.session_tool(&c.name, &meta)
                 .is_some_and(|tool| matches!(tool.kind(), ToolKind::Read | ToolKind::Search | ToolKind::Fetch))
         });
         let edits: Vec<_> = if ts.workflow.is_some() {
             tool_calls
                 .iter()
-                .filter(|c| h.tools().get(&c.name).is_some_and(|t| t.kind() == ToolKind::Edit))
+                .filter(|c| h.session_tool(&c.name, &meta).is_some_and(|t| t.kind() == ToolKind::Edit))
                 .map(|c| c.id.clone())
                 .collect()
         } else {

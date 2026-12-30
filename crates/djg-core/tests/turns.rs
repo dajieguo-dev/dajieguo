@@ -1063,3 +1063,125 @@ async fn sleep_提前跳过立即执行后续消息_取消则暂停队列() {
         .collect();
     assert_eq!(outcomes, vec![SleepOutcome::Skipped, SleepOutcome::Cancelled]);
 }
+
+struct SessionTools;
+impl ToolSource for SessionTools {
+    fn tools_for(&self, _: &SessionMeta) -> Vec<Arc<dyn Tool>> {
+        vec![Arc::new(Sample)]
+    }
+}
+
+#[tokio::test]
+async fn 动态只读工具同样在第五次相同查询时暂停() {
+    let model = Arc::new(Model { case: "unchanged", requests: Mutex::default() });
+    let mut b = Harness::builder(tokio::runtime::Handle::current())
+        .providers(model.clone())
+        .settings(|| RuntimeSettings { max_steps: 8, auto_title: false, ..Default::default() });
+    b.adapter(model.clone()).tool_source(Arc::new(SessionTools));
+    let h = b.build();
+    let session = h.new_session(std::env::temp_dir()).unwrap();
+    send(&h, &session, "run").await;
+    assert_eq!(model.requests.lock().len(), 5);
+    assert!(matches!(
+        session.events().last().unwrap().kind,
+        EventKind::TurnFinished { failure: Some(FailureKind::Loop), .. }
+    ));
+}
+
+struct SlowHook(&'static str);
+#[async_trait]
+impl Hook for SlowHook {
+    fn name(&self) -> &str {
+        "slow"
+    }
+    async fn pre_step(&self, _: &Agent) {
+        if self.0 == "step" {
+            std::future::pending().await
+        }
+    }
+    async fn pre_tool(&self, _: &PendingToolCall, _: &ToolContext) -> ToolGate {
+        if self.0 == "pre" {
+            std::future::pending().await
+        }
+        ToolGate::Allow
+    }
+    async fn post_tool(&self, _: &PendingToolCall, _: &ToolContext, _: &mut ToolOutput) {
+        if self.0 == "post" {
+            std::future::pending().await
+        }
+    }
+    async fn turn_stopping(&self, _: &Agent) -> TurnVerdict {
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn 回合超时能取消所有异步钩子并配对工具结果() {
+    futures::future::join_all(["step", "pre", "post", "stop"].map(|phase| async move {
+        let model =
+            Arc::new(Model { case: if phase == "stop" { "normal" } else { "unchanged" }, requests: Mutex::default() });
+        let mut b = Harness::builder(tokio::runtime::Handle::current())
+            .providers(model.clone())
+            .settings(|| RuntimeSettings { turn_timeout_secs: 1, auto_title: false, ..Default::default() });
+        b.adapter(model).tool(Arc::new(Sample)).hook(Arc::new(SlowHook(phase)));
+        let h = b.build();
+        let session = h.new_session(std::env::temp_dir()).unwrap();
+        send(&h, &session, "run").await;
+        assert_eq!(session.run_outcome().0, RunStatus::Interrupted, "{phase}");
+        let events = session.events();
+        assert_eq!(
+            events.iter().filter(|e| matches!(e.kind, EventKind::ToolResult { .. })).count(),
+            usize::from(matches!(phase, "pre" | "post"))
+        );
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn 插件单例冲突报告两个来源() {
+    let mut plugins = PluginSet::<()>::default();
+    for id in ["one", "two"] {
+        plugins.add(Plugin::new(id, |b, _| Ok(b.store(Arc::new(MemoryStore::default()))))).unwrap();
+    }
+    let b = plugins.install(Harness::builder(tokio::runtime::Handle::current()), &mut ()).unwrap();
+    assert!(b.try_build().is_err_and(|e| e.to_string().contains("store (one, two)")));
+}
+
+struct Lookup(String);
+#[async_trait]
+impl Tool for Lookup {
+    fn name(&self) -> &str {
+        "lookup"
+    }
+    fn description(&self) -> String {
+        self.0.clone()
+    }
+    fn parameters(&self) -> Value {
+        json!({"type":"object","properties":{(self.0.clone()):{"type":"string"}}})
+    }
+    fn kind(&self) -> ToolKind {
+        ToolKind::Read
+    }
+    async fn execute(&self, _: Value, _: ToolContext) -> ToolOutput {
+        ToolOutput::ok("ok")
+    }
+}
+struct ProjectTools;
+impl ToolSource for ProjectTools {
+    fn tools_for(&self, meta: &SessionMeta) -> Vec<Arc<dyn Tool>> {
+        vec![Arc::new(Lookup(meta.workspace.file_name().unwrap().to_string_lossy().into_owned()))]
+    }
+}
+
+#[tokio::test]
+async fn 同名动态工具不能跨项目共享参数或描述() {
+    let mut b = Harness::builder(tokio::runtime::Handle::current());
+    b.tool_source(Arc::new(ProjectTools));
+    let h = b.build();
+    for project in ["a", "b", "a"] {
+        let meta = h.new_session(std::env::temp_dir().join(project)).unwrap().meta();
+        let shown = h.tool_schemas(&meta).remove(0);
+        assert_eq!(shown.description, project);
+        assert_eq!(shown.parameters, h.session_tool("lookup", &meta).unwrap().parameters());
+    }
+}

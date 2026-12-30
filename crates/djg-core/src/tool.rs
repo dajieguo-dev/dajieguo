@@ -467,6 +467,11 @@ impl ToolRegistry {
     }
 
     pub fn schema_of_cached(&self, tool: &dyn Tool) -> ToolSchema {
+        // 动态来源可按项目改变定义；只有静态注册的同一个实例可以共享缓存。
+        let tools = self.tools.read();
+        if !tools.get(tool.name()).is_some_and(|registered| std::ptr::addr_eq(registered.as_ref(), tool)) {
+            return Self::schema_of(tool);
+        }
         {
             if let Some(schema) = self.schema_cache.lock().get(tool.name()) {
                 return schema.clone();
