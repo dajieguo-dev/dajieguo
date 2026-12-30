@@ -148,9 +148,17 @@ fn start(paths: djg_plugins::AppPaths, rt: tokio::runtime::Handle)
 | [系统提示](../crates/djg-core/src/prompt.rs) | `section` | 不适用时返回 `None`。保持固定内容稳定，避免把密钥和无关项目数据发给模型。 |
 | [钩子](../crates/djg-core/src/hook.rs) | `hook` | 使用独立名称，避免阻塞。不得占用宿主的 `permission`。 |
 | [工具过滤与权限](../crates/djg-plugins/src/permission/extension.rs) | `tool_filter`、`services.restrict` | 过滤器取交集。策略只可继承、强制人工确认或拒绝。动态规则更新时同步改变 `revision()`。 |
-| 单例实现 | `store`、`sandbox`、`providers`、`skills` 等 | 后设置的值生效。优先对已有具名插件做显式 `replace`，防止意外覆盖。 |
+| 单例实现 | `store`、`sandbox`、`providers`、`skills` 等 | 同一单例重复注册会被拒绝。用 `PluginSet::replace` 显式替换提供它的具名插件。 |
 
 只替换单个已注册组件时，在依赖它的插件中调用 `replace_tool`、`replace_adapter` 或 `replace_section`。找不到原组件会报错。参考[主项目集成测试](../crates/djg-plugins/tests/plugins.rs)。
+
+### 完整回合驱动
+
+独立驱动只需依赖 `djg-protocol`、`async-trait` 及实现所需的 JSON 库。宿主通过 `AppPlugin::new("example.driver", |b, _| Ok(b.agent_driver(Arc::new(MyDriver))))` 接入。可直接运行 [驱动集成测试](../crates/djg-core/tests/driver.rs) 查看多模型评审、工具拒绝、检查点、异常和取消。
+
+实现 `AgentDriver::id` 与 `advance`。每次收到 `DriverRequest`，返回 `Transition`。初始状态是 JSON null，首个事件是 `Started`。每次推进占一步，给最终 `Finish` 留出步数。模型返回工具时，下一次只能选择执行原批次、拒绝原批次或终止失败。直接调用工具时从 `Started` 或 `Context` 复制身份，传入对象参数。等待操作必须允许被取消，驱动不得持有其他回合状态。独立的 `Workflow` 槽位保留给受限策略，原 Wasm 插件无需重编译。
+
+工具可用 `extra_effects` 追加行为。旧实现保留原分类。静态工具修改描述、参数或行为时递增 `definition_revision`。同一插件有多个动态来源时建议实现稳定且唯一的 `source_id`。审批钩子需要完整定义时实现 `pre_resolved_tool`，默认实现转发到已有的 `pre_tool`。
 
 ### 权限审查
 

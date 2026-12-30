@@ -1,6 +1,26 @@
 //! 每次推进只提交一个宿主动作。工具批次保留模型顺序，调用编号由宿主分配。
 use super::*;
 
+/// 插件只上报错误类别，内部异常文本不进入会话。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DriverError {
+    InvalidState,
+    Unavailable,
+    Internal,
+}
+
+/// 完整回合驱动。状态由宿主按运行隔离，同一实例可以并发处理多个会话。
+/// 只通过宿主动作发起副作用；取消时推进任务会被丢弃。
+#[async_trait::async_trait]
+pub trait AgentDriver: Send + Sync {
+    fn id(&self) -> &str;
+    fn protocol_version(&self) -> ProtocolVersion {
+        VERSION
+    }
+    async fn advance(&self, request: DriverRequest) -> Result<Transition, DriverError>;
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DriverRequest {
     pub protocol: ProtocolVersion,
@@ -10,6 +30,8 @@ pub struct DriverRequest {
     pub max_steps: u32,
     pub state: Value,
     pub event: DriverEvent,
+    #[serde(default)]
+    pub injected: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

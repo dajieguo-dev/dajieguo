@@ -166,6 +166,7 @@ struct Inner {
     plugins: Vec<&'static str>,
     filters: Vec<Arc<dyn crate::tool::ToolFilter>>,
     workflow: Option<Arc<dyn crate::plugin::Workflow>>,
+    agent_driver: Option<Arc<dyn crate::AgentDriver>>,
     retention: Arc<dyn crate::compaction::RetentionPolicy>,
     hooks: Vec<Arc<dyn Hook>>,
     sections: Vec<Arc<dyn PromptSection>>,
@@ -235,6 +236,7 @@ pub struct HarnessBuilder {
     plugins: Vec<&'static str>,
     filters: Vec<Arc<dyn crate::tool::ToolFilter>>,
     workflow: Option<Arc<dyn crate::plugin::Workflow>>,
+    agent_driver: Option<Arc<dyn crate::AgentDriver>>,
     retention: Arc<dyn crate::compaction::RetentionPolicy>,
     hooks: Vec<Arc<dyn Hook>>,
     sections: Vec<Arc<dyn PromptSection>>,
@@ -438,6 +440,13 @@ impl HarnessBuilder {
         self
     }
 
+    /// 完整回合驱动与受限工作流独立注册。工作流仍控制工具屏障以内的调度和策略。
+    pub fn agent_driver(mut self, driver: Arc<dyn crate::AgentDriver>) -> Self {
+        self.claim("agent_driver");
+        self.agent_driver = Some(driver);
+        self
+    }
+
     pub fn workflow(mut self, workflow: Arc<dyn crate::plugin::Workflow>) -> Self {
         self.claim("workflow");
         self.workflow = Some(workflow);
@@ -509,6 +518,12 @@ impl HarnessBuilder {
             }
             Ok(())
         }
+        if let Some(driver) = &self.agent_driver {
+            unique("agent_driver", std::iter::once(driver.id()))?;
+            if !djg_protocol::VERSION.supports(driver.protocol_version()) {
+                return Err(Error::msg(::djg_l10n::t!("不支持回合驱动 {} 要求的协议版本。", driver.id())));
+            }
+        }
         unique("tool", self.tools.iter().map(|(_, t)| t.name()))?;
         unique("protocol", self.adapters.iter().map(|a| a.protocol()))?;
         unique("hook", self.hooks.iter().map(|h| h.name()))?;
@@ -538,6 +553,7 @@ impl HarnessBuilder {
             plugins: self.plugins,
             filters: self.filters,
             workflow: self.workflow,
+            agent_driver: self.agent_driver,
             retention: self.retention,
             hooks: self.hooks,
             sections: self.sections,
@@ -592,6 +608,7 @@ impl Harness {
             plugins: Vec::new(),
             filters: Vec::new(),
             workflow: None,
+            agent_driver: None,
             retention: Arc::new(crate::compaction::AdaptiveRetention),
             hooks: Vec::new(),
             sections: Vec::new(),
@@ -621,6 +638,10 @@ impl Harness {
 
     pub(crate) fn workspace_source(&self) -> Option<&dyn crate::workspace::WorkspaceSource> {
         self.0.workspace_source.as_deref()
+    }
+
+    pub fn agent_driver(&self) -> Option<&dyn crate::AgentDriver> {
+        self.0.agent_driver.as_deref()
     }
 
     pub(crate) fn workflow(&self) -> Option<&dyn crate::plugin::Workflow> {

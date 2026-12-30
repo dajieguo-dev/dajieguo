@@ -77,7 +77,7 @@ pub use memory::{
 pub use message::{
     AttachedFile, Message, Part, Role, StepTiming, ToolCall, Usage, extract_attached_files, format_attached_file_block,
 };
-pub use plugin::{Plugin, PluginSet};
+pub use plugin::{AgentDriver, Plugin, PluginSet};
 pub use profile::ModelProfile;
 pub use project::{
     MIN_CONTEXT_LIMIT, ModelPreference, PreferenceProblem, ProjectModels, StartingModel, limited_window,

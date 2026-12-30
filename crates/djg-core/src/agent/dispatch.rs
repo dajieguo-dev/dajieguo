@@ -124,7 +124,7 @@ impl Agent {
         }
         self.record_result(&done.call, done.out, done.started, cancel).await;
     }
-    fn interrupt_remaining(&self, calls: &[ToolCall]) {
+    pub(super) fn interrupt_remaining(&self, calls: &[ToolCall]) {
         let kinds = calls
             .iter()
             .map(|c| EventKind::ToolResult {

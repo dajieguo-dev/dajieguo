@@ -3,6 +3,8 @@ pub mod driver;
 
 use crate::{Error, HarnessBuilder, Result};
 
+pub use djg_protocol::AgentDriver;
+
 /// 运行时插件在回合边界取得快照。即便任务取消或超时，丢弃守卫也必须释放快照。
 pub trait Workflow: Send + Sync {
     fn begin(&self, meta: &crate::SessionMeta) -> Box<dyn WorkflowTurn>;

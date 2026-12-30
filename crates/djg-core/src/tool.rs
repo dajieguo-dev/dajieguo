@@ -499,13 +499,15 @@ pub struct ResolvedTool {
     pub descriptor: Arc<ToolDescriptor>,
 }
 
+type DefinitionCache = Arc<Mutex<Option<(u64, Arc<ToolDescriptor>)>>>;
+
 #[derive(Clone)]
 pub(crate) struct Registration {
     pub tool: Arc<dyn Tool>,
     pub owner: &'static str,
     pub source: String,
     // 缓存随静态实例一起失效，不在注册表锁内调用第三方代码。
-    cache: Arc<Mutex<Option<(u64, Arc<ToolDescriptor>)>>>,
+    cache: DefinitionCache,
 }
 
 impl Registration {

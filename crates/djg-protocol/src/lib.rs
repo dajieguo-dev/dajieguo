@@ -1,4 +1,4 @@
-//! Harness 消息协议。仅依赖序列化，不包含任何宿主执行代码。
+//! Harness 消息协议。仅依赖序列化和异步接口宏，不包含宿主执行代码。
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 

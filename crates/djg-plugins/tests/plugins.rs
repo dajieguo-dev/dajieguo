@@ -98,3 +98,84 @@ async fn 同名注册不再静默替换且禁止覆盖权限钩子() {
     assert!(result.is_err_and(|error| error.to_string().contains("permission")));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+struct NativeDriver;
+
+#[async_trait::async_trait]
+impl djg_core::AgentDriver for NativeDriver {
+    fn id(&self) -> &str {
+        "inspect"
+    }
+    async fn advance(
+        &self,
+        request: djg_core::protocol::DriverRequest,
+    ) -> Result<djg_core::protocol::Transition, djg_core::protocol::DriverError> {
+        use djg_core::protocol::*;
+        let DriverEvent::Started { tools, .. } = request.event else { return Err(DriverError::InvalidState) };
+        let names = tools.into_iter().map(|t| t.identity.name).collect::<Vec<_>>();
+        Ok(Transition { state: serde_json::Value::Null, action: HostAction::Finish { text: Some(names.join(",")) } })
+    }
+}
+
+struct Composite;
+#[async_trait::async_trait]
+impl djg_core::Tool for Composite {
+    fn name(&self) -> &str {
+        "composite"
+    }
+    fn kind(&self) -> djg_core::ToolKind {
+        djg_core::ToolKind::Read
+    }
+    fn extra_effects(&self) -> &[djg_core::ToolEffect] {
+        &[djg_core::ToolEffect::Execute]
+    }
+    fn description(&self) -> String {
+        "test".into()
+    }
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({"type":"object"})
+    }
+    async fn execute(&self, _: serde_json::Value, _: djg_core::ToolContext) -> djg_core::ToolOutput {
+        panic!("unexpected call")
+    }
+}
+
+#[tokio::test]
+async fn 完整驱动与社区策略共享可见工具和热切换边界() {
+    use djg_plugins::community::Action;
+    let dir = std::env::temp_dir().join(djg_core::new_id());
+    let mut plugins = default_plugins();
+    plugins
+        .add(AppPlugin::new("native", |mut b, _| {
+            b.tool(Arc::new(Composite));
+            Ok(b.agent_driver(Arc::new(NativeDriver)))
+        }))
+        .unwrap();
+    let app = boot_with_plugins(AppPaths::at(dir.clone()), tokio::runtime::Handle::current(), plugins).unwrap();
+    let center = app.community.as_ref().unwrap();
+    let h = &app.harness;
+    let session = h.new_session(dir.clone()).unwrap();
+    center.apply(&center.snapshot(), Action::Enable, "codex").unwrap();
+    for (action, visible) in [(Action::Enable, false), (Action::Disable, true)] {
+        center.apply(&center.snapshot(), action, "no-exec").unwrap();
+        h.send_message(&session.id, vec![djg_core::Part::text("inspect")], djg_core::SendMode::Queue).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), h.agent(&session).wait_idle()).await.unwrap();
+        let reply = session
+            .with_events(|events| {
+                events.iter().rev().find_map(|e| match &e.kind {
+                    djg_core::EventKind::AssistantMessage { text, .. } => Some(text.clone()),
+                    _ => None,
+                })
+            })
+            .unwrap();
+        assert!(reply.split(',').any(|name| name == "read"));
+        for tool in ["bash", "composite"] {
+            assert_eq!(reply.split(',').any(|name| name == tool), visible, "{tool}");
+        }
+    }
+    h.shutdown();
+    drop(session);
+    drop(app);
+    tokio::task::yield_now().await;
+    let _ = std::fs::remove_dir_all(dir);
+}

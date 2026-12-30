@@ -26,6 +26,7 @@ use crate::settings::SendMode;
 use crate::tool::{FileObserver, ToolContext, ToolImage, ToolImageData, ToolKind, ToolOutput, limit_text};
 
 mod dispatch;
+mod driver;
 mod history;
 
 /// 发给 Agent 的输入。
@@ -368,7 +369,7 @@ enum StreamEnd {
 }
 
 enum StepOutcome {
-    ToolsRan,
+    Continue,
     Finished,
     Interrupted,
     Failed(crate::FailureKind),
@@ -387,6 +388,7 @@ struct StepMsgCache {
 
 #[derive(Default)]
 struct TurnState {
+    driver: Option<driver::DriverRun>,
     definitions: Vec<Arc<crate::ToolDescriptor>>,
     steps: u32,
     history_floor: u64,
@@ -1123,6 +1125,7 @@ impl Agent {
             .and_then(|role| role.max_steps)
             .map_or(settings.max_steps, |steps| steps.min(settings.max_steps));
         let mut ts = TurnState {
+            driver: self.0.harness.agent_driver().map(|_| self.start_driver(turn_model.as_ref())),
             history_floor: self.0.session.with_active_events(|events| events.first().map_or(0, |e| e.seq)),
             workflow,
             ..TurnState::default()
@@ -1134,8 +1137,13 @@ impl Agent {
                 interrupted = true;
                 break;
             }
-            for text in self.claim_injected() {
-                self.append_inbound(Inbound::Injected(text));
+            if ts.driver.as_ref().is_none_or(|d| d.pending.is_empty()) {
+                for text in self.claim_injected() {
+                    if let Some(driver) = &mut ts.driver {
+                        driver.injected.push(text.clone());
+                    }
+                    self.append_inbound(Inbound::Injected(text));
+                }
             }
             for hook in self.0.harness.hooks() {
                 if cancel.run_until_cancelled(hook.pre_step(self)).await.is_none() {
@@ -1155,13 +1163,18 @@ impl Agent {
                 failure = Some(crate::FailureKind::StepLimit);
                 break;
             }
-            match self.run_step(&cancel, &mut ts, turn_model.as_ref()).await {
-                StepOutcome::ToolsRan => continue,
+            let outcome = if let Some(driver) = self.0.harness.agent_driver() {
+                self.advance_driver(driver, &mut ts, &cancel, turn_model.as_ref(), max_steps).await
+            } else {
+                self.run_step(&cancel, &mut ts, turn_model.as_ref()).await
+            };
+            match outcome {
+                StepOutcome::Continue => continue,
                 StepOutcome::Finished => {
                     // 只收系统引导，用户排队的下一轮、定时等待和手动压缩保持原有顺序。
                     let mail = self.0.control.lock().inbox.iter().any(|e| matches!(e.msg, Inbound::Injected(_)));
                     let decision = ts.drive(if mail { Signal::Mail } else { Signal::Stop });
-                    if decision == Command::TakeMail && mail {
+                    if ts.driver.is_none() && decision == Command::TakeMail && mail {
                         continue;
                     }
                     let mut again: Option<String> = None;
@@ -1179,6 +1192,9 @@ impl Agent {
                     }
                     match again {
                         Some(msg) => {
+                            if let Some(driver) = &mut ts.driver {
+                                driver.event = Some(djg_protocol::DriverEvent::Continue { instruction: msg.clone() });
+                            }
                             self.append_inbound(Inbound::Injected(msg));
                             continue;
                         }
@@ -1200,7 +1216,12 @@ impl Agent {
                 }
             }
         }
-        let (status, message) = if interrupted {
+        if let Some(driver) = &ts.driver
+            && !driver.pending.is_empty()
+        {
+            self.interrupt_remaining(&driver.pending);
+        }
+        let (status, message) = if interrupted || cancel.is_cancelled() {
             self.notice(NoticeLevel::Info, ::djg_l10n::t!("已中断"));
             (crate::schedule::RunStatus::Interrupted, ::djg_l10n::t!("这次运行被中断了").into())
         } else {
@@ -1865,6 +1886,14 @@ impl Agent {
             timing,
         });
 
+        // 模型给出的调用尚未审批。完整驱动只能整体接受或拒绝，实际参数由宿主持有。
+        if let Some(driver) = &mut ts.driver
+            && !fail_truncated
+        {
+            driver.event = Some(djg_protocol::DriverEvent::Model { text, finish, calls: tool_calls.clone() });
+            driver.pending = tool_calls;
+            return StepOutcome::Continue;
+        }
         if tool_calls.is_empty() {
             match finish {
                 FinishReason::Length => {
@@ -1876,7 +1905,7 @@ impl Agent {
                         ts.length_continuations += 1;
                         ts.pending_continuation = true;
                         self.notice(NoticeLevel::Info, ::djg_l10n::t!("输出达到单次长度上限，正在自动续写剩余内容…"));
-                        return StepOutcome::ToolsRan;
+                        return StepOutcome::Continue;
                     }
                     self.notice(
                         NoticeLevel::Warn,
@@ -1898,6 +1927,17 @@ impl Agent {
             return StepOutcome::Finished;
         }
 
+        self.run_batch(tool_calls, ts, cancel, fail_truncated).await
+    }
+
+    async fn run_batch(
+        &self,
+        tool_calls: Vec<ToolCall>,
+        ts: &mut TurnState,
+        cancel: &CancellationToken,
+        fail_truncated: bool,
+    ) -> StepOutcome {
+        let session = &self.0.session;
         self.set_status(AgentStatus::RunningTools);
         let signature = tool_calls
             .iter()
@@ -1905,6 +1945,9 @@ impl Agent {
             .collect::<Vec<_>>();
         let fingerprint = crate::tool::content_digest(&serde_json::to_vec(&signature).unwrap_or_default());
         let count = tool_calls.len();
+        let driver_order = ts.driver.as_ref().map(|_| {
+            tool_calls.iter().enumerate().map(|(i, c)| (c.id.clone(), i)).collect::<std::collections::HashMap<_, _>>()
+        });
         let only_reads = tool_calls.iter().all(|c| ts.definition(&c.name).is_some_and(|d| d.capabilities.is_query()));
         let edits: Vec<_> = if ts.workflow.is_some() {
             tool_calls
@@ -2000,10 +2043,14 @@ impl Agent {
         if cancel.is_cancelled() {
             return StepOutcome::Interrupted;
         }
-        if ts.drive(if failed { Signal::ToolsFailed } else { Signal::ToolsDone }) == Command::Checkpoint {
+        let decision = ts.drive(if failed { Signal::ToolsFailed } else { Signal::ToolsDone });
+        if let Some(driver) = &mut ts.driver {
+            driver.event = Some(self.driver_results(count, driver_order.as_ref()));
+            StepOutcome::Continue
+        } else if decision == Command::Checkpoint {
             StepOutcome::Finished
         } else {
-            StepOutcome::ToolsRan
+            StepOutcome::Continue
         }
     }
 

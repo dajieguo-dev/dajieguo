@@ -209,7 +209,8 @@ impl ToolFilter for Runtime {
         let flags = self.decision(meta, |d| d.restrictions);
         flags & 4 == 0
             && (flags & 1 == 0 || ToolMode::Minimal.allows_tool(tool.name(), tool.kind()))
-            && (flags & 2 == 0 || tool.kind() != ToolKind::Execute)
+            && (flags & 2 == 0
+                || (tool.kind() != ToolKind::Execute && !tool.extra_effects().contains(&djg_core::ToolEffect::Execute)))
     }
 }
 
