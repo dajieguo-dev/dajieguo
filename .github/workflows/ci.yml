@@ -53,6 +53,10 @@ jobs:
       - name: 已发布语言检查
         run: python3 -B scripts/l10n.py check --released
 
+      - name: 仓库外 Rust SDK 示例
+        timeout-minutes: 15
+        run: python3 -B scripts/check-standalone-sdk.py
+
       - name: 检查开源入口与提交历史
         run: |
           go install github.com/zricethezav/gitleaks/v8@v8.24.3

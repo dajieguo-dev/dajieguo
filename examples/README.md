@@ -88,36 +88,24 @@ In the desktop sidebar, use **Workspaces → Manage workspaces** to create, open
 
 ### 6 · Standalone Rust SDK example / 独立 Rust SDK 示例（T07）
 
-Run the standalone package directly without inheriting the repository workspace (zero account, zero API key, zero approval callbacks):
+From a Dajieguo checkout, run the check with Rust 1.100+ and Python 3.9+. It creates a separate Cargo project in a temporary directory, copies the complete example source, and uses the current checkout for the SDK and plugin dependencies. After fetching dependencies, the build and the example run offline.
 
-直接运行不继承主仓库 workspace 的独立示例包（免账号、免密钥、零审批回调）：
-
-```sh
-CARGO_TARGET_DIR=/tmp/djg-example-target cargo run --manifest-path examples/unattended-shipping/Cargo.toml
-rm -rf /tmp/djg-example-target
-```
-
-To test from an empty directory outside this repository using a pinned commit (`git rev-parse HEAD`):
-
-也可以在仓库外的空目录中固定提交引用复现：
-
-```toml
-[workspace]
-
-[package]
-name = "my-unattended-agent"
-version = "0.1.0"
-edition = "2024"
-
-[dependencies]
-djg-sdk = { git = "https://github.com/dajieguo-dev/dajieguo.git", rev = "e48f1dfa785a65a761effab0ac30573dc549d5c55d973cc58b76ff1dddfba761" }
-djg-plugins = { git = "https://github.com/dajieguo-dev/dajieguo.git", rev = "e48f1dfa785a65a761effab0ac30573dc549d5c55d973cc58b76ff1dddfba761" }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
-serde_json = "1"
-```
-
-Verify the standalone example runs T09 (three consecutive unattended shipping fixes + checkpoint restore + false-claim counterexample) and T06 (read-only, verifier edit denial, outside write denial, unauthorized fetch denial, mandatory confirmation denial, zero-request budget guard):
+在大结果仓库中使用 Rust 1.100+ 和 Python 3.9+ 执行下列命令。脚本会在临时目录创建独立 Cargo 工程，复制完整示例源码，并使用当前检出版本的 SDK 和插件。预取依赖后离线编译与运行。
 
 ```sh
-cargo run --locked   # or `cargo run` on the first run to resolve Cargo.lock
+python3 -B scripts/check-standalone-sdk.py
 ```
+
+To reproduce the v0.25.3 fixes, use the fixed commit below. The script checks out that commit into a fresh clone and reads the example and both dependency crates from it. Git handles the repository's SHA-256 object format.
+
+要复现 v0.25.3 的修复，运行下面的固定提交检查。脚本会新建 Git 克隆并核对提交号，示例和两个依赖包都取自同一次检出。Git 负责读取仓库的 SHA-256 对象格式。
+
+```sh
+python3 -B scripts/check-standalone-sdk.py \
+  --git-url https://github.com/dajieguo-dev/dajieguo.git \
+  --rev 4cdbcb527597b14b820d7622e9ff8b87aad48c780270133fa89f424efc54ac33
+```
+
+Expect three runs with one write apiece, matching file digests, checkpoint restoration, a failed verification for the model's false claim, policy denials, and zero requests when the task exceeds its budget. The run uses a scripted model and requires zero approvals.
+
+预期结果包括连续三次各写入一次且文件摘要一致、成功恢复检查点、模型虚报被独立验证识别、受限操作被拒绝，以及预算不足时零请求。示例使用脚本模型，全程零审批。
