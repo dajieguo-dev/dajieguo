@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use super::compact_obs::ObservationCache;
 use super::{opt_bool, opt_str, opt_u64};
-use crate::browser::{BrowserCommand, BrowserHost, check_action_payload, normalize_url};
+use crate::browser::{BrowserCommand, BrowserHost, check_action_payload, display_url, normalize_url};
 
 const MAX_BATCH_STEPS: usize = 8;
 
@@ -70,12 +70,16 @@ fn clip(s: &str, n: usize) -> String {
     if s.chars().count() <= n { s } else { format!("{}…", s.chars().take(n).collect::<String>()) }
 }
 
+fn safe_url(raw: &str) -> String {
+    normalize_url(raw).map(|url| display_url(&url)).unwrap_or_else(|_| display_url(raw))
+}
+
 fn summarize(args: &Value) -> String {
     let action = opt_str(args, "action").unwrap_or("");
     let target = opt_str(args, "ref").or_else(|| opt_str(args, "selector")).unwrap_or("");
     let mut summary = match action.to_ascii_lowercase().as_str() {
         "open_tab" => match opt_str(args, "url") {
-            Some(url) => ::djg_l10n::t!("打开浏览器标签：{}", clip(url, 60)),
+            Some(url) => ::djg_l10n::t!("打开浏览器标签：{}", clip(&safe_url(url), 60)),
             None => ::djg_l10n::t!("打开浏览器标签").to_string(),
         },
         "handoff" => ::djg_l10n::t!("交还浏览器控制权").to_string(),
@@ -84,7 +88,7 @@ fn summarize(args: &Value) -> String {
         "switch_tab" => ::djg_l10n::t!("切换浏览器标签").to_string(),
         "list_tabs" => ::djg_l10n::t!("列出浏览器标签").to_string(),
         "close_tab" => ::djg_l10n::t!("关闭浏览器标签").to_string(),
-        "navigate" => ::djg_l10n::t!("访问 {}", clip(opt_str(args, "url").unwrap_or(""), 80)),
+        "navigate" => ::djg_l10n::t!("访问 {}", clip(&safe_url(opt_str(args, "url").unwrap_or("")), 80)),
         "back" => ::djg_l10n::t!("浏览器后退").to_string(),
         "forward" => ::djg_l10n::t!("浏览器前进").to_string(),
         "reload" => ::djg_l10n::t!("刷新页面").to_string(),
@@ -259,7 +263,7 @@ impl Tool for BrowserTool {
         } else if let Some(script) = opt_str(args, "script") {
             intent = intent.detail(script);
         } else if let Some(url) = opt_str(args, "url") {
-            intent = intent.detail(url);
+            intent = intent.detail(safe_url(url));
         }
         intent
     }
@@ -317,7 +321,10 @@ impl BrowserTool {
         }
         let full = full || opt_bool(&args, "full") == Some(true);
         args["action"] = json!(action);
+        cx.progress(::djg_l10n::t!("正在执行浏览器操作 {}\n", action));
         let cmd = BrowserCommand { session_id: cx.session.id.clone(), action: action.clone(), args, want_image };
+        // 新一轮任务可能已经压缩掉旧观测，首张图和快照必须重新提供。
+        let baseline = format!("{}:{:?}", cx.session.id, cx.root_run_id);
         let run_result = tokio::select! {
             biased;
             _ = cx.cancel.cancelled() => return ToolOutput::err(::djg_l10n::t!("任务已中断。")),
@@ -330,13 +337,13 @@ impl BrowserTool {
                     return ToolOutput::err(err);
                 }
                 let mut text = if payload == "snapshot" {
-                    self.obs.compact_text(&cx.session.id, &reply.text, full)
+                    self.obs.compact_text(&baseline, &reply.text, full)
                 } else {
                     reply.text
                 };
                 let mut out = ToolOutput::ok(String::new());
                 if let Some(img) = reply.image {
-                    if self.obs.is_duplicate_image(&cx.session.id, &img.bytes) && !full {
+                    if self.obs.is_duplicate_image(&baseline, &img.bytes) && !full {
                         if !text.is_empty() {
                             text.push('\n');
                         }
@@ -395,6 +402,7 @@ impl BrowserTool {
             let sub_action = opt_str(&step, "action").unwrap_or_default().to_ascii_lowercase();
             last_action = sub_action.clone();
             last_tab = step.get("tab_id").cloned().filter(|_| sub_action != "open_tab");
+            cx.progress(format!("[{}/{}] ", idx + 1, steps.len()));
             let step_full = full && idx + 1 == steps.len();
             let res = self.execute_single(sub_action.clone(), step, want_image, step_full, cx).await;
             images.extend(res.images);
@@ -470,6 +478,18 @@ mod tests {
                 )),
                 _ => Ok(BrowserReply::text(r#"{"ok":true}"#)),
             }
+        }
+    }
+
+    #[test]
+    fn 浏览器摘要保留目标但隐去授权码() {
+        for action in ["open_tab", "navigate"] {
+            let summary = super::summarize(&serde_json::json!({
+                "action":action,"url":"example.test/login?code=secret123&view=basic"
+            }));
+            assert!(summary.contains("example.test/login"));
+            assert!(summary.contains("view=basic"));
+            assert!(!summary.contains("secret123"));
         }
     }
 

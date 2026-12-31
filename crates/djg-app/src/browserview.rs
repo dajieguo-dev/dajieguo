@@ -212,7 +212,8 @@ fn reconcile_webviews(window: &mut Window, cx: &mut App) {
 enum ViewEvent {
     TitleChanged(String),
     SameDocument,
-    Download,
+    DownloadStarted,
+    DownloadFinished,
     Blocked(String),
     Popup(String),
     #[cfg(target_os = "linux")]
@@ -402,8 +403,12 @@ impl BrowserView {
     }
 
     pub fn open_external(&self, cx: &App) {
-        if self.current_url != DEFAULT_URL {
-            cx.open_url(&self.current_url);
+        if (self.current_url.starts_with("https://") || self.current_url.starts_with("http://"))
+            && let Ok(url) = normalize_url(&self.current_url)
+            && let Some(shared) = cx.try_global::<SharedWebContext>()
+            && denied_host(&url, &shared.model.read(cx).core.config.get().permissions.deny).is_none()
+        {
+            cx.open_url(&url);
         }
     }
 
@@ -431,7 +436,9 @@ impl BrowserView {
                 self.page_title = title;
                 cx.global::<SharedWebContext>().model.clone().update(cx, |_, cx| cx.notify());
             }
-            ViewEvent::Download => {
+            // 下载完成可能晚于下一次导航，不能清除新页面的加载状态。
+            ViewEvent::DownloadFinished => {}
+            ViewEvent::DownloadStarted => {
                 if self.loading {
                     self.loading = false;
                     if let Some(url) = self.webview.as_ref().and_then(|wv| wv.url().ok()) {
@@ -922,6 +929,7 @@ async fn ready(
     model: &Entity<Model>,
     id: TabId,
     session: &str,
+    epoch: u64,
     cx: &mut AsyncApp,
 ) -> Result<Entity<BrowserView>, String> {
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -934,6 +942,9 @@ async fn ready(
                 return Err(missing_tab());
             }
             let Some(view) = workbench::browser_entity(id, cx) else { return Ok(None) };
+            if view.read(cx).control_epoch != epoch {
+                return Err(manual_tab());
+            }
             view.update(cx, |v, cx| v.set_agent_busy(true, cx));
             let v = view.read(cx);
             if let Some(err) = &v.last_error {
@@ -1038,8 +1049,9 @@ async fn dispatch(model: &Entity<Model>, mut cmd: BrowserCommand, cx: &mut Async
             Ok(BrowserReply::text(json!({"tab_id":n,"download":view.read(cx).downloads.status()}).to_string()))
         });
     }
-    let view = ready(model, id, &cmd.session_id, cx).await?;
-    let epoch = cx.update(|cx| view.read(cx).control_epoch);
+    // 加载期间也可能先接管再交还，同一会话重新取得控制权不应恢复旧动作。
+    let epoch = cx.update(|cx| workbench::browser_entity(id, cx).map_or(0, |view| view.read(cx).control_epoch));
+    let view = ready(model, id, &cmd.session_id, epoch, cx).await?;
     let verify = |cx: &App| -> Result<(), String> {
         if model.read(cx).tabs.get(id).is_none() {
             return Err(missing_tab());
@@ -1105,6 +1117,14 @@ async fn dispatch(model: &Entity<Model>, mut cmd: BrowserCommand, cx: &mut Async
         }
         format!("window.__djg_action ? window.__djg_action({args}) : ({{ok:false,error:'Browser helper missing'}})")
     };
+    let interaction = matches!(cmd.action.as_str(), "hover" | "click" | "type" | "select" | "press_key");
+    let unconfirmed = |err: String| {
+        if interaction || cmd.action == "eval_js" {
+            ::djg_l10n::t!("动作已发出，页面状态尚未确认。请先检查结果，避免重复提交。{}", err)
+        } else {
+            err
+        }
+    };
     let timeout_error = || {
         if wait {
             ::djg_l10n::t!("等待页面元素或文字超时。").to_string()
@@ -1124,17 +1144,17 @@ async fn dispatch(model: &Entity<Model>, mut cmd: BrowserCommand, cx: &mut Async
             Ok::<(), String>(())
         })?;
         let raw = tokio::select! {
-            r=rx=>r.map_err(|_|unavailable())??,
-            _=cx.background_executor().timer(remaining)=>return Err(timeout_error()),
+            r=rx=>r.map_err(|_|unconfirmed(unavailable()))?.map_err(unconfirmed)?,
+            _=cx.background_executor().timer(remaining)=>return Err(unconfirmed(timeout_error())),
         };
-        cx.update(|cx| verify(cx))?;
+        cx.update(|cx| verify(cx)).map_err(unconfirmed)?;
         if cmd.action == "eval_js" {
             if raw.trim().is_empty() {
-                return Err(::djg_l10n::t!("脚本未返回结果，请检查控制台日志。").into());
+                return Err(unconfirmed(::djg_l10n::t!("脚本未返回结果，请检查控制台日志。").into()));
             }
             return Ok(BrowserReply::text(raw));
         }
-        let mut data = decode_result(&raw)?;
+        let mut data = decode_result(&raw).map_err(unconfirmed)?;
         if data.get("ok") == Some(&Value::Bool(false)) {
             return Err(data["error"].as_str().map(str::to_owned).unwrap_or_else(unavailable));
         }
@@ -1148,14 +1168,12 @@ async fn dispatch(model: &Entity<Model>, mut cmd: BrowserCommand, cx: &mut Async
                 Some(true) => {}
             }
         }
-        if matches!(cmd.action.as_str(), "hover" | "click" | "type" | "select" | "press_key") {
+        if interaction {
             cx.background_executor().timer(Duration::from_millis(120)).await;
-            cx.update(|cx| verify(cx))?;
+            cx.update(|cx| verify(cx)).map_err(unconfirmed)?;
             if cx.update(|cx| view.read(cx).loading) {
-                ready(model, id, &cmd.session_id, cx)
-                    .await
-                    .map_err(|e| ::djg_l10n::t!("动作已发出，页面状态尚未确认。请先检查结果，避免重复提交。{}", e))?;
-                cx.update(|cx| verify(cx))?;
+                ready(model, id, &cmd.session_id, epoch, cx).await.map_err(unconfirmed)?;
+                cx.update(|cx| verify(cx)).map_err(unconfirmed)?;
             }
         }
         if let Some(obj) = data.as_object_mut() {

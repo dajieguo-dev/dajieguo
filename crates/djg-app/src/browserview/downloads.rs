@@ -64,7 +64,7 @@ impl Downloads {
         if state.pending.is_some() {
             return false;
         }
-        if !allowed || !state.armed.take().is_some_and(|t| t > Instant::now()) {
+        if !state.armed.take().is_some_and(|t| t > Instant::now()) || !allowed {
             state.message = ::djg_l10n::t!("下载已阻止。请检查网址规则，点击工具栏下载图标授权后重试。").into();
             return false;
         }
@@ -105,12 +105,12 @@ impl Downloads {
             .with_download_started_handler(move |url, path| {
                 let valid = allowed(&url);
                 let ok = start.begin(url, path, valid);
-                let _ = events.try_send(ViewEvent::Download);
+                let _ = events.try_send(ViewEvent::DownloadStarted);
                 ok
             })
             .with_download_completed_handler(move |url, _, success| {
                 end.finish(&url, success);
-                let _ = finished.try_send(ViewEvent::Download);
+                let _ = finished.try_send(ViewEvent::DownloadFinished);
             })
     }
 
@@ -151,7 +151,7 @@ impl Downloads {
                 } else {
                     dl.cancel();
                 }
-                let _ = cb.try_send(ViewEvent::Download);
+                let _ = cb.try_send(ViewEvent::DownloadStarted);
                 true
             });
             let failure = Rc::new(std::cell::Cell::new(false));
@@ -161,7 +161,7 @@ impl Downloads {
             let cb = events.clone();
             download.connect_finished(move |_| {
                 done.finish(&uri, !failure.get());
-                let _ = cb.try_send(ViewEvent::Download);
+                let _ = cb.try_send(ViewEvent::DownloadFinished);
             });
         });
         let signal = RefCell::new(Some(signal));
@@ -193,6 +193,9 @@ mod tests {
         assert!(!d.begin(String::new(), &mut path, true));
         d.0.borrow_mut().armed = Some(Instant::now());
         assert!(!d.begin(String::new(), &mut path, true));
+        d.arm();
+        assert!(!d.begin(String::new(), &mut path, false));
+        assert!(d.0.borrow().armed.is_none());
         d.arm();
         d.revoke();
         assert!(!d.begin(String::new(), &mut path, true));
