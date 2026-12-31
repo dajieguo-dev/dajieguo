@@ -206,17 +206,20 @@ fn preview_profile_合并规则_工具裁剪与错误分支() {
     for bad in ["*", "read,edit", " ", ""] {
         let out = run(&["run", "--preview-profile", "--allow-tool", bad]);
         assert_eq!(out.status.code(), Some(1), "bad={bad:?}");
-        assert!(stderr_text(&out).contains("通配符"), "bad={bad:?} stderr={}", stderr_text(&out));
+        let err = stderr_text(&out);
+        assert!(err.contains("通配符") || err.contains("without wildcards"), "bad={bad:?} stderr={err}");
     }
     let out = run(&["run", "--profile", dir.path().join("missing.json").to_str().unwrap(), "--preview-profile"]);
     assert_eq!(out.status.code(), Some(1));
-    assert!(stderr_text(&out).contains("读取文件失败"));
+    let err = stderr_text(&out);
+    assert!(err.contains("读取文件失败") || err.contains("Failed to read file"), "stderr={err}");
 
     let invalid_json = dir.path().join("broken.json");
     fs::write(&invalid_json, "{not valid json").unwrap();
     let out = run(&["run", "--profile", invalid_json.to_str().unwrap(), "--preview-profile"]);
     assert_eq!(out.status.code(), Some(1));
-    assert!(stderr_text(&out).contains("配置文件有错误"));
+    let err = stderr_text(&out);
+    assert!(err.contains("配置文件有错误") || err.contains("config file has an error"), "stderr={err}");
     assert!(!home.exists(), "预览 profile 不应写入数据目录");
 }
 
@@ -230,7 +233,8 @@ fn exec_review_非仓库_模式互斥_空改动与_json_范围输出() {
     // 非 Git 目录先报非仓库（即使同时传了互斥模式）
     let out = run_in(&home, &repo, &["exec", "review", "--staged", "--base", "main"]);
     assert_eq!(out.status.code(), Some(1));
-    assert!(stderr_text(&out).contains("不是 Git 仓库"));
+    let err = stderr_text(&out);
+    assert!(err.contains("不是 Git 仓库") || err.contains("not a Git repository"), "stderr={err}");
 
     let git = |args: &[&str]| {
         let out = Command::new("git")
@@ -251,7 +255,8 @@ fn exec_review_非仓库_模式互斥_空改动与_json_范围输出() {
 
     let out = run_in(&home, &repo, &["exec", "review", "--staged", "--base", "main"]);
     assert_eq!(out.status.code(), Some(1));
-    assert!(stderr_text(&out).contains("每次只能指定一个"));
+    let err = stderr_text(&out);
+    assert!(err.contains("每次只能指定一个") || err.contains("Only one of"), "stderr={err}");
 
     let out = run_in(&home, &repo, &["exec", "review", "--commit", "no-such-rev"]);
     assert_eq!(out.status.code(), Some(1));
@@ -260,7 +265,11 @@ fn exec_review_非仓库_模式互斥_空改动与_json_范围输出() {
     // 干净仓库默认模式无改动可审 -> 退出 1
     let out = run_in(&home, &repo, &["exec", "review"]);
     assert_eq!(out.status.code(), Some(1));
-    assert!(stderr_text(&out).contains("没有可供审查的改动"));
+    let err = stderr_text(&out);
+    assert!(
+        err.contains("没有可供审查的改动") || err.contains("No uncommitted working-tree changes to review"),
+        "stderr={err}"
+    );
 
     // 新增未跟踪源码 + 敏感文件 + 二进制文件：review_scope 列出范围并跳过敏感/二进制
     fs::write(repo.join("feature.rs"), "fn new_code() {}\n").unwrap();
@@ -312,16 +321,17 @@ fn run_提示词模型模式沙箱工具模式与恢复参数的离线错误() {
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
 
-    for (flag, err_part) in [
-        ("--mode", "未知的权限模式"),
-        ("--sandbox", "未知的沙箱"),
-        ("--tools", "未知的工具模式"),
-        ("--effort", "未知的思考强度"),
-        ("--model", "找不到模型"),
+    for (flag, zh, en) in [
+        ("--mode", "未知的权限模式", "Unknown permission mode"),
+        ("--sandbox", "未知的沙箱", "Unknown sandbox"),
+        ("--tools", "未知的工具模式", "Unknown tool mode"),
+        ("--effort", "未知的思考强度", "Unknown reasoning effort"),
+        ("--model", "找不到模型", "not found"),
     ] {
         let out = run_in(&home, cwd, &["run", flag, "definitely-bogus", "hi"]);
         assert_eq!(out.status.code(), Some(1), "flag={flag}");
-        assert!(stderr_text(&out).contains(err_part), "flag={flag} stderr={}", stderr_text(&out));
+        let err = stderr_text(&out);
+        assert!(err.contains(zh) || err.contains(en), "flag={flag} stderr={err}");
     }
 
     // 从 stdin 读取有效提示词：无模型时退出 2 并输出机器可读 JSON 行
@@ -372,13 +382,19 @@ fn doctor_config_sessions_memory_compact_plugins_的离线行为() {
     }
     let out = run_in(&home, dir.path(), &["memory", "disable", "no-such-id"]);
     assert_eq!(out.status.code(), Some(1));
-    assert!(stderr_text(&out).contains("没有找到这条记忆"));
+    let err = stderr_text(&out);
+    assert!(err.contains("没有找到这条记忆") || err.contains("That note was not found"), "stderr={err}");
     let out = run_in(&home, dir.path(), &["memory", "review", "no-such-id"]);
     assert_eq!(out.status.code(), Some(1));
-    assert!(stderr_text(&out).contains("没有找到这条记忆建议"));
+    let err = stderr_text(&out);
+    assert!(
+        err.contains("没有找到这条记忆建议") || err.contains("This memory suggestion was not found"),
+        "stderr={err}"
+    );
     let out = run_in(&home, dir.path(), &["compact", "no-such-session", "--local"]);
     assert_eq!(out.status.code(), Some(1));
-    assert!(stderr_text(&out).contains("找不到会话"));
+    let err = stderr_text(&out);
+    assert!(err.contains("找不到会话") || err.contains("Session"), "stderr={err}");
 
     // 社区插件本地离线操作：list 输出内置插件数组；未知 id 报错且不触网
     let out = run_in(&home, dir.path(), &["plugins", "list"]);
@@ -399,7 +415,8 @@ fn doctor_config_sessions_memory_compact_plugins_的离线行为() {
         assert_eq!(out.status.code(), Some(1), "args={args:?}");
         assert!(stderr_text(&out).starts_with("Error:"), "args={args:?} stderr={}", stderr_text(&out));
         if args[1] != "update" {
-            assert!(stderr_text(&out).contains("找不到插件"), "args={args:?} stderr={}", stderr_text(&out));
+            let err = stderr_text(&out);
+            assert!(err.contains("找不到插件") || err.contains("Plugin not found"), "args={args:?} stderr={err}");
         }
     }
 }

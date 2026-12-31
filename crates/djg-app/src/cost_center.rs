@@ -1910,10 +1910,13 @@ mod cost_center_extra_tests {
         assert_eq!(state_tone(&uncertain_priced), Tone::Warn);
         let uncertain_unpriced = row("uncertain", None, None, None);
         assert_eq!(state_tone(&uncertain_unpriced), Tone::Quiet);
-        assert_eq!(state_label(&uncertain_unpriced), "未计价");
+        let uncertain_label = state_label(&uncertain_unpriced);
+        assert!(uncertain_label == "未计价" || uncertain_label == "Unpriced", "label={uncertain_label}");
 
-        assert_eq!(money(&row("released", Some("USD"), Some(1), Some(1))), "无费用");
-        assert_eq!(money(&row("settled", Some("USD"), None, None)), "未计价");
+        let released_money = money(&row("released", Some("USD"), Some(1), Some(1)));
+        assert!(released_money == "无费用" || released_money == "No charge", "money={released_money}");
+        let settled_unpriced = money(&row("settled", Some("USD"), None, None));
+        assert!(settled_unpriced == "未计价" || settled_unpriced == "Unpriced", "money={settled_unpriced}");
         assert!(!clock(0).is_empty());
     }
 

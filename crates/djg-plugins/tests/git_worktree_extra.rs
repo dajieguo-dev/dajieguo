@@ -12,8 +12,23 @@ impl TempRoot {
         let dir =
             std::env::temp_dir().join(format!("djg-git-extra-{tag}-{}-{}", std::process::id(), djg_core::new_id()));
         fs::create_dir_all(&dir).unwrap();
-        Self(dir.canonicalize().unwrap())
+        Self(strip_verbatim(dir.canonicalize().unwrap()))
     }
+}
+
+// git for Windows 的 MinGW 文件 API 不认 canonicalize 带出的 \\?\ 前缀，传给 git 的路径统一剥掉
+fn strip_verbatim(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path
 }
 
 impl Drop for TempRoot {

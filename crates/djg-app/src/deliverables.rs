@@ -946,9 +946,10 @@ mod deliverables_extra_tests {
     fn file_type_labels_uppercase_extensions_and_fallback_for_missing_ones() {
         assert_eq!(file_type_label(Path::new("report.md")), "MD");
         assert_eq!(file_type_label(Path::new("archive.tar.gz")), "GZ");
-        assert_eq!(file_type_label(Path::new(".gitignore")), "文件");
-        assert_eq!(file_type_label(Path::new("no_extension")), "文件");
-        assert_eq!(file_type_label(Path::new("trailing.dot.")), "文件");
+        for name in [".gitignore", "no_extension", "trailing.dot."] {
+            let label = file_type_label(Path::new(name));
+            assert!(label == "文件" || label == "File", "name={name} label={label}");
+        }
     }
 
     #[test]

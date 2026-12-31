@@ -309,14 +309,16 @@ async fn ls_glob_grep_忽略规则深度上限二进制与超大文件过滤() {
     assert!(listed.text.contains("depth4_marker.txt"), "{}", listed.text);
     assert!(!listed.text.contains("depth5_marker.txt"), "{}", listed.text);
     assert!(listed.text.contains(".hidden"));
-    assert!(!listed.text.contains(".git/") && !listed.text.contains("node_modules/"), "{}", listed.text);
+    let listed_text = listed.text.replace('\\', "/");
+    assert!(!listed_text.contains(".git/") && !listed_text.contains("node_modules/"), "{}", listed.text);
     assert!(ls.execute(json!({"path": "src/a.rs"}), cx(&app, &session, &ws, obs.clone())).await.text.contains("a.rs"));
     assert!(ls.execute(json!({"path": "no_such_dir"}), cx(&app, &session, &ws, obs.clone())).await.is_error);
 
     let glob = tool(&app, "glob");
     let rs = glob.execute(json!({"pattern": "**/*.rs"}), cx(&app, &session, &ws, obs.clone())).await;
-    assert!(!rs.is_error && rs.text.contains("src/a.rs"), "{}", rs.text);
-    assert!(!rs.text.contains(".git/") && !rs.text.contains("node_modules/"), "{}", rs.text);
+    let rs_text = rs.text.replace('\\', "/");
+    assert!(!rs.is_error && rs_text.contains("src/a.rs"), "{}", rs.text);
+    assert!(!rs_text.contains(".git/") && !rs_text.contains("node_modules/"), "{}", rs.text);
     assert!(!listed.text.contains("ignored.txt"), "ls 无 glob 覆盖时应遵守 .gitignore：{}", listed.text);
     assert!(glob.execute(json!({"pattern": "["}), cx(&app, &session, &ws, obs.clone())).await.is_error);
     assert!(
@@ -335,8 +337,9 @@ async fn ls_glob_grep_忽略规则深度上限二进制与超大文件过滤() {
     assert!(!content.is_error && content.text.contains("AlphaNeedle"), "{}", content.text);
     assert!(!content.text.contains("ignored.txt"), "glob 只匹配 .rs 时不应命中 ignored.txt：{}", content.text);
     let base_grep = grep.execute(json!({"pattern": "AlphaNeedle"}), cx(&app, &session, &ws, obs.clone())).await;
+    let base_grep_text = base_grep.text.replace('\\', "/");
     assert!(
-        base_grep.text.contains("src/a.rs") && !base_grep.text.contains("ignored.txt"),
+        base_grep_text.contains("src/a.rs") && !base_grep_text.contains("ignored.txt"),
         "无 glob 覆盖时 grep 应遵守 .gitignore：{}",
         base_grep.text
     );

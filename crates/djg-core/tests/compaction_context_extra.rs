@@ -208,8 +208,12 @@ fn normalize_pattern_extra_paths_globs_and_root_prefix() {
     ] {
         assert!(normalize_pattern(&roots, bad).is_err(), "{bad:?} 应被拒绝");
     }
-    // 项目根目录外的已存在绝对路径拒绝（/etc 一定存在且不在 tmp 项目里）
-    assert!(normalize_pattern(&roots, "/etc").is_err());
+    // 项目根目录外的绝对路径拒绝（Unix 用 /etc，Windows 用盘符系统目录，均不在 tmp 项目里）
+    #[cfg(unix)]
+    let outside = Path::new("/etc");
+    #[cfg(windows)]
+    let outside = Path::new(r"C:\Windows\System32");
+    assert!(normalize_pattern(&roots, outside.to_str().unwrap()).is_err());
 }
 
 #[test]

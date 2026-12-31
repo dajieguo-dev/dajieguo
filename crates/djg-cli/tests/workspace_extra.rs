@@ -38,6 +38,11 @@ fn ws_ok(home: &Path, cwd: &Path, args: &[&str]) -> Value {
     serde_json::from_slice(&out.stdout).unwrap()
 }
 
+fn assert_stderr_contains(out: &Output, zh: &str, en: &str) {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains(zh) || stderr.contains(en), "stderr 应包含 {zh:?} 或 {en:?}，实际：{stderr}");
+}
+
 #[test]
 fn workspace_默认_show_名称裁剪_目录校验与关联移除边界() {
     let dir = TempDir::new();
@@ -53,7 +58,7 @@ fn workspace_默认_show_名称裁剪_目录校验与关联移除边界() {
     // 默认无子命令即 show；项目工作区 primary 为 canonical 后的 app 目录
     let shown = ws_ok(&home, &app, &[]);
     assert_eq!(shown["independent"], false);
-    assert_eq!(shown["primary"], serde_json::to_value(app.canonicalize().unwrap()).unwrap());
+    assert_eq!(shown["primary"], serde_json::to_value(djg_plugins::workbench::canonical(&app)).unwrap());
     assert_eq!(shown["enabled"], false, "项目工作区初始未启用，init/add 后才启用");
 
     // Init 会 trim 名称并启用工作区，但不会保存时改变 folders
@@ -64,7 +69,7 @@ fn workspace_默认_show_名称裁剪_目录校验与关联移除边界() {
     // 关联目录：extra1 成功，随后嵌套 extra1/nested 失败，且整批不落盘
     let out = ws_cmd(&home, &app, &["add", "../extra1", "../extra1/nested"]);
     assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("相互嵌套"));
+    assert_stderr_contains(&out, "相互嵌套", "Duplicate or nested folder");
     assert_eq!(ws_ok(&home, &app, &["show"])["folders"], serde_json::json!([]));
 
     // 不存在目录与非目录文件均拒绝关联
@@ -72,7 +77,7 @@ fn workspace_默认_show_名称裁剪_目录校验与关联移除边界() {
     for bad in ["../missing-dir", "../plain.txt"] {
         let out = ws_cmd(&home, &app, &["add", bad]);
         assert_eq!(out.status.code(), Some(1), "bad={bad}");
-        assert!(String::from_utf8_lossy(&out.stderr).contains("无法关联目录"));
+        assert_stderr_contains(&out, "无法关联目录", "Cannot link folder");
     }
 
     // 成功关联两个目录，available 均为 true；remove 未关联目录报错且不部分生效
@@ -82,7 +87,7 @@ fn workspace_默认_show_名称裁剪_目录校验与关联移除边界() {
 
     let out = ws_cmd(&home, &app, &["remove", "../extra1", "../not-linked"]);
     assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("未关联此目录"));
+    assert_stderr_contains(&out, "未关联此目录", "Folder is not linked");
     assert_eq!(ws_ok(&home, &app, &["show"])["folders"].as_array().unwrap().len(), 2);
 
     // 磁盘上被删掉的目录再 remove 也能移除；磁盘目录本身保留
@@ -94,14 +99,14 @@ fn workspace_默认_show_名称裁剪_目录校验与关联移除边界() {
     // --cwd 指向不存在的路径
     let out = ws_cmd(&home, dir.path(), &["--cwd", dir.path().join("no-such-cwd").to_str().unwrap(), "show"]);
     assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("不是文件夹"));
+    assert_stderr_contains(&out, "不是文件夹", "isn't a folder");
 
     // 全局默认目录拒绝按项目工作区打开
     let global_default = home.join("workspace");
     fs::create_dir_all(&global_default).unwrap();
     let out = ws_cmd(&home, dir.path(), &["--cwd", global_default.to_str().unwrap(), "show"]);
     assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("全局任务不支持关联目录"));
+    assert_stderr_contains(&out, "全局任务不支持关联目录", "Global tasks cannot link folders");
 }
 
 #[test]
@@ -138,7 +143,7 @@ fn workspace_独立工作区_删除校验_记忆清理与项目工作区禁删()
     let proj_id = proj["id"].as_str().unwrap();
     let out = ws_cmd(&home, dir.path(), &["--id", proj_id, "delete"]);
     assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("项目工作区不支持删除"));
+    assert_stderr_contains(&out, "项目工作区不支持删除", "Project workspaces cannot be deleted");
 
     // delete 缺 --id 报错；未知 --id 报错
     let out = ws_cmd(&home, dir.path(), &["delete"]);
@@ -146,7 +151,7 @@ fn workspace_独立工作区_删除校验_记忆清理与项目工作区禁删()
     assert!(String::from_utf8_lossy(&out.stderr).contains("--id"));
     let out = ws_cmd(&home, dir.path(), &["--id", "nonexistent-ws-id", "show"]);
     assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("找不到这个工作区"));
+    assert_stderr_contains(&out, "找不到这个工作区", "Workspace not found");
 
     // 正确删除独立工作区：返回 deleted:true，记忆文件被清理，关联目录保留
     let deleted = ws_ok(&home, dir.path(), &["--id", &id, "delete"]);

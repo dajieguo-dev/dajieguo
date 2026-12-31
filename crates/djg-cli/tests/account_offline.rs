@@ -60,7 +60,10 @@ fn 未登录状态查询_退出登录_与_sync_now_本地拒绝() {
 
     let out = run_acct(&home, &["auth", "status"]);
     assert!(out.status.success(), "auth status: {}", stderr_text(&out));
-    assert!(String::from_utf8_lossy(&out.stdout).contains("当前未登录账号"));
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("当前未登录账号")
+            || String::from_utf8_lossy(&out.stdout).contains("Not signed in")
+    );
 
     let out = run_acct(&home, &["sync", "status", "--json"]);
     assert!(out.status.success(), "sync status --json: {}", stderr_text(&out));
@@ -80,7 +83,11 @@ fn 未登录状态查询_退出登录_与_sync_now_本地拒绝() {
     // 未登录手动同步：在 has_local_session 检查处直接失败，不发任何网络请求
     let out = run_acct(&home, &["sync", "now"]);
     assert_eq!(out.status.code(), Some(1));
-    assert!(stderr_text(&out).contains("尚未登录账号"), "stderr={}", stderr_text(&out));
+    assert!(
+        (stderr_text(&out).contains("尚未登录账号") || stderr_text(&out).contains("Not signed in")),
+        "stderr={}",
+        stderr_text(&out)
+    );
 
     // 失败后 last_error 落盘，但 run_state 在未登录时仍为 signed_out
     let out = run_acct(&home, &["sync", "status", "--json"]);
@@ -95,7 +102,10 @@ fn 未登录状态查询_退出登录_与_sync_now_本地拒绝() {
     assert!(out.status.success(), "auth logout: {}", stderr_text(&out));
     let out = run_acct(&home, &["auth", "status"]);
     assert!(out.status.success());
-    assert!(String::from_utf8_lossy(&out.stdout).contains("当前未登录账号"));
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("当前未登录账号")
+            || String::from_utf8_lossy(&out.stdout).contains("Not signed in")
+    );
 }
 
 #[test]
@@ -106,18 +116,30 @@ fn sync_pair_模式大小写敏感与离线分支() {
     // 默认 merge-local 与三种合法模式都通过本地模式解析，随后因未登录本地失败
     let out = run_acct(&home, &["sync", "pair"]);
     assert_eq!(out.status.code(), Some(1));
-    assert!(stderr_text(&out).contains("尚未登录账号"), "默认模式应合法: {}", stderr_text(&out));
+    assert!(
+        (stderr_text(&out).contains("尚未登录账号") || stderr_text(&out).contains("Not signed in")),
+        "默认模式应合法: {}",
+        stderr_text(&out)
+    );
 
     for mode in ["merge-local", "merge-cloud", "push-local"] {
         let out = run_acct(&home, &["sync", "pair", "--mode", mode]);
         assert_eq!(out.status.code(), Some(1));
-        assert!(stderr_text(&out).contains("尚未登录账号"), "mode={mode}: {}", stderr_text(&out));
+        assert!(
+            (stderr_text(&out).contains("尚未登录账号") || stderr_text(&out).contains("Not signed in")),
+            "mode={mode}: {}",
+            stderr_text(&out)
+        );
     }
 
     for mode in ["bogus", "MERGE-LOCAL", "Merge-Cloud", " push-local", "push-local "] {
         let out = run_acct(&home, &["sync", "pair", "--mode", mode]);
         assert_eq!(out.status.code(), Some(1));
-        assert!(stderr_text(&out).contains("未知配对模式"), "mode={mode}: {}", stderr_text(&out));
+        assert!(
+            (stderr_text(&out).contains("未知配对模式") || stderr_text(&out).contains("Unknown pair mode")),
+            "mode={mode}: {}",
+            stderr_text(&out)
+        );
         assert!(stderr_text(&out).contains(mode));
     }
 }
@@ -140,22 +162,33 @@ fn sync_secrets_口令来源优先级_空口令拒绝与_disable_本地成功() 
     // stdin 提供口令 -> 通过非空校验进入 enable_secret_sync -> 未登录本地失败（不触网）
     let out = run_acct_stdin(&home, &["sync", "secrets"], "stdin-pass-123\n");
     assert_eq!(out.status.code(), Some(1));
-    assert!(stderr_text(&out).contains("尚未登录账号"), "stdin 口令应被接受: {}", stderr_text(&out));
+    assert!(
+        (stderr_text(&out).contains("尚未登录账号") || stderr_text(&out).contains("Not signed in")),
+        "stdin 口令应被接受: {}",
+        stderr_text(&out)
+    );
 
     // --passphrase 参数与环境变量两条分支（均因未登录在 access_token_inner 本地失败）
     let out = run_acct(&home, &["sync", "secrets", "--passphrase", "cli-pass-123"]);
     assert_eq!(out.status.code(), Some(1));
-    assert!(stderr_text(&out).contains("尚未登录账号"));
+    assert!(stderr_text(&out).contains("尚未登录账号") || stderr_text(&out).contains("Not signed in"));
 
     let out =
         base_cmd(&home).env("DAJIEGUO_SYNC_PASSPHRASE", "env-pass-123").args(["sync", "secrets"]).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
-    assert!(stderr_text(&out).contains("尚未登录账号"), "env 口令应被接受: {}", stderr_text(&out));
+    assert!(
+        (stderr_text(&out).contains("尚未登录账号") || stderr_text(&out).contains("Not signed in")),
+        "env 口令应被接受: {}",
+        stderr_text(&out)
+    );
 
     // --disable 纯本地关闭密钥同步，立即返回 0 且不修改登录状态
     let out = run_acct(&home, &["sync", "secrets", "--disable", "--passphrase", "ignored-pass"]);
     assert!(out.status.success(), "disable: {}", stderr_text(&out));
-    assert!(String::from_utf8_lossy(&out.stdout).contains("已关闭端到端密钥同步"));
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("已关闭端到端密钥同步")
+            || String::from_utf8_lossy(&out.stdout).contains("End-to-end key sync disabled")
+    );
     let state: Value = serde_json::from_str(&fs::read_to_string(home.join("sync/state.json")).unwrap()).unwrap();
     assert_eq!(state["categories"]["secrets"], json!(false));
     assert_eq!(state["paired"], json!(false));
