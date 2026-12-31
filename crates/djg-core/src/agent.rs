@@ -2460,7 +2460,13 @@ impl Agent {
 
     // ---- 工具执行 ----
 
-    async fn record_result(&self, call: &ToolCall, out: ToolOutput, started: Instant, cancel: &CancellationToken) {
+    async fn record_result(
+        &self,
+        call: &ToolCall,
+        out: ToolOutput,
+        started: Instant,
+        cancel: &CancellationToken,
+    ) -> bool {
         let mut content = self.finalize_text(call, &out.text);
         let expected = out.images.len();
         let images = self.save_images(&call.id, out.images);
@@ -2497,6 +2503,7 @@ impl Agent {
                 },
             )
             .await;
+        is_error
     }
 
     /// 工具带回的图片存进会话的 artifacts 目录，事件里只留引用。保留可用图片，调用方检查数量并报告缺失。

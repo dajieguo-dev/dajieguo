@@ -37,6 +37,20 @@ fn note_restriction(
     );
 }
 
+fn gui_tool(call: &ToolCall, ts: &TurnState) -> bool {
+    ts.definition(&call.name).is_some_and(|definition| {
+        definition
+            .capabilities
+            .effects
+            .iter()
+            .any(|effect| matches!(effect, crate::ToolEffect::Browser | crate::ToolEffect::Computer))
+    })
+}
+
+fn gui_paused() -> ToolOutput {
+    ToolOutput::err(::djg_l10n::t!("上一个界面操作未完成，已跳过这一步。请先核对结果，再重新决定剩余操作。"))
+}
+
 impl Agent {
     pub(super) async fn execute_calls(&self, calls: Vec<ToolCall>, cancel: &CancellationToken, ts: &mut TurnState) {
         let settings = self.0.harness.settings_for(&self.0.session.meta());
@@ -47,6 +61,7 @@ impl Agent {
         let mut ready: BTreeMap<usize, (Completed, Instant)> = BTreeMap::new();
         let (mut next, mut commit) = (0, 0);
         let mut stopping = false;
+        let mut gui_failed = false;
         while commit < calls.len() {
             while let Some((done, executed_at)) = ready.remove(&commit) {
                 let wait_commit_ms = executed_at.elapsed().as_millis() as u64;
@@ -85,7 +100,9 @@ impl Agent {
                     return;
                 }
                 Signal::Flush
-            } else if !ts.definition(&calls[next].name).is_some_and(|d| d.capabilities.parallel) {
+            } else if gui_tool(&calls[next], ts)
+                || !ts.definition(&calls[next].name).is_some_and(|d| d.capabilities.parallel)
+            {
                 if jobs.is_empty() { Signal::Exclusive } else { Signal::Barrier }
             } else if jobs.len() >= limit {
                 Signal::Saturated
@@ -104,7 +121,14 @@ impl Agent {
                     return;
                 }
                 Command::Serial if jobs.is_empty() => {
-                    self.run_tool_call(calls[next].clone(), cancel, ts).await;
+                    let call = calls[next].clone();
+                    let gui = gui_tool(&call, ts);
+                    if gui && gui_failed {
+                        self.record_result(&call, gui_paused(), Instant::now(), cancel).await;
+                    } else {
+                        let failed = self.run_tool_call(call, cancel, ts).await;
+                        gui_failed |= gui && failed;
+                    }
                     commit += 1;
                     next += 1;
                 }
@@ -200,13 +224,13 @@ impl Agent {
         }
     }
 
-    async fn run_tool_call(&self, call: ToolCall, cancel: &CancellationToken, ts: &TurnState) {
+    async fn run_tool_call(&self, call: ToolCall, cancel: &CancellationToken, ts: &TurnState) -> bool {
         let definition = ts.definition(&call.name).cloned();
         let done = self.prepare_call(call, cancel, definition).await.await;
-        self.commit_call(done, cancel).await;
+        self.commit_call(done, cancel).await
     }
 
-    async fn commit_call(&self, mut done: Completed, cancel: &CancellationToken) {
+    async fn commit_call(&self, mut done: Completed, cancel: &CancellationToken) -> bool {
         if let Some((pending, cx)) = done.post {
             for hook in self.0.harness.hooks() {
                 if cancel.run_until_cancelled(hook.post_tool(&pending, &cx, &mut done.out)).await.is_none() {
@@ -215,11 +239,12 @@ impl Agent {
                 }
             }
         }
-        self.record_result(&done.call, done.out, done.started, cancel).await;
+        let failed = self.record_result(&done.call, done.out, done.started, cancel).await;
         if let Err(e) = crate::recovery::close_write_intent(&self.0.session.artifact_dir(), &done.call.id, "completed")
         {
             log::warn!("关闭工具写前意图记录失败 {}: {e}", done.call.id);
         }
+        failed
     }
     pub(super) fn interrupt_remaining(&self, calls: &[ToolCall]) {
         let kinds = calls
@@ -239,9 +264,12 @@ impl Agent {
     }
     async fn execute_legacy(&self, calls: Vec<ToolCall>, cancel: &CancellationToken, ts: &TurnState) {
         let max_par = ts.max_parallel_tools.max(1);
-        let safe: Vec<bool> =
-            calls.iter().map(|c| ts.definition(&c.name).is_some_and(|d| d.capabilities.parallel)).collect();
+        let safe: Vec<bool> = calls
+            .iter()
+            .map(|c| !gui_tool(c, ts) && ts.definition(&c.name).is_some_and(|d| d.capabilities.parallel))
+            .collect();
         let mut i = 0;
+        let mut gui_failed = false;
         while i < calls.len() {
             if !self.before_dispatch(cancel).await {
                 self.interrupt_remaining(&calls[i..]);
@@ -256,7 +284,14 @@ impl Agent {
                 futures::future::join_all(futs).await;
                 i = j;
             } else {
-                self.run_tool_call(calls[i].clone(), cancel, ts).await;
+                let call = calls[i].clone();
+                let gui = gui_tool(&call, ts);
+                if gui && gui_failed {
+                    self.record_result(&call, gui_paused(), Instant::now(), cancel).await;
+                } else {
+                    let failed = self.run_tool_call(call, cancel, ts).await;
+                    gui_failed |= gui && failed;
+                }
                 i += 1;
             }
         }

@@ -5418,5 +5418,6 @@
   "规划模式下不能操作浏览器。先完成调研和计划，再用 exit_plan_mode 提交给用户批准。": "Cannot operate browsers in plan mode. Finish your research and plan, then submit it with exit_plan_mode.",
   "这项操作会控制独立的外部浏览器窗口。它使用临时配置，不共享日常浏览器的登录状态。": "This action controls an isolated external browser window with a temporary profile, separate from your everyday browser sign-ins.",
   "需要独立窗口时，可以指定 Chrome 或 Edge。每个对话使用临时配置，不共享日常登录状态。手动接管后，恢复控制需要单独批准，全自动模式会拒绝恢复。": "Specify Chrome or Edge for a separate window. Each conversation uses a temporary profile without your usual sign-ins. Resuming after you take control requires separate approval and is blocked in automatic mode.",
-  "交还控制后请先用 snapshot 重新读取页面，旧元素编号已失效。": "Use snapshot after control returns. Previous element IDs are no longer valid."
+  "交还控制后请先用 snapshot 重新读取页面，旧元素编号已失效。": "Use snapshot after control returns. Previous element IDs are no longer valid.",
+  "上一个界面操作未完成，已跳过这一步。请先核对结果，再重新决定剩余操作。": "Skipped after the previous UI action failed. Verify its outcome before choosing the remaining actions."
 }

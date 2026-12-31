@@ -52,6 +52,20 @@ impl LlmAdapter for Model {
                 },
                 StreamChunk::Finish(FinishReason::ToolCalls),
             ],
+            "gui_failure" if n == 1 => {
+                let mut chunks = ["gui_browser", "gui_computer", "sample"]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, name)| StreamChunk::ToolCallDelta {
+                        index,
+                        id: Some(format!("gui-{index}")),
+                        name: Some(name.into()),
+                        arguments: json!({"path":"sample"}).to_string(),
+                    })
+                    .collect::<Vec<_>>();
+                chunks.push(StreamChunk::Finish(FinishReason::ToolCalls));
+                chunks
+            }
             "unchanged" => vec![call(), StreamChunk::Finish(FinishReason::ToolCalls)],
             "hang" => std::future::pending().await,
             "truncate" => vec![call(), StreamChunk::Finish(FinishReason::Length)],
@@ -1326,4 +1340,57 @@ async fn 旧工作流接收动态编辑信号且重复来源与重复策略均�
     send(&h, &session, "run").await;
     assert_eq!(source.0.load(Ordering::SeqCst), 1);
     assert!(workflow.0.load(Ordering::SeqCst));
+}
+
+struct GuiTool(&'static str, ToolKind);
+#[async_trait]
+impl Tool for GuiTool {
+    fn name(&self) -> &str {
+        self.0
+    }
+    fn description(&self) -> String {
+        self.0.into()
+    }
+    fn parameters(&self) -> Value {
+        json!({"type":"object"})
+    }
+    fn kind(&self) -> ToolKind {
+        self.1
+    }
+    async fn execute(&self, _: Value, _: ToolContext) -> ToolOutput {
+        assert_eq!(self.0, "gui_browser", "failure must stop the dependent desktop action");
+        ToolOutput::err("simulated browser disconnect")
+    }
+}
+
+#[tokio::test]
+async fn 浏览器失败暂停同批桌面动作() {
+    for tool_dispatch_strategy in ToolDispatchStrategy::ALL {
+        let model = Arc::new(Model { case: "gui_failure", requests: Mutex::default() });
+        let mut builder = Harness::builder(tokio::runtime::Handle::current())
+            .store(Arc::new(MemoryStore::default()))
+            .providers(model.clone())
+            .settings(move || RuntimeSettings { tool_dispatch_strategy, auto_title: false, ..Default::default() });
+        builder
+            .adapter(model)
+            .tool(Arc::new(GuiTool("gui_browser", ToolKind::Browser)))
+            .tool(Arc::new(GuiTool("gui_computer", ToolKind::Computer)))
+            .tool(Arc::new(Sample));
+        let harness = builder.build();
+        let session = harness.new_session(std::env::temp_dir()).unwrap();
+        send(&harness, &session, "run").await;
+        let results = session
+            .events()
+            .into_iter()
+            .filter_map(|event| match event.kind {
+                EventKind::ToolResult { name, content, is_error, .. } => Some((name, content, is_error)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(results.len(), 3);
+        assert!(results[0].2 && results[0].1.contains("simulated browser disconnect"));
+        assert!(results[1].2);
+        assert_eq!(results[2].0, "sample");
+        assert!(!results[2].2);
+    }
 }
