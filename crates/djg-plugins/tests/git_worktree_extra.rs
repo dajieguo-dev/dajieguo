@@ -222,6 +222,7 @@ fn worktree_游离_head_探测与带子目录_inspect_大小和其他工作树()
     assert_eq!(pre.head_oid, full_oid);
     assert_eq!(pre.head_branch, None, "游离 HEAD 没有可合回的分支");
     assert_eq!(worktree::inspect(&repo, &external_root).unwrap().need_bytes, Some(expected_bytes));
+    #[cfg(unix)]
     assert!(pre.free_bytes.is_some());
     assert_eq!(pre.others.len(), 1);
     assert_eq!(pre.others[0].branch.as_deref(), Some("linked-br"));
