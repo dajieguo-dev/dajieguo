@@ -11,14 +11,16 @@
 //! - **主线程调度**：`wry::WebView` 必须在 UI 线程创建与调用；`BrowserChannel` 通过
 //!   `async_channel` 把工具层的异步指令转发到 GPUI 前台任务执行。
 
-use std::collections::HashSet;
+mod capture;
+
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::rc::Rc;
+
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use djg_plugins::browser::snapshot_js::INIT_SCRIPT;
-use djg_plugins::browser::{BrowserBackend, BrowserCommand, BrowserReply, normalize_url};
+use djg_plugins::browser::{BrowserBackend, BrowserCommand, BrowserReply, decode_result, denied_host, normalize_url};
 use gpui_kit::base::{GlobalState, Root, RootPlugin};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme, Sizable, WindowExt};
@@ -59,7 +61,26 @@ impl BrowserBackend for BrowserChannel {
 
 /// 进程级安装：把 `BrowserChannel` 挂到 `model.core.browser`，并启动前台调度任务。
 pub fn install(model: Entity<Model>, cx: &mut App) {
-    let (tx, rx) = async_channel::unbounded::<BrowserRequest>();
+    #[cfg(target_os = "linux")]
+    if let Err(e) = gtk::init() {
+        log::error!("无法初始化内置浏览器：{e}");
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    cx.spawn(async move |cx| {
+        loop {
+            for _ in 0..16 {
+                if !gtk::events_pending() {
+                    break;
+                }
+                gtk::main_iteration_do(false);
+            }
+            let active = cx.update(|cx| !workbench::all_browsers(cx).is_empty());
+            cx.background_executor().timer(Duration::from_millis(if active { 16 } else { 200 })).await;
+        }
+    })
+    .detach();
+    let (tx, rx) = async_channel::bounded::<BrowserRequest>(32);
     let browser_host = model.read(cx).core.browser.clone();
     browser_host.attach(Arc::new(BrowserChannel { tx }));
 
@@ -69,10 +90,20 @@ pub fn install(model: Entity<Model>, cx: &mut App) {
 
     cx.spawn(async move |cx| {
         while let Ok(req) = rx.recv().await {
-            let model = model.clone();
-            let cmd = req.cmd;
-            let reply = req.reply;
-            cx.update(|cx| handle_command(model, cmd, reply, cx));
+            let BrowserRequest { cmd, mut reply } = req;
+            let result = tokio::select! {
+                biased;
+                _ = reply.closed() => None,
+                result = dispatch(&model, cmd, cx) => Some(result),
+            };
+            cx.update(|cx| {
+                for (_, v) in workbench::all_browsers(cx) {
+                    v.update(cx, |v, cx| v.set_agent_busy(false, cx));
+                }
+            });
+            if let Some(result) = result {
+                let _ = reply.send(result);
+            }
         }
     })
     .detach();
@@ -84,13 +115,15 @@ struct SharedWebContext {
     #[allow(dead_code)]
     data_dir: PathBuf,
     context: WebContext,
+    owners: HashMap<TabId, String>,
+    targets: HashMap<String, TabId>,
 }
 
 impl SharedWebContext {
     fn new(model: Entity<Model>, data_dir: PathBuf) -> Self {
         let _ = std::fs::create_dir_all(&data_dir);
         let context = WebContext::new(Some(data_dir.clone()));
-        Self { model, data_dir, context }
+        Self { model, data_dir, context, owners: HashMap::new(), targets: HashMap::new() }
     }
 }
 
@@ -143,6 +176,9 @@ fn reconcile_webviews(window: &mut Window, cx: &mut App) {
         .filter_map(|t| matches!(t.kind, TabKind::Browser(_)).then_some(t.id))
         .collect();
     workbench::prune_browsers(&live_browsers, cx);
+    let shared = cx.global_mut::<SharedWebContext>();
+    shared.owners.retain(|id, _| live_browsers.contains(id));
+    shared.targets.retain(|_, id| live_browsers.contains(id));
 
     let has_overlay =
         window.has_active_dialog(cx) || window.has_active_sheet(cx) || GlobalState::is_in_deferred_context(cx);
@@ -172,7 +208,11 @@ fn reconcile_webviews(window: &mut Window, cx: &mut App) {
 #[derive(Clone)]
 enum ViewEvent {
     TitleChanged(String),
-    UrlChanged(String),
+    SameDocument,
+    Blocked(String),
+    Popup(String),
+    #[cfg(target_os = "linux")]
+    Close,
     LoadStarted(String),
     LoadFinished(String),
 }
@@ -183,10 +223,13 @@ pub struct BrowserView {
     current_url: String,
     page_title: String,
     loading: bool,
+    awaiting_history: bool,
     agent_busy: bool,
     last_error: Option<String>,
     pending_url: Option<String>,
     webview: Option<WebView>,
+    #[cfg(target_os = "linux")]
+    popup: Option<gtk::Window>,
     /// 由 `host_canvas` 在每次布局/prepaint 时记录的最新宿主区域。
     host_bounds: Option<Bounds<Pixels>>,
     last_bounds: Option<Bounds<Pixels>>,
@@ -250,11 +293,14 @@ impl BrowserView {
             url_input,
             current_url: start_url.clone(),
             page_title: String::new(),
-            loading: false,
+            loading: true,
+            awaiting_history: false,
             agent_busy: false,
             last_error: None,
             pending_url: Some(start_url),
             webview: None,
+            #[cfg(target_os = "linux")]
+            popup: None,
             host_bounds: None,
             last_bounds: None,
             last_viewport: None,
@@ -281,28 +327,23 @@ impl BrowserView {
 
     /// 导航到已规范化的 URL。
     pub fn navigate_to(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.current_url = url.clone();
-        self.last_error = None;
-        self.loading = url != DEFAULT_URL;
         self.url_input.update(cx, |s, cx| s.set_value(url.clone(), window, cx));
-        if let Some(wv) = &self.webview {
-            if let Err(e) = wv.load_url(&url) {
-                self.last_error = Some(e.to_string());
-                self.loading = false;
-            }
-        } else {
-            self.pending_url = Some(url);
-        }
-        cx.notify();
+        let _ = self.navigate_headless(url, cx);
     }
 
     /// 无窗口引用时（Agent 工具调用）更新目标 URL，由下一次挂载/渲染或已有 webview 直接加载。
     pub fn navigate_headless(&mut self, url: String, cx: &mut Context<Self>) -> Result<(), String> {
+        self.awaiting_history = self.current_url.split('#').next() == url.split('#').next() && self.current_url != url;
         self.current_url = url.clone();
         self.last_error = None;
         self.loading = url != DEFAULT_URL;
         if let Some(wv) = &self.webview {
-            wv.load_url(&url).map_err(|e| e.to_string())?;
+            if let Err(err) = wv.load_url(&url) {
+                self.loading = false;
+                self.last_error = Some(err.to_string());
+                cx.notify();
+                return Err(err.to_string());
+            }
         } else {
             self.pending_url = Some(url);
         }
@@ -310,26 +351,29 @@ impl BrowserView {
         Ok(())
     }
 
-    pub fn go_back(&mut self, cx: &mut Context<Self>) {
-        if let Some(wv) = &self.webview {
-            let _ = wv.go_back();
-            cx.notify();
-        }
+    fn history(&mut self, action: &str, cx: &mut Context<Self>) -> Result<(), String> {
+        let wv = self.webview.as_ref().ok_or_else(unavailable)?;
+        let result = match action {
+            "back" if wv.can_go_back().unwrap_or(false) => wv.go_back(),
+            "forward" if wv.can_go_forward().unwrap_or(false) => wv.go_forward(),
+            "reload" => wv.reload(),
+            _ => return Err(::djg_l10n::t!("没有可前进或后退的页面。").into()),
+        };
+        result.map_err(|e| e.to_string())?;
+        self.awaiting_history = action != "reload";
+        self.last_error = None;
+        self.loading = true;
+        cx.notify();
+        Ok(())
     }
 
-    pub fn go_forward(&mut self, cx: &mut Context<Self>) {
-        if let Some(wv) = &self.webview {
-            let _ = wv.go_forward();
-            cx.notify();
+    fn history_ui(&mut self, action: &str, cx: &mut Context<Self>) {
+        if self.webview.is_none() && action == "reload" {
+            self.last_error = None;
+        } else if let Err(err) = self.history(action, cx) {
+            self.last_error = Some(err);
         }
-    }
-
-    pub fn reload(&mut self, cx: &mut Context<Self>) {
-        if let Some(wv) = &self.webview {
-            self.loading = true;
-            let _ = wv.reload();
-            cx.notify();
-        }
+        cx.notify();
     }
 
     pub fn open_external(&self, cx: &App) {
@@ -360,25 +404,57 @@ impl BrowserView {
         match ev {
             ViewEvent::TitleChanged(title) => {
                 self.page_title = title;
+                cx.global::<SharedWebContext>().model.clone().update(cx, |_, cx| cx.notify());
             }
-            ViewEvent::UrlChanged(url) => {
-                self.current_url = url.clone();
-                if url != DEFAULT_URL {
+            ViewEvent::SameDocument => {
+                // 页内历史和锚点跳转可能没有加载完成事件。地址只从原生视图取，不接受网页传值。
+                if (!self.loading || self.awaiting_history)
+                    && let Some(url) = self.webview.as_ref().and_then(|wv| wv.url().ok())
+                    && normalize_url(&url).is_ok()
+                {
+                    self.current_url = url.clone();
                     self.url_input.update(cx, |s, cx| s.set_value(url, window, cx));
+                    self.loading = false;
+                    self.awaiting_history = false;
+                }
+            }
+            ViewEvent::Blocked(url) => {
+                self.loading = false;
+                self.last_error = Some(::djg_l10n::t!("浏览器已阻止访问 {url}。";url:url));
+            }
+            #[cfg(target_os = "linux")]
+            ViewEvent::Close => {
+                cx.global::<SharedWebContext>().model.clone().update(cx, |m, cx| m.close_tabs(vec![self.tab_id], cx));
+            }
+            ViewEvent::Popup(url) => {
+                let shared = cx.global::<SharedWebContext>();
+                let owner = shared.owners.get(&self.tab_id).cloned();
+                let model = shared.model.clone();
+                let (id, _) = model.update(cx, |m, cx| m.open_browser(Some(url), cx));
+                if let Some(owner) = owner {
+                    let shared = cx.global_mut::<SharedWebContext>();
+                    shared.owners.insert(id, owner);
+                    // 新窗口不改变已批准的后续步骤的目标，需显式切换。
                 }
             }
             ViewEvent::LoadStarted(url) => {
+                self.awaiting_history = false;
+                self.last_error = None;
                 self.loading = true;
-                if !url.is_empty() && url != DEFAULT_URL {
+                if !url.is_empty() {
                     self.current_url = url.clone();
-                    self.url_input.update(cx, |s, cx| s.set_value(url, window, cx));
+                    let address = if url == DEFAULT_URL { String::new() } else { url };
+                    self.url_input.update(cx, |s, cx| s.set_value(address, window, cx));
                 }
             }
             ViewEvent::LoadFinished(url) => {
+                self.awaiting_history = false;
                 self.loading = false;
-                if !url.is_empty() && url != DEFAULT_URL {
+                self.last_error = None;
+                if !url.is_empty() {
                     self.current_url = url.clone();
-                    self.url_input.update(cx, |s, cx| s.set_value(url, window, cx));
+                    let address = if url == DEFAULT_URL { String::new() } else { url };
+                    self.url_input.update(cx, |s, cx| s.set_value(address, window, cx));
                 }
             }
         }
@@ -391,14 +467,35 @@ impl BrowserView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.webview.is_some() {
+        if self.webview.is_some() || self.last_error.is_some() {
             return;
         }
         let rect = to_wry_rect(bounds);
         let initial = self.pending_url.take().unwrap_or_else(|| self.current_url.clone());
         let tx_title = self.events_tx.clone();
         let tx_load = self.events_tx.clone();
+        let tx_location = self.events_tx.clone();
         let tx_nav = self.events_tx.clone();
+        let tx_popup = self.events_tx.clone();
+        let Some(shared) = cx.try_global::<SharedWebContext>() else {
+            self.last_error = Some(unavailable());
+            cx.notify();
+            return;
+        };
+        let config = shared.model.read(cx).core.config.clone();
+        let allowed = move |url: &str| {
+            url == DEFAULT_URL
+                || ((url.starts_with("http://") || url.starts_with("https://"))
+                    && normalize_url(url).is_ok()
+                    && denied_host(url, &config.get().permissions.deny).is_none())
+        };
+        if !allowed(&initial) {
+            self.last_error = Some(::djg_l10n::t!("浏览器已阻止访问 {url}。";url:initial));
+            self.loading = false;
+            cx.notify();
+            return;
+        }
+        let allow_popup = allowed.clone();
 
         let builder = {
             let shared = cx.global_mut::<SharedWebContext>();
@@ -406,6 +503,11 @@ impl BrowserView {
                 .with_url(&initial)
                 .with_bounds(rect)
                 .with_initialization_script(INIT_SCRIPT)
+                .with_ipc_handler(move |request| {
+                    if request.body() == "djg-location" {
+                        let _ = tx_location.try_send(ViewEvent::SameDocument);
+                    }
+                })
                 .with_document_title_changed_handler(move |title| {
                     let _ = tx_title.try_send(ViewEvent::TitleChanged(title));
                 })
@@ -418,16 +520,28 @@ impl BrowserView {
                     }
                 })
                 .with_navigation_handler(move |url| {
-                    let lower = url.to_ascii_lowercase();
-                    let allowed = url == DEFAULT_URL || lower.starts_with("http://") || lower.starts_with("https://");
-                    if allowed {
-                        let _ = tx_nav.try_send(ViewEvent::UrlChanged(url));
+                    if allowed(&url) {
+                        return true;
                     }
-                    allowed
+                    let _ = tx_nav.try_send(ViewEvent::Blocked(url));
+                    false
+                })
+                .with_new_window_req_handler(move |url, _| {
+                    let event = if allow_popup(&url) && url != DEFAULT_URL {
+                        ViewEvent::Popup(url)
+                    } else {
+                        ViewEvent::Blocked(url)
+                    };
+                    let _ = tx_popup.try_send(event);
+                    wry::NewWindowResponse::Deny
                 })
         };
 
-        match builder.build_as_child(window) {
+        #[cfg(target_os = "linux")]
+        let result = linux_view(builder, window, &mut self.popup, self.events_tx.clone());
+        #[cfg(not(target_os = "linux"))]
+        let result = builder.build_as_child(window);
+        match result {
             Ok(wv) => {
                 self.webview = Some(wv);
                 self.last_bounds = Some(bounds);
@@ -435,6 +549,8 @@ impl BrowserView {
                 self.last_visible = Some(true);
             }
             Err(e) => {
+                self.loading = false;
+                cx.notify();
                 log::error!("创建内置浏览器 WebView 失败：{e}");
                 self.last_error = Some(::djg_l10n::t!("无法启动内置浏览器：{e}"; e: e));
             }
@@ -446,6 +562,10 @@ impl BrowserView {
         if let Some(wv) = &self.webview
             && self.last_visible != Some(false)
         {
+            #[cfg(target_os = "linux")]
+            if let Some(win) = &self.popup {
+                gtk::prelude::WidgetExt::hide(win);
+            }
             let _ = wv.set_visible(false);
             let _ = wv.focus_parent();
             self.last_visible = Some(false);
@@ -455,9 +575,15 @@ impl BrowserView {
     /// 窗口关闭时释放原生 WebView，保留当前地址以便窗口重开时重新挂载。
     pub fn detach_webview(&mut self) {
         if let Some(wv) = self.webview.take() {
+            #[cfg(target_os = "linux")]
+            if let Some(win) = &self.popup {
+                gtk::prelude::WidgetExt::hide(win);
+            }
             let _ = wv.set_visible(false);
         }
         self.pending_url = Some(self.current_url.clone());
+        self.last_error = None;
+        self.loading = true;
         self.host_bounds = None;
         self.last_bounds = None;
         self.last_viewport = None;
@@ -482,6 +608,10 @@ impl BrowserView {
             self.last_viewport = Some(viewport);
         }
         if self.last_visible != Some(true) {
+            #[cfg(target_os = "linux")]
+            if let Some(win) = &self.popup {
+                gtk::prelude::WidgetExt::show_all(win);
+            }
             let _ = wv.set_visible(true);
             self.last_visible = Some(true);
         }
@@ -491,6 +621,10 @@ impl BrowserView {
 impl Drop for BrowserView {
     fn drop(&mut self) {
         if let Some(wv) = self.webview.take() {
+            #[cfg(target_os = "linux")]
+            if let Some(win) = &self.popup {
+                gtk::prelude::WidgetExt::hide(win);
+            }
             let _ = wv.set_visible(false);
             let _ = wv.focus_parent();
         }
@@ -541,16 +675,18 @@ impl Render for BrowserView {
                     .ghost()
                     .xsmall()
                     .icon(IconName::ArrowLeft)
+                    .disabled(!self.webview.as_ref().is_some_and(|wv| wv.can_go_back().unwrap_or(false)))
                     .tooltip(::djg_l10n::t!("后退"))
-                    .on_click(cx.listener(|this, _, _, cx| this.go_back(cx))),
+                    .on_click(cx.listener(|this, _, _, cx| this.history_ui("back", cx))),
             )
             .child(
                 Button::new(("browser-forward", self.tab_id))
                     .ghost()
                     .xsmall()
                     .icon(IconName::ArrowRight)
+                    .disabled(!self.webview.as_ref().is_some_and(|wv| wv.can_go_forward().unwrap_or(false)))
                     .tooltip(::djg_l10n::t!("前进"))
-                    .on_click(cx.listener(|this, _, _, cx| this.go_forward(cx))),
+                    .on_click(cx.listener(|this, _, _, cx| this.history_ui("forward", cx))),
             )
             .child(
                 Button::new(("browser-reload", self.tab_id))
@@ -558,8 +694,9 @@ impl Render for BrowserView {
                     .xsmall()
                     .icon(IconName::Redo2)
                     .tooltip(::djg_l10n::t!("刷新"))
-                    .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
+                    .on_click(cx.listener(|this, _, _, cx| this.history_ui("reload", cx))),
             )
+            .when(self.agent_busy, |bar| bar.child(div().text_xs().child(::djg_l10n::t!("Agent 正在操作此页面…"))))
             .child(div().flex_1().min_w_0().child(Input::new(&self.url_input).xsmall()))
             .child(
                 Button::new(("browser-open-ext", self.tab_id))
@@ -570,7 +707,7 @@ impl Render for BrowserView {
                     .on_click(cx.listener(|this, _, _, cx| this.open_external(cx))),
             );
 
-        let agent_bar = self.agent_busy.then(|| {
+        let agent_bar = self.loading.then(|| {
             h_flex()
                 .w_full()
                 .px_3()
@@ -581,7 +718,7 @@ impl Render for BrowserView {
                 .border_b_1()
                 .border_color(theme.border)
                 .child(Icon::new(IconName::Bot).size_3p5().text_color(theme.foreground))
-                .child(div().flex_1().text_xs().child(::djg_l10n::t!("Agent 正在操作此页面…")))
+                .child(div().flex_1().text_xs().child(::djg_l10n::t!("正在加载…")))
         });
 
         let err_bar = self.last_error.clone().map(|err| {
@@ -610,316 +747,283 @@ impl Render for BrowserView {
 
 // ---- Agent 指令分发 ---------------------------------------------------------------------------
 
-fn find_browser_tab(model: &Entity<Model>, requested_id: Option<u64>, cx: &App) -> Option<(TabId, u64)> {
-    let m = model.read(cx);
-    if let Some(num) = requested_id {
-        return m.tabs.list().iter().find_map(|t| match t.kind {
-            TabKind::Browser(n) if n == num => Some((t.id, n)),
-            _ => None,
-        });
-    }
-    if let Some(t) = m.tabs.active()
-        && let TabKind::Browser(n) = t.kind
+#[cfg(target_os = "linux")]
+fn linux_view<'a>(
+    builder: WebViewBuilder<'a>,
+    window: &Window,
+    popup: &mut Option<gtk::Window>,
+    events: async_channel::Sender<ViewEvent>,
+) -> wry::Result<WebView> {
+    use gtk::prelude::{GtkWindowExt, WidgetExt};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle, WindowHandle, XlibWindowHandle};
+    use wry::WebViewBuilderExtUnix;
+    // XCB 与 Xlib 表示的是同一个 X11 窗口编号。wry 的子视图只接受 Xlib。
+    if let RawWindowHandle::Xcb(x) = HasWindowHandle::window_handle(window)?.as_raw()
+        && gtk::gdk::Display::default().is_some_and(|display| {
+            use gtk::glib::prelude::ObjectExt;
+            display.type_().name().contains("X11")
+        })
     {
-        return Some((t.id, n));
+        // SAFETY: 只借用现有宿主的 XID，不持有连接；构造期间 GPUI 窗口始终存活。
+        let handle = unsafe { WindowHandle::borrow_raw(XlibWindowHandle::new(x.window.get().into()).into()) };
+        return builder.build_as_child(&handle);
     }
-    m.tabs.list().iter().rev().find_map(|t| match t.kind {
-        TabKind::Browser(n) => Some((t.id, n)),
-        _ => None,
-    })
-}
-
-fn handle_command(
-    model: Entity<Model>,
-    cmd: BrowserCommand,
-    reply: oneshot::Sender<Result<BrowserReply, String>>,
-    cx: &mut App,
-) {
-    let tab_id_arg = cmd.args.get("tab_id").and_then(Value::as_u64);
-    let action = cmd.action.as_str();
-
-    match action {
-        "list_tabs" => {
-            let tabs: Vec<Value> = model
-                .read(cx)
-                .tabs
-                .list()
-                .iter()
-                .filter_map(|t| {
-                    let TabKind::Browser(num) = t.kind else { return None };
-                    let (url, title) = workbench::browser_entity(t.id, cx)
-                        .map(|e| {
-                            let v = e.read(cx);
-                            (v.current_url().to_string(), v.page_title().to_string())
-                        })
-                        .unwrap_or_default();
-                    Some(json!({ "tab_id": num, "url": url, "title": title }))
-                })
-                .collect();
-            let _ = reply.send(Ok(BrowserReply::text(serde_json::to_string_pretty(&tabs).unwrap_or_default())));
-        }
-        "open_tab" => {
-            let url = cmd.args.get("url").and_then(Value::as_str).map(str::to_string);
-            let (_, num) = model.update(cx, |m, cx| m.open_browser(url.clone(), cx));
-            let _ = reply.send(Ok(BrowserReply::text(format!(
-                "Opened browser tab #{num}{}",
-                url.map(|u| format!(" at {u}")).unwrap_or_default()
-            ))));
-        }
-        "close_tab" => {
-            let Some((tab_id, num)) = find_browser_tab(&model, tab_id_arg, cx) else {
-                let _ = reply.send(Err(::djg_l10n::t!("没有找到要关闭的浏览器标签。").to_string()));
-                return;
-            };
-            model.update(cx, |m, cx| m.close_tabs(vec![tab_id], cx));
-            let _ = reply.send(Ok(BrowserReply::text(format!("Closed browser tab #{num}."))));
-        }
-        "navigate" => {
-            let Some(url) = cmd.args.get("url").and_then(Value::as_str).map(str::to_string) else {
-                let _ = reply.send(Err(::djg_l10n::t!("缺少必填参数 `url`（字符串）").to_string()));
-                return;
-            };
-            if let Some((tab_id, num)) = find_browser_tab(&model, tab_id_arg, cx)
-                && let Some(view) = workbench::browser_entity(tab_id, cx)
-            {
-                let res = view.update(cx, |v, cx| v.navigate_headless(url.clone(), cx));
-                match res {
-                    Ok(()) => {
-                        let _ = reply.send(Ok(BrowserReply::text(format!(
-                            "Navigated tab #{num} to {url}. Call `snapshot` after it loads to inspect the page."
-                        ))));
-                    }
-                    Err(e) => {
-                        let _ = reply.send(Err(e));
-                    }
-                }
-            } else {
-                let (_, num) = model.update(cx, |m, cx| m.open_browser(Some(url.clone()), cx));
-                let _ = reply.send(Ok(BrowserReply::text(format!(
-                    "Opened browser tab #{num} at {url}. Call `snapshot` after it loads to inspect the page."
-                ))));
-            }
-        }
-        _ => {
-            let Some((tab_id, _)) = find_browser_tab(&model, tab_id_arg, cx) else {
-                let _ = reply
-                    .send(Err(
-                        ::djg_l10n::t!("当前没有打开的浏览器标签，请先调用 `navigate` 或 `open_tab`。").to_string()
-                    ));
-                return;
-            };
-            let Some(view) = workbench::browser_entity(tab_id, cx) else {
-                let _ = reply.send(Err(::djg_l10n::t!("浏览器标签尚未完成渲染，请稍后重试。").to_string()));
-                return;
-            };
-            run_on_view(view, cmd, reply, cx);
-        }
-    }
-}
-
-fn run_on_view(
-    view: Entity<BrowserView>,
-    cmd: BrowserCommand,
-    reply: oneshot::Sender<Result<BrowserReply, String>>,
-    cx: &mut App,
-) {
-    match cmd.action.as_str() {
-        "back" => {
-            view.update(cx, |v, cx| v.go_back(cx));
-            let _ = reply.send(Ok(BrowserReply::text("Navigated back.")));
-        }
-        "forward" => {
-            view.update(cx, |v, cx| v.go_forward(cx));
-            let _ = reply.send(Ok(BrowserReply::text("Navigated forward.")));
-        }
-        "reload" => {
-            view.update(cx, |v, cx| v.reload(cx));
-            let _ = reply.send(Ok(BrowserReply::text("Reloaded page.")));
-        }
-        "snapshot" | "screenshot" => {
-            let note = if cmd.action == "screenshot" {
-                "Note: native bitmap screenshot capture is not yet available on this backend; returning DOM snapshot instead.\n\n"
-            } else {
-                ""
-            };
-            eval_and_reply(
-                view,
-                cmd.action,
-                "window.__djg_snapshot ? window.__djg_snapshot() : JSON.stringify({ok:false,error:'snapshot helper missing'})"
-                    .to_string(),
-                reply,
-                note.to_string(),
-                cx,
-            );
-        }
-        "console_logs" => {
-            let clear = cmd.args.get("clear").and_then(Value::as_bool).unwrap_or(false);
-            let script = format!("window.__djg_logs_read ? window.__djg_logs_read({clear}) : '[]'");
-            eval_and_reply(view, cmd.action, script, reply, String::new(), cx);
-        }
-        "click" => {
-            let target = cmd.args.get("ref").or_else(|| cmd.args.get("selector")).and_then(Value::as_str).unwrap_or("");
-            let target_json = serde_json::to_string(target).unwrap_or_else(|_| "\"\"".into());
-            let script = format!(
-                "window.__djg_click ? window.__djg_click({target_json}) : JSON.stringify({{ok:false,error:'browser helper missing'}})"
-            );
-            eval_and_reply(view, cmd.action, script, reply, String::new(), cx);
-        }
-        "type" => {
-            let target = cmd.args.get("ref").or_else(|| cmd.args.get("selector")).and_then(Value::as_str).unwrap_or("");
-            let text = cmd.args.get("text").and_then(Value::as_str).unwrap_or("");
-            let submit = cmd.args.get("submit").and_then(Value::as_bool).unwrap_or(false);
-            let target_json = serde_json::to_string(target).unwrap_or_else(|_| "\"\"".into());
-            let text_json = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into());
-            let script = format!(
-                "window.__djg_type ? window.__djg_type({target_json}, {text_json}, {submit}) : JSON.stringify({{ok:false,error:'browser helper missing'}})"
-            );
-            eval_and_reply(view, cmd.action, script, reply, String::new(), cx);
-        }
-        "select" => {
-            let target = cmd.args.get("ref").or_else(|| cmd.args.get("selector")).and_then(Value::as_str).unwrap_or("");
-            let val = cmd.args.get("value").and_then(Value::as_str).unwrap_or("");
-            let target_json = serde_json::to_string(target).unwrap_or_else(|_| "\"\"".into());
-            let val_json = serde_json::to_string(val).unwrap_or_else(|_| "\"\"".into());
-            let script = format!(
-                "window.__djg_select ? window.__djg_select({target_json}, {val_json}) : JSON.stringify({{ok:false,error:'browser helper missing'}})"
-            );
-            eval_and_reply(view, cmd.action, script, reply, String::new(), cx);
-        }
-        "press_key" => {
-            let key = cmd.args.get("key").and_then(Value::as_str).unwrap_or("Enter");
-            let key_json = serde_json::to_string(key).unwrap_or_else(|_| "\"Enter\"".into());
-            let script = format!(
-                "window.__djg_press_key ? window.__djg_press_key({key_json}) : JSON.stringify({{ok:false,error:'browser helper missing'}})"
-            );
-            eval_and_reply(view, cmd.action, script, reply, String::new(), cx);
-        }
-        "scroll" => {
-            let dir = cmd.args.get("direction").and_then(Value::as_str).unwrap_or("down");
-            let amount = cmd.args.get("amount").and_then(Value::as_u64).unwrap_or(500);
-            let dir_json = serde_json::to_string(dir).unwrap_or_else(|_| "\"down\"".into());
-            let script = format!(
-                "window.__djg_scroll ? window.__djg_scroll({dir_json}, {amount}) : JSON.stringify({{ok:false,error:'browser helper missing'}})"
-            );
-            eval_and_reply(view, cmd.action, script, reply, String::new(), cx);
-        }
-        "eval_js" => {
-            let Some(script) = cmd.args.get("script").and_then(Value::as_str) else {
-                let _ = reply.send(Err(::djg_l10n::t!("缺少必填参数 `script`（字符串）").to_string()));
-                return;
-            };
-            eval_and_reply(view, cmd.action, script.to_string(), reply, String::new(), cx);
-        }
-        "wait_for" => {
-            let selector = cmd.args.get("selector").and_then(Value::as_str).map(str::to_string);
-            let text = cmd.args.get("text").and_then(Value::as_str).map(str::to_string);
-            let timeout_ms = cmd.args.get("timeout_ms").and_then(Value::as_u64).unwrap_or(5000).clamp(100, 15000);
-            wait_for_impl(view, selector, text, timeout_ms, reply, cx);
-        }
-        other => {
-            let _ = reply.send(Err(::djg_l10n::t!("未知的浏览器操作：{other}"; other: other)));
-        }
-    }
-}
-
-fn eval_and_reply(
-    view: Entity<BrowserView>,
-    action: String,
-    script: String,
-    reply: oneshot::Sender<Result<BrowserReply, String>>,
-    prefix: String,
-    cx: &mut App,
-) {
-    let (js_tx, js_rx) = oneshot::channel();
-    view.update(cx, |v, cx| {
-        v.set_agent_busy(true, cx);
-        v.eval_js(&script, js_tx);
+    // Wayland 不允许把 GTK 窗口嵌进 GPUI，单独承载同一标签的网页。
+    let win = gtk::Window::new(gtk::WindowType::Toplevel);
+    win.set_title(::djg_l10n::t!("浏览器"));
+    win.set_default_size(1000, 760);
+    win.connect_delete_event(move |win, _| {
+        let _ = events.try_send(ViewEvent::Close);
+        win.hide();
+        gtk::glib::Propagation::Stop
     });
-    let view_done = view.clone();
-    cx.spawn(async move |cx| {
-        let timer = cx.background_executor().timer(Duration::from_secs(10));
-        let res = tokio::select! {
-            biased;
-            r = js_rx => Some(r),
-            _ = timer => None,
-        };
-        cx.update(|cx| {
-            view_done.update(cx, |v, cx| v.set_agent_busy(false, cx));
-        });
-        match res {
-            Some(Ok(Ok(val))) => {
-                if let Err(err) = djg_plugins::browser::check_action_payload(&action, &val) {
-                    let _ = reply.send(Err(err));
-                } else {
-                    let _ = reply.send(Ok(BrowserReply::text(format!("{prefix}{val}"))));
-                }
-            }
-            Some(Ok(Err(e))) => {
-                let _ = reply.send(Err(e));
-            }
-            _ => {
-                let _ = reply.send(Err(::djg_l10n::t!("脚本执行超时或页面无响应。").to_string()));
-            }
-        }
-    })
-    .detach();
+    let wv = builder.build_gtk(&win)?;
+    win.show_all();
+    *popup = Some(win);
+    Ok(wv)
 }
 
-fn wait_for_impl(
-    view: Entity<BrowserView>,
-    selector: Option<String>,
-    text: Option<String>,
-    timeout_ms: u64,
-    reply: oneshot::Sender<Result<BrowserReply, String>>,
-    cx: &mut App,
-) {
-    let sel_js = serde_json::to_string(&selector.unwrap_or_default()).unwrap_or_else(|_| "\"\"".into());
-    let text_js = serde_json::to_string(&text.unwrap_or_default()).unwrap_or_else(|_| "\"\"".into());
-    let probe = format!(
-        "(function(){{var s={sel_js},t={text_js};if(s&&document.querySelector(s))return 'found';if(t&&document.body&&(document.body.innerText||'').includes(t))return 'found';return 'pending';}})()"
-    );
-    let deadline = std::time::Instant::now() + Duration::from_millis(timeout_ms);
-    let probe = Rc::new(probe);
-    cx.spawn(async move |cx| {
-        view.update(cx, |v, cx| v.set_agent_busy(true, cx));
-        loop {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
-                cx.update(|cx| view.update(cx, |v, cx| v.set_agent_busy(false, cx)));
-                let _ = reply.send(Err(::djg_l10n::t!("等待页面元素或文字超时。").to_string()));
-                return;
+fn unavailable() -> String {
+    ::djg_l10n::t!("浏览器视图尚未初始化，请先打开或等待页面加载。").into()
+}
+
+fn missing_tab() -> String {
+    ::djg_l10n::t!("找不到可操作的浏览器标签，请用 list_tabs 核对编号或用 open_tab 新建。").into()
+}
+
+fn select_tab(model: &Entity<Model>, cmd: &BrowserCommand, cx: &mut App) -> Result<(TabId, u64, bool), String> {
+    let requested = cmd.args.get("tab_id").and_then(Value::as_u64);
+    let shared = cx.global::<SharedWebContext>();
+    let tabs = &model.read(cx).tabs;
+    let target = if let Some(n) = requested {
+        Some(tabs.find(&TabKind::Browser(n)).ok_or_else(missing_tab)?)
+    } else {
+        shared.targets.get(&cmd.session_id).copied().or_else(|| {
+            if !matches!(cmd.action.as_str(), "snapshot" | "screenshot" | "console_logs" | "wait_for") {
+                return None;
             }
-            let (tx, rx) = oneshot::channel();
-            let script = probe.clone();
-            cx.update(|cx| {
-                view.read(cx).eval_js(&script, tx);
-            });
-            let timer = cx.background_executor().timer(remaining);
-            let matched = tokio::select! {
-                biased;
-                r = rx => matches!(r, Ok(Ok(res)) if res.contains("found")),
-                _ = timer => {
-                    cx.update(|cx| view.update(cx, |v, cx| v.set_agent_busy(false, cx)));
-                    let _ = reply.send(Err(::djg_l10n::t!("等待页面元素或文字超时。").to_string()));
-                    return;
-                }
-            };
-            if matched {
-                cx.update(|cx| view.update(cx, |v, cx| v.set_agent_busy(false, cx)));
-                let _ = reply.send(Ok(BrowserReply::text("Condition matched.")));
-                return;
-            }
-            let sleep_for =
-                deadline.saturating_duration_since(std::time::Instant::now()).min(Duration::from_millis(200));
-            if sleep_for.is_zero() {
-                cx.update(|cx| view.update(cx, |v, cx| v.set_agent_busy(false, cx)));
-                let _ = reply.send(Err(::djg_l10n::t!("等待页面元素或文字超时。").to_string()));
-                return;
-            }
-            cx.background_executor().timer(sleep_for).await;
+            tabs.active()
+                .filter(|t| matches!(t.kind, TabKind::Browser(_)) && !shared.owners.contains_key(&t.id))
+                .map(|t| t.id)
+        })
+    };
+    let url = cmd.args.get("url").and_then(Value::as_str).map(str::to_owned);
+    let (id, n, created) = if cmd.action == "open_tab" || (cmd.action == "navigate" && target.is_none()) {
+        let (id, n) = model.update(cx, |m, cx| m.open_browser(url, cx));
+        (id, n, true)
+    } else {
+        let id = target.ok_or_else(missing_tab)?;
+        if shared.owners.get(&id).is_some_and(|owner| owner != &cmd.session_id) {
+            return Err(missing_tab());
         }
-    })
-    .detach();
+        let TabKind::Browser(n) = tabs.get(id).ok_or_else(missing_tab)?.kind else { return Err(missing_tab()) };
+        (id, n, false)
+    };
+    let shared = cx.global_mut::<SharedWebContext>();
+    shared.owners.insert(id, cmd.session_id.clone());
+    if cmd.action != "close_tab" {
+        shared.targets.insert(cmd.session_id.clone(), id);
+    }
+    if !created && cmd.action != "close_tab" {
+        model.update(cx, |m, cx| {
+            m.panel_open = true;
+            m.activate_tab(id, cx);
+            cx.notify();
+        });
+    }
+    Ok((id, n, created))
+}
+
+/// 等待原生视图完成挂载和导航。只轮询状态，绝不重发可能有副作用的指令。
+async fn ready(model: &Entity<Model>, id: TabId, cx: &mut AsyncApp) -> Result<Entity<BrowserView>, String> {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let view = cx.update(|cx| {
+            if model.read(cx).tabs.get(id).is_none() {
+                return Err(missing_tab());
+            }
+            let Some(view) = workbench::browser_entity(id, cx) else { return Ok(None) };
+            view.update(cx, |v, cx| v.set_agent_busy(true, cx));
+            let v = view.read(cx);
+            if let Some(err) = &v.last_error {
+                return Err(err.clone());
+            }
+            if denied_host(v.current_url(), &model.read(cx).core.config.get().permissions.deny).is_some() {
+                return Err(::djg_l10n::t!("浏览器已阻止访问 {url}。";url:v.current_url()));
+            }
+            Ok((!v.loading && v.webview.is_some()).then_some(view))
+        })?;
+        if let Some(view) = view {
+            return Ok(view);
+        }
+        if Instant::now() >= deadline {
+            let err = ::djg_l10n::t!("等待页面加载超时，请检查网址和网络后刷新。").to_string();
+            cx.update(|cx| {
+                if let Some(view) = workbench::browser_entity(id, cx) {
+                    view.update(cx, |v, cx| {
+                        v.loading = false;
+                        v.last_error = Some(err.clone());
+                        cx.notify();
+                    });
+                }
+            });
+            return Err(err);
+        }
+        cx.background_executor().timer(Duration::from_millis(50)).await;
+    }
+}
+
+async fn dispatch(model: &Entity<Model>, mut cmd: BrowserCommand, cx: &mut AsyncApp) -> Result<BrowserReply, String> {
+    if cmd.action == "list_tabs" {
+        return Ok(cx.update(|cx| {
+            let m = model.read(cx);
+            let shared = cx.global::<SharedWebContext>();
+            let mut rows = Vec::new();
+            for t in m.tabs.list() {
+                let TabKind::Browser(n) = t.kind else { continue };
+                if shared.owners.get(&t.id).is_some_and(|owner| owner != &cmd.session_id) {
+                    continue;
+                }
+                let view = workbench::browser_entity(t.id, cx);
+                let v = view.as_ref().map(|v| v.read(cx));
+                rows.push(json!({
+                    "tab_id":n,
+                    "active":m.tabs.active_id()==Some(t.id),
+                    "target":shared.targets.get(&cmd.session_id)==Some(&t.id),
+                    "url":v.map(|v|v.current_url()),
+                    "title":v.map(|v|v.page_title()),
+                    "loading":v.is_none_or(|v|v.loading),
+                    "error":v.and_then(|v|v.last_error.as_deref())
+                }));
+            }
+            BrowserReply::text(json!(rows).to_string())
+        }));
+    }
+    let (id, n, created) = cx.update(|cx| select_tab(model, &cmd, cx))?;
+    if cmd.action == "close_tab" {
+        cx.update(|cx| {
+            model.update(cx, |m, cx| m.close_tabs(vec![id], cx));
+            let shared = cx.global_mut::<SharedWebContext>();
+            if shared.targets.get(&cmd.session_id) == Some(&id) {
+                shared.targets.remove(&cmd.session_id);
+            }
+            shared.owners.remove(&id);
+        });
+        return Ok(BrowserReply::text(format!("Closed tab #{n}")));
+    }
+    if !created && matches!(cmd.action.as_str(), "navigate" | "back" | "forward" | "reload") {
+        cx.update(|cx| {
+            let Some(view) = workbench::browser_entity(id, cx) else {
+                if cmd.action == "navigate" {
+                    let url = cmd.args["url"].as_str().ok_or_else(unavailable)?.to_owned();
+                    model.update(cx, |m, _| {
+                        m.pending_browser_urls.insert(n, url);
+                    });
+                    return Ok(());
+                }
+                return Err(unavailable());
+            };
+            view.update(cx, |v, cx| {
+                if cmd.action == "navigate" {
+                    v.navigate_headless(cmd.args["url"].as_str().ok_or_else(unavailable)?.to_owned(), cx)
+                } else {
+                    v.history(&cmd.action, cx)
+                }
+            })
+        })?;
+    }
+    let view = ready(model, id, cx).await?;
+    if matches!(cmd.action.as_str(), "navigate" | "open_tab" | "switch_tab" | "back" | "forward" | "reload") {
+        return Ok(cx.update(|cx| {
+            BrowserReply::text(
+                json!({"tab_id":n,"url":view.read(cx).current_url(),"title":view.read(cx).page_title()}).to_string(),
+            )
+        }));
+    }
+    if cmd.action == "screenshot" && cmd.want_image {
+        let (tx, rx) = oneshot::channel();
+        cx.update(|cx| capture::start(view.read(cx).webview.as_ref().ok_or_else(unavailable)?, tx))?;
+        let data = tokio::select! {
+            r = rx => r.map_err(|_|unavailable())??,
+            _ = cx.background_executor().timer(Duration::from_secs(10)) => return Err(unavailable()),
+        };
+        let image = cx.background_executor().spawn(async move { capture::encode(data) }).await?;
+        return Ok(BrowserReply::with_image(format!("Tab #{n}, {}×{} px", image.width, image.height), image));
+    }
+    if cmd.action == "screenshot" {
+        cmd.action = "snapshot".into();
+    }
+    let wait = cmd.action == "wait_for";
+    let timeout = if wait { cmd.args["timeout_ms"].as_u64().unwrap_or(5000) } else { 10000 };
+    let deadline = Instant::now() + Duration::from_millis(timeout);
+    let script = if cmd.action == "eval_js" {
+        cmd.args["script"].as_str().ok_or_else(unavailable)?.to_owned()
+    } else {
+        let mut args = json!({"action":cmd.action});
+        for key in ["ref", "selector", "key", "text", "submit", "value", "direction", "amount", "clear", "offset"] {
+            if let Some(value) = cmd.args.get(key) {
+                args[key] = value.clone();
+            }
+        }
+        format!("window.__djg_action ? window.__djg_action({args}) : ({{ok:false,error:'Browser helper missing'}})")
+    };
+    let timeout_error = || {
+        if wait {
+            ::djg_l10n::t!("等待页面元素或文字超时。").to_string()
+        } else {
+            ::djg_l10n::t!("脚本执行超时或页面无响应。").to_string()
+        }
+    };
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(timeout_error());
+        }
+        let (tx, rx) = oneshot::channel();
+        cx.update(|cx| {
+            if model.read(cx).tabs.get(id).is_none() {
+                return Err(missing_tab());
+            }
+            view.read(cx).eval_js(&script, tx);
+            Ok::<(), String>(())
+        })?;
+        let raw = tokio::select! {
+            r=rx=>r.map_err(|_|unavailable())??,
+            _=cx.background_executor().timer(remaining)=>return Err(timeout_error()),
+        };
+        if cmd.action == "eval_js" {
+            if raw.trim().is_empty() {
+                return Err(::djg_l10n::t!("脚本未返回结果，请检查控制台日志。").into());
+            }
+            return Ok(BrowserReply::text(raw));
+        }
+        let mut data = decode_result(&raw)?;
+        if data.get("ok") == Some(&Value::Bool(false)) {
+            return Err(data["error"].as_str().map(str::to_owned).unwrap_or_else(unavailable));
+        }
+        if wait {
+            match data.get("matched").and_then(Value::as_bool) {
+                Some(false) => {
+                    cx.background_executor().timer(remaining.min(Duration::from_millis(150))).await;
+                    continue;
+                }
+                None => return Err(unavailable()),
+                Some(true) => {}
+            }
+        }
+        if matches!(cmd.action.as_str(), "click" | "type" | "select" | "press_key") {
+            cx.background_executor().timer(Duration::from_millis(120)).await;
+            if let Some(err) = cx.update(|cx| view.read(cx).last_error.clone()) {
+                return Err(err);
+            }
+        }
+        if let Some(obj) = data.as_object_mut() {
+            obj.insert("tab_id".into(), json!(n));
+        }
+        let text = data.to_string();
+        djg_plugins::browser::check_action_payload(&cmd.action, &text)?;
+        return Ok(BrowserReply::text(text));
+    }
 }
 
 #[cfg(test)]

@@ -312,6 +312,21 @@ async fn 联网与浏览器域名规则内网限制及无人值守覆盖() {
     // 浏览器导航（含 batch 子步骤）命中 fetch 禁止规则；纯只读 batch 放行；eval_js 高风险。
     f.config.update(|c| c.permissions.deny = vec!["fetch:deny.example".into()]).unwrap();
     f.set_mode(PermissionMode::Ask, SandboxMode::WorkspaceWrite);
+    for args in [
+        json!({"action":"navigate","url":"sub.deny.example/page"}),
+        json!({"action":"open_tab","url":"deny.example:3000"}),
+    ] {
+        assert!(matches!(f.tool_call(ToolKind::Browser, "browser", args, ToolIntent::new("b")).await, Gate::Deny));
+    }
+    for args in [
+        json!({"action":"screenshot"}),
+        json!({"action":"batch","steps":[{"action":"snapshot"},{"action":"screenshot"}]}),
+    ] {
+        assert!(matches!(
+            f.tool_call(ToolKind::Browser, "browser", args, ToolIntent::new("b")).await,
+            Gate::Ask(Risk::High, None)
+        ));
+    }
     assert!(matches!(
         f.tool_call(
             ToolKind::Browser,
@@ -329,7 +344,7 @@ async fn 联网与浏览器域名规则内网限制及无人值守覆盖() {
         f.tool_call(
             ToolKind::Browser,
             "browser",
-            json!({"action": "batch", "steps": [{"action": "snapshot"}, {"action": "screenshot"}]}),
+            json!({"action": "batch", "steps": [{"action": "snapshot"}, {"action": "console_logs"}]}),
             ToolIntent::new("b")
         )
         .await,

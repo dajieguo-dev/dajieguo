@@ -85,6 +85,14 @@ impl TabStrip {
             .iter()
             .map(|tab| {
                 let mut title = m.tab_title(tab);
+                if let TabKind::Browser(n) = tab.kind
+                    && let Some(view) = crate::workbench::browser_entity(tab.id, cx)
+                {
+                    let page = view.read(cx).page_title();
+                    if !page.is_empty() {
+                        title = format!("#{n} {}", page.chars().take(50).collect::<String>()).into();
+                    }
+                }
                 // 两个文件同名（比如各个目录下的 mod.rs）时，补上一级目录名
                 let hint = match &tab.kind {
                     TabKind::File(path) => {

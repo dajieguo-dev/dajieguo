@@ -433,10 +433,7 @@ impl PermissionHook {
     fn denied_browser_host(args: &serde_json::Value, action: &str, deny: &[String]) -> Option<String> {
         if matches!(action, "navigate" | "open_tab") {
             let url = args.get("url").and_then(serde_json::Value::as_str)?;
-            let host = host_of(url)?;
-            if fetch_rule_matches(deny, &host) {
-                return Some(host);
-            }
+            return crate::browser::denied_host(url, deny);
         } else if action == "batch"
             && let Some(steps) = args.get("steps").and_then(serde_json::Value::as_array)
         {
@@ -508,7 +505,7 @@ impl PermissionHook {
 
     // ---- 操作电脑 ----
 
-    /// 逐步确认等模式下，截图单独确认，界面结构和输入可在本会话内授权；禁止域名规则对导航同样生效。
+    /// 浏览器文字观测免确认，截图与脚本单独确认；禁止域名规则对导航同样生效。
     fn decide_browser(&self, call: &PendingToolCall, mode: PermissionMode, deny: &[String]) -> Decision {
         if mode == PermissionMode::Plan {
             return Decision::Deny(
@@ -530,36 +527,42 @@ impl PermissionHook {
         if mode == PermissionMode::Auto {
             return Decision::Allow;
         }
-        if matches!(action.as_str(), "snapshot" | "screenshot" | "console_logs" | "list_tabs") {
+        let args = &call.call.arguments;
+        let steps = if action == "batch" {
+            args.get("steps").and_then(serde_json::Value::as_array).map(Vec::as_slice).unwrap_or_default()
+        } else {
+            std::slice::from_ref(args)
+        };
+        let mut script = false;
+        let mut capture = false;
+        let mut read_only = !steps.is_empty();
+        for step in steps {
+            match step
+                .get("action")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "snapshot" | "list_tabs" | "wait_for" => {}
+                "console_logs" if step.get("clear").and_then(serde_json::Value::as_bool) != Some(true) => {}
+                "screenshot" => capture = true,
+                "eval_js" => script = true,
+                _ => read_only = false,
+            }
+        }
+        if read_only && !script && !capture {
             return Decision::Allow;
         }
-        if action == "batch" {
-            let steps = call.call.arguments.get("steps").and_then(serde_json::Value::as_array);
-            let sub_actions: Vec<String> = steps
-                .into_iter()
-                .flatten()
-                .filter_map(|s| s.get("action").and_then(serde_json::Value::as_str))
-                .map(|s| s.trim().to_ascii_lowercase())
-                .collect();
-            if !sub_actions.is_empty()
-                && sub_actions
-                    .iter()
-                    .all(|a| matches!(a.as_str(), "snapshot" | "screenshot" | "console_logs" | "list_tabs"))
-            {
-                return Decision::Allow;
-            }
-            let has_eval = sub_actions.iter().any(|a| a == "eval_js");
-            return Decision::Ask(Ask {
-                reason: ::djg_l10n::t!("这项操作会控制内置浏览器，需要你确认。").into(),
-                risk: if has_eval { Risk::High } else { Risk::Normal },
-                rule: None,
-            });
+        let mut reason = ::djg_l10n::t!("这项操作会控制内置浏览器，需要你确认。").to_string();
+        if script {
+            reason.push_str(::djg_l10n::t!("脚本可以读取和修改已登录页面的内容。"));
         }
-        Decision::Ask(Ask {
-            reason: ::djg_l10n::t!("这项操作会控制内置浏览器，需要你确认。").into(),
-            risk: if action == "eval_js" { Risk::High } else { Risk::Normal },
-            rule: None,
-        })
+        if capture {
+            reason.push_str(::djg_l10n::t!("网页截图会保存在会话中，并可能发送给支持图像的模型服务。"));
+        }
+        Decision::Ask(Ask { reason, risk: if script || capture { Risk::High } else { Risk::Normal }, rule: None })
     }
 
     fn decide_computer(

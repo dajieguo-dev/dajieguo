@@ -1757,7 +1757,7 @@ impl Model {
             TabKind::File(path) => file_name(path).into(),
             TabKind::Diff(target) => crate::tabs::diff_title(target).into(),
             TabKind::Terminal(_) => ::djg_l10n::t!("终端").into(),
-            TabKind::Browser(_) => ::djg_l10n::t!("浏览器").into(),
+            TabKind::Browser(n) => format!("{} #{n}", ::djg_l10n::t!("浏览器")).into(),
             TabKind::SideQuestion(n) => ::djg_l10n::t!("旁白提问 #{n}"; n: n).into(),
             TabKind::CostCenter => {
                 if self.is_work_mode() {

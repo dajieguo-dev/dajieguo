@@ -15,6 +15,7 @@ use serde_json::Value;
 /// 发往内置浏览器的一条操作指令。
 #[derive(Clone, Debug)]
 pub struct BrowserCommand {
+    pub session_id: String,
     pub action: String,
     pub args: Value,
     /// 当前会话是否允许接收图片（模型不支持识图时为 `false`，截图自动退回 DOM 快照）。
@@ -99,24 +100,14 @@ impl BrowserHost {
 /// 若 `click` / `type` / `select` / `scroll` / `press_key` / `snapshot` 等动作返回 `{"ok": false, ...}`
 /// 或明确 `error` 字段，统一判为失败并返回可读错误信息，避免外层误包装成成功继续执行后续批处理。
 pub fn check_action_payload(action: &str, raw: &str) -> Result<(), String> {
-    let is_structured = matches!(
-        action,
-        "click" | "type" | "select" | "scroll" | "press_key" | "console_logs" | "snapshot" | "screenshot"
-    );
-    if !is_structured {
+    let structured =
+        matches!(action, "click" | "type" | "select" | "scroll" | "press_key" | "console_logs" | "snapshot");
+    if !structured {
         return Ok(());
     }
     let trimmed = raw.trim();
-    if trimmed == "{}" && matches!(action, "click" | "type" | "select" | "scroll" | "press_key") {
-        return Err("Browser helper script not initialized in page.".to_string());
-    }
-    let parsed = serde_json::from_str::<Value>(trimmed).ok().and_then(|v| match v {
-        Value::String(inner) => serde_json::from_str::<Value>(inner.trim()).ok(),
-        other => Some(other),
-    });
-    let Some(obj) = parsed.as_ref().and_then(Value::as_object) else {
-        return Ok(());
-    };
+    let parsed = decode_result(trimmed)?;
+    let obj = parsed.as_object().ok_or_else(invalid_result)?;
     if obj.get("ok").and_then(Value::as_bool) == Some(false) {
         let msg = obj
             .get("error")
@@ -127,12 +118,30 @@ pub fn check_action_payload(action: &str, raw: &str) -> Result<(), String> {
             .unwrap_or_else(|| trimmed.to_string());
         return Err(msg);
     }
-    if matches!(action, "snapshot" | "screenshot")
-        && let Some(err) = obj.get("error").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
-    {
+    if let Some(err) = obj.get("error").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
         return Err(err.to_string());
     }
+    if action == "snapshot" {
+        if !obj.get("elements").is_some_and(Value::is_array) || !obj.get("url").is_some_and(Value::is_string) {
+            return Err(invalid_result());
+        }
+    } else if obj.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err(invalid_result());
+    }
     Ok(())
+}
+
+fn invalid_result() -> String {
+    ::djg_l10n::t!("浏览器没有返回有效结果，请先重新读取页面状态。").into()
+}
+
+pub fn decode_result(raw: &str) -> Result<Value, String> {
+    let parsed: Value = serde_json::from_str(raw).map_err(|_| invalid_result())?;
+    match parsed {
+        Value::String(inner) => serde_json::from_str(&inner).map_err(|_| invalid_result()),
+        Value::Object(_) => Ok(parsed),
+        _ => Err(invalid_result()),
+    }
 }
 
 /// 校验并规范化 Agent 或地址栏传入的 URL。
@@ -144,27 +153,78 @@ pub fn normalize_url(raw: &str) -> Result<String, String> {
     if trimmed.is_empty() {
         return Err(::djg_l10n::t!("网址不能为空。").to_string());
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if let Some((scheme, _)) = lower.split_once(':') {
-        // 如果包含 `://` 或是已知危险协议（`javascript:` / `data:` / `vbscript:` / `file:`）
-        if lower.contains("://") || matches!(scheme, "javascript" | "data" | "vbscript" | "file" | "blob" | "about") {
-            if scheme == "http" || scheme == "https" {
-                return Ok(trimmed.to_string());
-            }
-            return Err(::djg_l10n::t!("不支持的协议 `{scheme}:`，仅允许 http:// 和 https://。"; scheme: scheme));
-        }
+    let invalid = || ::djg_l10n::t!("请输入有效的 HTTP 或 HTTPS 网址。").to_string();
+    let first = trimmed.split(['/', '?', '#']).next().unwrap_or_default();
+    let explicit = matches!(first.to_ascii_lowercase().as_str(), "http:" | "https:");
+    if !explicit
+        && !first.starts_with('[')
+        && let Some((scheme, port)) = first.split_once(':')
+        && (port.parse::<u16>().is_err()
+            || matches!(
+                scheme.to_ascii_lowercase().as_str(),
+                "javascript" | "file" | "data" | "vbscript" | "blob" | "about"
+            ))
+    {
+        return Err(invalid());
     }
-    let host_part = trimmed.split('/').next().unwrap_or(trimmed);
-    let host_only = host_part.split(':').next().unwrap_or(host_part).to_ascii_lowercase();
-    let is_local =
-        host_only == "localhost" || host_only == "127.0.0.1" || host_only == "[::1]" || host_only.ends_with(".local");
-    let scheme = if is_local { "http" } else { "https" };
-    Ok(format!("{scheme}://{trimmed}"))
+    let mut url =
+        if explicit { reqwest::Url::parse(trimmed) } else { reqwest::Url::parse(&format!("https://{trimmed}")) }
+            .map_err(|_| invalid())?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(invalid());
+    }
+    let host = url.host_str().ok_or_else(invalid)?;
+    if !explicit
+        && (host == "localhost"
+            || host == "[::1]"
+            || host.starts_with("127.") && host.parse::<std::net::Ipv4Addr>().is_ok()
+            || host.ends_with(".local"))
+    {
+        url = reqwest::Url::parse(&format!("http://{trimmed}")).map_err(|_| invalid())?;
+    }
+    let mut normalized = url.to_string();
+    if url.path() == "/"
+        && normalized.ends_with('/')
+        && !trimmed.ends_with('/')
+        && url.query().is_none()
+        && url.fragment().is_none()
+    {
+        normalized.pop();
+    }
+    Ok(normalized)
+}
+
+/// 规则检查与实际加载使用同一个网址解析器，包括页面跳转和新窗口。
+pub fn denied_host(raw: &str, deny: &[String]) -> Option<String> {
+    let normalized = normalize_url(raw).ok()?;
+    let host = crate::permission::host_of(&normalized)?;
+    crate::permission::fetch_rule_matches(deny, &host).then_some(host)
 }
 
 #[cfg(test)]
 mod tests {
     use super::normalize_url;
+
+    #[test]
+    fn 识别嵌套结果并拒绝空结果和异常响应() {
+        for raw in ["", "null", "{}", "invalid", r#"{"ok":false}"#, r#"{"error":"changed"}"#] {
+            assert!(super::check_action_payload("click", raw).is_err());
+        }
+        let wrapped = serde_json::to_string(r#"{"ok":true}"#).unwrap();
+        assert!(super::check_action_payload("click", &wrapped).is_ok());
+        assert!(super::check_action_payload("snapshot", &wrapped).is_err());
+    }
+
+    #[test]
+    fn 地址解析与域名规则一致() {
+        assert_eq!(normalize_url("[::1]:8080/docs").unwrap(), "http://[::1]:8080/docs");
+        assert!(normalize_url("https://").is_err());
+        assert!(normalize_url("https://user@example.test").is_err());
+        assert_eq!(
+            super::denied_host("EXAMPLE.test:456/docs", &["fetch:example.test".to_owned()]).as_deref(),
+            Some("example.test")
+        );
+    }
 
     #[test]
     fn normalizes_http_and_local_urls() {

@@ -133,7 +133,7 @@ pub fn browser_view(
 
 /// 已创建的浏览器标签视图（不存在时不新建）。
 pub fn browser_entity(id: TabId, cx: &App) -> Option<Entity<BrowserView>> {
-    cx.global::<Views>().browsers.get(&id).cloned()
+    cx.try_global::<Views>()?.browsers.get(&id).cloned()
 }
 
 /// 所有已创建的浏览器标签视图。

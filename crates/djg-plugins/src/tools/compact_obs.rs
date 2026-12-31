@@ -29,14 +29,21 @@ impl ObservationCache {
         Self::default()
     }
 
+    fn entry<'a>(map: &'a mut HashMap<String, LastObservation>, session_id: &str) -> &'a mut LastObservation {
+        if map.len() >= MAX_SESSIONS
+            && !map.contains_key(session_id)
+            && let Some(key) = map.keys().next().cloned()
+        {
+            map.remove(&key);
+        }
+        map.entry(session_id.to_string()).or_default()
+    }
+
     /// 将完整观测文本压缩为紧凑增量（若适合）；当 `full` 为真、页面切换或变化较大时原样返回。
     /// 无论返回全文还是 diff，内部基线都会更新为本次最新完整文本。
     pub(crate) fn compact_text(&self, session_id: &str, current: &str, full: bool) -> String {
         let mut map = self.sessions.lock();
-        if map.len() >= MAX_SESSIONS && !map.contains_key(session_id) {
-            map.clear();
-        }
-        let entry = map.entry(session_id.to_string()).or_default();
+        let entry = Self::entry(&mut map, session_id);
         let prev = entry.text.replace(current.to_string());
         if full {
             return current.to_string();
@@ -51,10 +58,7 @@ impl ObservationCache {
     pub(crate) fn is_duplicate_image(&self, session_id: &str, bytes: &[u8]) -> bool {
         let digest = content_digest(bytes);
         let mut map = self.sessions.lock();
-        if map.len() >= MAX_SESSIONS && !map.contains_key(session_id) {
-            map.clear();
-        }
-        let entry = map.entry(session_id.to_string()).or_default();
+        let entry = Self::entry(&mut map, session_id);
         if entry.image_digest.as_deref() == Some(digest.as_str()) {
             return true;
         }
@@ -140,7 +144,7 @@ fn diff_browser_json_snapshot(prev: &str, current: &str) -> Option<String> {
     let c_val: serde_json::Value = serde_json::from_str(current.trim()).ok()?;
     let p_url = p_val.get("url")?.as_str()?;
     let c_url = c_val.get("url")?.as_str()?;
-    if p_url != c_url {
+    if p_url != c_url || ["tab_id", "offset", "next_offset", "scroll"].iter().any(|k| p_val.get(*k) != c_val.get(*k)) {
         return None;
     }
     let p_elems: Vec<&str> = p_val.get("elements")?.as_array()?.iter().filter_map(|v| v.as_str()).collect();
@@ -153,7 +157,11 @@ fn diff_browser_json_snapshot(prev: &str, current: &str) -> Option<String> {
     let added: Vec<&str> = c_elems.iter().copied().filter(|e| !p_set.contains(e)).collect();
     let removed: Vec<&str> = p_elems.iter().copied().filter(|e| !c_set.contains(e)).collect();
     let changed = added.len() + removed.len();
-    if changed * 100 >= c_elems.len().max(1) * 35 {
+    if (changed == 0 && p_elems != c_elems)
+        || changed * 100 >= c_elems.len().max(1) * 35
+        || removed.len() > 40
+        || added.len() > 80
+    {
         return None;
     }
 
@@ -179,8 +187,7 @@ fn diff_browser_json_snapshot(prev: &str, current: &str) -> Option<String> {
         out.push('\n');
     }
     if p_text != c_text {
-        let preview: String = c_text.chars().take(400).collect();
-        out.push_str(&format!("Page text updated: {preview}\n"));
+        out.push_str(&format!("Page text updated: {c_text}\n"));
     }
     Some(out)
 }
@@ -245,6 +252,19 @@ mod tests {
         assert!(!cache.is_duplicate_image("s1", b"frame-1"));
         assert!(cache.is_duplicate_image("s1", b"frame-1"));
         assert!(!cache.is_duplicate_image("s1", b"frame-2"));
+    }
+
+    #[test]
+    fn 浏览器换标签滚动和重新排序都返回完整观测() {
+        let first = serde_json::json!({"tab_id":1,"url":"https://app.local/","elements":(1..=16).map(|n|n.to_string()).collect::<Vec<_>>(),"scroll":[0,0]});
+        for k in ["tab_id", "scroll", "offset"] {
+            let mut next = first.clone();
+            next[k] = serde_json::json!(2);
+            assert_eq!(diff_snapshot(&first.to_string(), &next.to_string()), next.to_string());
+        }
+        let mut next = first.clone();
+        next["elements"].as_array_mut().unwrap().reverse();
+        assert_eq!(diff_snapshot(&first.to_string(), &next.to_string()), next.to_string());
     }
 
     #[test]
