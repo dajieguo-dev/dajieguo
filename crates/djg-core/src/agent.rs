@@ -2461,8 +2461,20 @@ impl Agent {
     // ---- 工具执行 ----
 
     async fn record_result(&self, call: &ToolCall, out: ToolOutput, started: Instant, cancel: &CancellationToken) {
-        let content = self.finalize_text(call, &out.text);
+        let mut content = self.finalize_text(call, &out.text);
+        let expected = out.images.len();
         let images = self.save_images(&call.id, out.images);
+        let mut is_error = out.is_error;
+        if images.len() < expected {
+            content.push_str(&::djg_l10n::t!(
+                "\n有 {} 张图片未能保存。请检查磁盘空间和目录权限。",
+                expected - images.len()
+            ));
+            if matches!(call.name.as_str(), "browser" | "computer") {
+                content.push_str(::djg_l10n::t!("请用 full: true 重新观察，不要重复提交之前的操作。"));
+            }
+            is_error = true;
+        }
         self.0
             .session
             .append_async_for_run(
@@ -2471,8 +2483,8 @@ impl Agent {
                     call_id: call.id.clone(),
                     name: call.name.clone(),
                     content,
-                    is_error: out.is_error,
-                    status: Some(if !out.is_error {
+                    is_error,
+                    status: Some(if !is_error {
                         RunStatus::Done
                     } else if cancel.is_cancelled() {
                         RunStatus::Interrupted
@@ -2487,7 +2499,7 @@ impl Agent {
             .await;
     }
 
-    /// 工具带回的图片存进会话的 artifacts 目录，事件里只留引用。存不下的丢掉，不影响文字结果。
+    /// 工具带回的图片存进会话的 artifacts 目录，事件里只留引用。保留可用图片，调用方检查数量并报告缺失。
     fn save_images(&self, call_id: &str, images: Vec<ToolImageData>) -> Vec<ToolImage> {
         if images.is_empty() {
             return Vec::new();

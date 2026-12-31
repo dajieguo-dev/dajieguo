@@ -61,6 +61,7 @@ pub fn status() -> Status {
         protocol: PROTOCOL_VERSION,
         version: env!("CARGO_PKG_VERSION").to_string(),
         pid: std::process::id(),
+        screen_locked: perms::screen_locked(),
         screen_recording: perms::screen_recording(),
         accessibility: perms::accessibility(),
         os_version: os_version().to_string(),

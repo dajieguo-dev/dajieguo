@@ -54,7 +54,8 @@ pub fn screen_locked() -> bool {
     // SAFETY: 返回 +1 的字典引用（可能为空）。
     let raw = unsafe { sys::CGSessionCopyCurrentDictionary() };
     if raw.is_null() {
-        return false;
+        // 无法确认用户会话时不向登录窗口注入事件。
+        return true;
     }
     // SAFETY: 参数都是有效对象，返回值按系统接口约定的引用规则处理。
     let dict: CFDictionary<CFString, CFType> = unsafe { CFDictionary::wrap_under_create_rule(raw) };

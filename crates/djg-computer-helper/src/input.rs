@@ -85,11 +85,30 @@ pub fn move_to(x: f64, y: f64) -> Result<(), String> {
     post_mouse(CGEventType::MouseMoved, x, y, Button::Left, 0, CGEventFlags::empty())
 }
 
+/// 用户在鼠标移到目标后接管时不继续按下。允许系统在高分屏上取整。
+fn check_pointer(actual: Option<(f64, f64)>, x: f64, y: f64) -> Result<(), String> {
+    if actual.is_some_and(|(a, b)| (a - x).hypot(b - y) <= 4.) {
+        Ok(())
+    } else {
+        Err(::djg_l10n::t!("鼠标位置发生变化，已停止本次操作。请先确认当前界面。").into())
+    }
+}
+
 /// 点击 `count` 次（2 是双击，3 是三击）。`flags` 是点击时按住的修饰键。
-pub fn click(x: f64, y: f64, button: Button, count: u32, flags: CGEventFlags) -> Result<(), String> {
+pub fn click(
+    x: f64,
+    y: f64,
+    button: Button,
+    count: u32,
+    flags: CGEventFlags,
+    check: impl Fn() -> Result<(), String>,
+) -> Result<(), String> {
+    check()?;
     move_to(x, y)?;
     ms(40);
     for n in 1..=count {
+        check()?;
+        check_pointer(cursor(), x, y)?;
         post_mouse(button.down(), x, y, button, i64::from(n), flags)?;
         ms(30);
         post_mouse(button.up(), x, y, button, i64::from(n), flags)?;
@@ -101,9 +120,17 @@ pub fn click(x: f64, y: f64, button: Button, count: u32, flags: CGEventFlags) ->
 }
 
 /// 按住左键从 `from` 拖到 `to`，中间分很多小步，免得应用来不及反应。
-pub fn drag(from: (f64, f64), to: (f64, f64), flags: CGEventFlags) -> Result<(), String> {
+pub fn drag(
+    from: (f64, f64),
+    to: (f64, f64),
+    flags: CGEventFlags,
+    check: impl Fn() -> Result<(), String>,
+) -> Result<(), String> {
+    check()?;
     move_to(from.0, from.1)?;
     ms(80);
+    check()?;
+    check_pointer(cursor(), from.0, from.1)?;
     post_mouse(CGEventType::LeftMouseDown, from.0, from.1, Button::Left, 1, flags)?;
     // 确保中途任何一步失败或 panic 时都会补发 LeftMouseUp，避免系统左键永久卡死在按下态。
     struct MouseUpGuard {
@@ -123,6 +150,8 @@ pub fn drag(from: (f64, f64), to: (f64, f64), flags: CGEventFlags) -> Result<(),
     let dist = ((to.0 - from.0).powi(2) + (to.1 - from.1).powi(2)).sqrt();
     let steps = (dist / 20.0).clamp(10.0, 60.0) as u32;
     for i in 1..=steps {
+        check()?;
+        check_pointer(cursor(), guard.pos.0, guard.pos.1)?;
         let t = f64::from(i) / f64::from(steps);
         let (x, y) = (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
         guard.pos = (x, y);
@@ -136,12 +165,22 @@ pub fn drag(from: (f64, f64), to: (f64, f64), flags: CGEventFlags) -> Result<(),
 }
 
 /// 在 (x, y) 处滚动。`dx`/`dy` 以「行」为单位，向右、向下为正。
-pub fn scroll(x: f64, y: f64, dx: i32, dy: i32, flags: CGEventFlags) -> Result<(), String> {
+pub fn scroll(
+    x: f64,
+    y: f64,
+    dx: i32,
+    dy: i32,
+    flags: CGEventFlags,
+    check: impl Fn() -> Result<(), String>,
+) -> Result<(), String> {
+    check()?;
     move_to(x, y)?;
     ms(30);
     let src = source()?;
     let (mut rx, mut ry) = (dx, dy);
     while rx != 0 || ry != 0 {
+        check()?;
+        check_pointer(cursor(), x, y)?;
         let sx = rx.clamp(-3, 3);
         let sy = ry.clamp(-3, 3);
         rx -= sx;
@@ -390,6 +429,13 @@ pub fn press(c: &Chord) -> Result<(), String> {
 mod tests {
     use super::*;
     use core_graphics::event::CGEventFlags as F;
+
+    #[test]
+    fn 用户移动鼠标后取消且无须实际输入() {
+        assert!(check_pointer(Some((40.5, 30.)), 40., 30.).is_ok());
+        assert!(check_pointer(Some((45., 30.)), 40., 30.).is_err());
+        assert!(check_pointer(None, 40., 30.).is_err());
+    }
 
     #[test]
     fn button_映射到正确的系统事件类型() {

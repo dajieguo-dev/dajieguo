@@ -404,13 +404,15 @@ MCP 工具（`mcp__…`，见 4.25）和电脑操作一样：做什么由外部�
 
 **拉起与通信。**
 - 主程序（`djg-computer::client`，对上层是 `ComputerHost`）用 `/usr/bin/open -g -a <运行副本> --args --dir <home>/computer --parent-pid <pid> --locale <语言>` 启动辅助进程——经 LaunchServices，它才是自己的「责任进程」。开发时（没有 App 包）退回直接起旁边的 `dajieguo-computer` 二进制，授权会算在启动它的终端上；设置页会注明。`DAJIEGUO_COMPUTER_HELPER` 可以指到另一个 App 包（原样启动，不复制）。辅助进程启动时在 `helper.log` 里记下自己的路径，发现自己嵌在别的 App 包里会写一行警告。
-- 通信走 `<home>/computer/helper.sock`（Unix socket，目录 0700、socket 0600），一行一个 JSON：请求 `{token, id, method, params}`，响应 `{id, ok, result | error{code, message}}`，字段 snake_case；方法 `hello / status / request_permission / run / shutdown`，`PROTOCOL_VERSION` 为 2，旧版辅助程序不识别会话和截图范围限制，握手时须替换。
+- 通信走 `<home>/computer/helper.sock`（Unix socket，目录 0700、socket 0600），一行一个 JSON：请求 `{token, id, method, params}`，响应 `{id, ok, result | error{code, message}}`，字段 snake_case；方法 `hello / status / request_permission / run / shutdown`，`PROTOCOL_VERSION` 为 3，旧版辅助程序不支持窗口目标检查和动作后观测失败标记，握手时须替换。
 - 防误用：`<home>/computer/token`（32 位十六进制，0600，各个主程序/命令行实例共用，每次连接重新读）；辅助进程再用 `LOCAL_PEERPID` 取对端进程，签了名的发行版会校验对端和自己是同一个 Team ID（`anchor apple generic and certificate leaf[subject.OU] = "<TEAMID>"`）；`flock` 保证只有一个实例；主程序退出（父进程消失）或闲置 15 分钟，辅助进程自己退出；版本或协议不一致时主程序先让旧的退出再拉起新的。日志 `helper.log`（超过 512 KiB 截断）。
 - 授权状态只能由辅助进程自己回答（授权按进程算）：`status` 里带 `screen_recording` / `accessibility`、系统版本与显示器；`request_permission` 触发系统弹窗、打开对应的系统设置页，并在系统设置窗口旁边浮出一个小窗（`assist.rs`）：里面是要授权的 App 的图标（开发时是启动辅助进程的终端 / 编辑器），列表里找不到那一项时可以直接把图标拖进去，授权成功、系统设置关掉或点「完成」就收起；两项授权都是这样，也可以直接在系统设置的列表里点开关。屏幕录制授权后要重启辅助进程才生效，设置页在用户回到窗口时自动重启一次。
 
-**动作与「看」的方式。** 工具动作 `status` 返回系统授权、整屏开关、前台应用、各显示器的编号和逻辑尺寸。辅助进程切换会话时清空元素与坐标，实际输入前核对前台应用和键盘焦点。批处理最多 6 步，逐步复查开关和禁止规则。调用方断开时，等待和键盘序列在下一次检查时停止。
+**动作与「看」的方式。** 工具动作 `status` 返回系统授权、锁屏状态、整屏开关、前台应用、各显示器的编号和逻辑尺寸。辅助进程切换会话时清空元素与坐标，实际输入前核对前台应用和键盘焦点。批处理最多 6 步，逐步复查开关和禁止规则。执行中检测到权限关闭时断开调用。等待、按键序列和拖动等操作在下一次检查时停止，已经发出的输入无法撤回。
 
-`run` 的参数是 `action` 加坐标 / 元素编号 / 文本等：`screenshot`、`zoom`、`snapshot`、`cursor_position`、`list_apps`、`wait`、`left_click / right_click / middle_click / double_click / triple_click`、`mouse_move`、`left_click_drag`、`scroll`、`type`、`key`、`set_value`、`open_app`、`menu`。
+外部浏览器按普通 macOS 应用操作。用 `list_windows` 列出标题，`focus_window` 只切换到标题唯一匹配的窗口，`wait_for` 等待前台窗口的辅助功能文本。辅助进程记录窗口标识和几何信息，按动作核对目标窗口、控件或坐标命中情况，窗口变更后清除旧观测。若操作后观测失败，`observation_failed` 标明执行结果未确认。
+
+`run` 的参数是 `action` 加坐标 / 元素编号 / 文本等：`screenshot`、`zoom`、`snapshot`、`cursor_position`、`list_apps`、`list_windows`、`focus_window`、`wait_for`、`wait`、`left_click / right_click / middle_click / double_click / triple_click`、`mouse_move`、`left_click_drag`、`scroll`、`type`、`key`、`set_value`、`open_app`、`menu`。
 - **截图**：ScreenCaptureKit（macOS 14+，更老的退回 CoreGraphics），长边缩到 ≤ 1568、总像素 ≤ 约 115 万，JPEG q80；模型给的坐标是图上的像素，辅助进程按这张图的几何换算回屏幕点，换算关系写在每次返回的文字里。
 - **界面结构**：Accessibility API 取最前应用的元素树，给每个可操作元素编号（`[12] button "保存"`），后续动作直接用编号（点击优先 `AXPress`，退而求其次点元素中心）；Electron / Chromium 默认不暴露结构，辅助进程会打开 `AXManualAccessibility`。
 - **视觉分流**：模型的 `images` 标记为真才收到截图（最近 3 张）；否则（比如 DeepSeek）每个动作返回界面结构文字，照样能操作。`images` 在设置的「模型服务」里点模型旁的眼睛图标切换，新增模型按名字猜一个初值，OpenRouter 的模型列表自带 modalities。

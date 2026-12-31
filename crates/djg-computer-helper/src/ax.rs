@@ -159,6 +159,12 @@ impl Ax {
         self.string("AXSubrole").unwrap_or_default()
     }
 
+    pub fn sensitive(&self) -> bool {
+        self.subrole() == "AXSecureTextField"
+            || (matches!(self.role().as_str(), "AXTextField" | "AXTextArea" | "AXComboBox")
+                && sensitive_label(&self.label()))
+    }
+
     /// 给人看的名字：标题、描述、占位文字，取第一个非空的。
     pub fn label(&self) -> String {
         ["AXTitle", "AXDescription", "AXPlaceholderValue"]
@@ -167,6 +173,28 @@ impl Ax {
             .find(|s| !s.trim().is_empty())
             .unwrap_or_default()
     }
+}
+
+fn sensitive_label(label: &str) -> bool {
+    let label = label.trim().to_lowercase();
+    // l10n:ignore —— 系统和网站提供的控件名，不能随界面语言切换。
+    [
+        "密码",
+        "验证码",
+        "动态口令",
+        "安全码",
+        "password",
+        "one-time code",
+        "verification code",
+        "security code",
+        "passcode",
+        "card number",
+        "cvv",
+        "cvc",
+    ]
+    .iter()
+    .any(|s| label.contains(s))
+        || label == "otp"
 }
 
 fn is_ax_error(v: &CFType) -> bool {
@@ -216,7 +244,86 @@ fn clip(s: &str, max: usize) -> String {
 /// 一次界面快照：给模型看的文字，加上按编号排好的元素（之后按编号操作）。
 pub struct Snapshot {
     pub text: String,
+    pub window: Option<WindowStamp>,
+    pub identities: Vec<(String, String)>,
     pub elements: Vec<Ax>,
+}
+
+/// 窗口对象、标题和文档用于识别同一进程里的窗口或标签变化。坐标还要核对窗口位置。
+#[derive(Clone)]
+pub struct WindowStamp {
+    pub window: Ax,
+    title: String,
+    document: Option<String>,
+    frame: Option<Rect>,
+}
+
+impl WindowStamp {
+    fn read(window: Ax) -> Self {
+        let title = window.string("AXTitle").unwrap_or_default();
+        let document = window.string("AXDocument");
+        let frame = window.frame();
+        Self { window, title, document, frame }
+    }
+
+    pub fn matches(&self, other: &Self, coordinates: bool) -> bool {
+        self.window == other.window
+            && self.title == other.title
+            && self.document == other.document
+            && (!coordinates || self.frame == other.frame)
+    }
+}
+
+fn root(pid: i32) -> Option<Ax> {
+    let app = Ax::try_application(pid)?;
+    app.set_timeout(0.6);
+    Some(app)
+}
+
+pub fn window(pid: i32) -> Option<WindowStamp> {
+    let root = root(pid)?;
+    root.element("AXFocusedWindow").or_else(|| root.element("AXMainWindow")).map(WindowStamp::read)
+}
+
+/// 在真正点击前检查命中的是哪个应用，避免把鼠标事件送到遮挡窗口。
+pub fn hit_test(pid: i32, window: Option<&WindowStamp>, x: f64, y: f64) -> bool {
+    // SAFETY: Create/Copy 返回的非空对象均为 +1 引用；out 和 actual 均指向本地有效存储。
+    unsafe {
+        let system = sys::AXUIElementCreateSystemWide();
+        if system.is_null() {
+            return false;
+        }
+        let system = Ax(CFType::wrap_under_create_rule(system));
+        system.set_timeout(0.5);
+        let mut out = std::ptr::null();
+        if sys::AXUIElementCopyElementAtPosition(system.raw(), x as f32, y as f32, &mut out) != sys::AX_OK
+            || out.is_null()
+        {
+            return false;
+        }
+        let hit = Ax(CFType::wrap_under_create_rule(out));
+        let mut actual = 0;
+        if sys::AXUIElementGetPid(hit.raw(), &mut actual) != sys::AX_OK || actual != pid {
+            return false;
+        }
+        // 当控件不提供 AXWindow 时，也要核对命中对象本身或顶层窗口。
+        window.is_none_or(|expected| {
+            hit == expected.window
+                || hit
+                    .element("AXWindow")
+                    .or_else(|| hit.element("AXTopLevelUIElement"))
+                    .is_some_and(|win| win == expected.window)
+        })
+    }
+}
+
+pub fn windows(pid: i32) -> impl Iterator<Item = (String, Ax)> {
+    // 列表展示可以截断，按标题切换时须在全部窗口中排除同名项。
+    root(pid)
+        .map(|root| root.element_list("AXWindows"))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|el| (el.string("AXTitle").unwrap_or_default(), el))
 }
 
 const ATTRS: [&str; 12] = [
@@ -348,6 +455,7 @@ fn role_name(role: &str, subrole: &str, parent_role: &str) -> String {
 struct Walker {
     out: String,
     elements: Vec<Ax>,
+    identities: Vec<(String, String)>,
     max: usize,
     deadline: Instant,
     cut: bool,
@@ -369,7 +477,9 @@ impl Walker {
             (Some(p), Some(s)) => rect_from(p, s),
             _ => None,
         };
-        let value = if subrole == "AXSecureTextField" || !VALUE_ROLES.contains(&role.as_str()) {
+        let protected = subrole == "AXSecureTextField"
+            || (matches!(role.as_str(), "AXTextField" | "AXTextArea" | "AXComboBox") && sensitive_label(&label));
+        let value = if protected || !VALUE_ROLES.contains(&role.as_str()) {
             None
         } else if role == "AXTextArea"
             && el
@@ -439,6 +549,7 @@ impl Walker {
         let mut shown_label = parent_label.to_string();
         if self.should_print(&info, parent_label) {
             self.elements.push(el.clone());
+            self.identities.push((info.role.clone(), info.label.clone()));
             let index = self.elements.len();
             let _ = writeln!(self.out, "{}{}", "  ".repeat(indent), describe(index, &info, parent_role));
             child_indent += 1;
@@ -501,10 +612,26 @@ fn describe(index: usize, i: &Info, parent_role: &str) -> String {
     line
 }
 
+/// 重新读取与快照一致的标识，动态列表可能把原控件复用于别的记录。
+pub fn same_element(el: &Ax, identity: &(String, String)) -> bool {
+    let values = el.attrs(&["AXRole", "AXTitle", "AXDescription", "AXPlaceholderValue", "AXHelp"]);
+    let strings: Vec<_> = values
+        .iter()
+        .map(|v| v.as_ref().and_then(|v| v.downcast::<CFString>()).map(|s| s.to_string()).unwrap_or_default())
+        .collect();
+    let label = strings.iter().skip(1).find(|s| !s.trim().is_empty()).map(String::as_str).unwrap_or_default();
+    strings.first() == Some(&identity.0) && label == identity.1
+}
+
 /// 读取一个应用的界面结构：前台窗口的元素树（带编号）、其他窗口的标题、菜单栏。
 pub fn snapshot(app: &AppInfo, max_elements: usize, budget: Duration) -> Snapshot {
     let Some(root) = Ax::try_application(app.pid) else {
-        return Snapshot { text: format!("App: {}\n(accessibility unavailable)\n", app.label()), elements: Vec::new() };
+        return Snapshot {
+            text: format!("App: {}\n(accessibility unavailable)\n", app.label()),
+            elements: Vec::new(),
+            window: None,
+            identities: Vec::new(),
+        };
     };
     root.set_timeout(1.5);
     // Electron、Chromium 默认不暴露界面结构，设了这个开关它们才会去建（要一小会儿）
@@ -524,6 +651,7 @@ fn walk(app: &AppInfo, root: &Ax, max_elements: usize, budget: Duration) -> Snap
     let mut w = Walker {
         out: String::new(),
         elements: Vec::new(),
+        identities: Vec::new(),
         max: max_elements,
         deadline: Instant::now() + budget,
         cut: false,
@@ -533,6 +661,7 @@ fn walk(app: &AppInfo, root: &Ax, max_elements: usize, budget: Duration) -> Snap
     let windows = root.element_list("AXWindows");
     let focused =
         root.element("AXFocusedWindow").or_else(|| root.element("AXMainWindow")).or_else(|| windows.first().cloned());
+    let window = focused.clone().map(WindowStamp::read);
     match &focused {
         Some(win) => {
             let _ = writeln!(w.out, "Window:");
@@ -571,7 +700,7 @@ fn walk(app: &AppInfo, root: &Ax, max_elements: usize, budget: Duration) -> Snap
             ::djg_l10n::t!("（界面元素太多，列表已截断；需要更多请指定 app 或先滚动、切换到相关区域再取一次）")
         );
     }
-    Snapshot { text: w.out, elements: w.elements }
+    Snapshot { text: w.out, elements: w.elements, window, identities: w.identities }
 }
 
 // ---- 菜单 ----------------------------------------------------------------------------------
@@ -581,21 +710,22 @@ fn normalize_title(s: &str) -> String {
 }
 
 /// 按路径（如 `["文件", "导出为", "PDF"]`）执行菜单命令。
-pub fn press_menu(app: &AppInfo, path: &[String]) -> Result<String, String> {
+pub fn press_menu(app: &AppInfo, path: &[String], check: impl Fn() -> Result<(), String>) -> Result<String, String> {
     let root = Ax::try_application(app.pid).ok_or_else(|| ::djg_l10n::t!("{} 没有可访问的菜单栏", app.name))?;
     root.set_timeout(2.0);
     let bar = root.element("AXMenuBar").ok_or_else(|| ::djg_l10n::t!("{} 没有可访问的菜单栏", app.name))?;
     let mut level = bar.children();
     let mut walked: Vec<String> = Vec::new();
     for (i, want) in path.iter().enumerate() {
+        check()?;
         let wanted = normalize_title(want);
         let titles: Vec<(Ax, String)> =
             level.iter().map(|m| (m.clone(), m.string("AXTitle").unwrap_or_default())).collect();
-        let item = titles
-            .iter()
-            .find(|(_, t)| normalize_title(t) == wanted)
-            .or_else(|| titles.iter().find(|(_, t)| !wanted.is_empty() && normalize_title(t).contains(&wanted)))
-            .map(|(m, t)| (m.clone(), t.clone()));
+        let mut matches = titles.iter().filter(|(_, t)| !wanted.is_empty() && normalize_title(t) == wanted);
+        let item = matches.next().cloned();
+        if matches.next().is_some() {
+            return Err(::djg_l10n::t!("菜单项名称重复，请换用元素编号。").into());
+        }
         let Some((item, title)) = item else {
             let names: Vec<&str> = titles.iter().map(|(_, t)| t.as_str()).filter(|t| !t.is_empty()).collect();
             return Err(
@@ -607,6 +737,7 @@ pub fn press_menu(app: &AppInfo, path: &[String]) -> Result<String, String> {
             if item.flag("AXEnabled") == Some(false) {
                 return Err(::djg_l10n::t!("菜单项「{}」当前不可用（灰色）", walked.join(" > ")));
             }
+            check()?;
             item.perform("AXPress")
                 .map_err(|e| ::djg_l10n::t!("无法点击菜单项「{}」（AX 错误 {e}）", walked.join(" > "); e: e))?;
             return Ok(walked.join(" > "));
@@ -672,10 +803,19 @@ mod tests {
         Walker {
             out: String::new(),
             elements: Vec::new(),
+            identities: Vec::new(),
             max: 10,
             deadline: Instant::now() + Duration::from_secs(10),
             cut: false,
         }
+    }
+
+    #[test]
+    fn 敏感输入控件不回传值() {
+        for label in ["验证码", "Verification code", "CVV", "Password", "otp"] {
+            assert!(sensitive_label(label));
+        }
+        assert!(!sensitive_label("Search"));
     }
 
     #[test]

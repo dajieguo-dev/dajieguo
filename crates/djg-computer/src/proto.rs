@@ -6,8 +6,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// v2 强制会话隔离和截图范围。v1 辅助程序会忽略这两个参数，不能继续复用。
-pub const PROTOCOL_VERSION: u32 = 2;
+/// v3 新增窗口绑定、切换窗口和条件等待。旧辅助程序不会在输入前核对窗口。
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// 辅助进程的 App 包名与 Bundle ID（包名是文件名；系统弹窗里显示的名字走各语言的 InfoPlist.strings）。系统设置里的授权记录挂在它身上，所以名字和签名都要稳定。
 pub const HELPER_APP_NAME: &str = "大结果 Computer.app";
@@ -115,6 +115,8 @@ pub struct Status {
     pub protocol: u32,
     pub version: String,
     pub pid: u32,
+    #[serde(default)]
+    pub screen_locked: bool,
     pub screen_recording: bool,
     pub accessibility: bool,
     pub os_version: String,
@@ -138,6 +140,9 @@ pub struct ImageData {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RunResult {
     pub text: String,
+    /// 动作已发出但未拿到所需观测，调用方应停止批处理，只重新观察。
+    #[serde(default)]
+    pub observation_failed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<ImageData>,
 }
@@ -150,7 +155,7 @@ mod wire_edge_tests {
 
     #[test]
     fn 常量与路径名保持稳定且互不冲突() {
-        assert_eq!(PROTOCOL_VERSION, 2);
+        assert_eq!(PROTOCOL_VERSION, 3);
         assert_eq!(HELPER_APP_NAME, "大结果 Computer.app");
         assert!(HELPER_APP_NAME.ends_with(".app"));
         assert_eq!(HELPER_BUNDLE_ID, "com.xwzy.dajieguo.computer");
@@ -274,16 +279,18 @@ mod wire_edge_tests {
         assert_eq!(roundtrip, status);
 
         let run = RunResult {
+            observation_failed: true,
             text: "ok".into(),
             image: Some(ImageData { media_type: "image/png".into(), data: "aGVsbG8=".into(), width: 800, height: 600 }),
         };
         let run_wire = serde_json::to_value(&run).unwrap();
         let run_back: RunResult = serde_json::from_value(run_wire).unwrap();
+        assert!(run_back.observation_failed);
         assert_eq!(run_back.text, "ok");
         let img = run_back.image.unwrap();
         assert_eq!((img.width, img.height, img.media_type.as_str()), (800, 600, "image/png"));
         let no_image: RunResult = serde_json::from_value(json!({"text": "纯文本"})).unwrap();
-        assert!(no_image.image.is_none());
+        assert!(no_image.image.is_none() && !no_image.observation_failed);
         assert!(serde_json::from_value::<RunResult>(json!({})).is_err());
     }
 }

@@ -31,12 +31,14 @@ custom-drawn controls.
 you need an image). For deterministic multi-step sequences (e.g. click field -> type text -> press Return -> wait), \
 prefer `action: \"batch\"` with `steps` (1..=6 actions): intermediate steps skip redundant observations and only the \
 final step returns a compact observation, stopping immediately if any step fails.
-4. Prefer `open_app`, `menu` (\"File > Save As...\") and `key` shortcuts over hunting for buttons. Use `set_value` to \
+4. A click or key dispatch alone does not confirm success. Check the visible result before retrying. If the user changes windows or takes control, stop. Never read login codes. After the user handles login, reobserve the intended window.
+5. Prefer `open_app`, `menu` (\"File > Save As...\") and `key` shortcuts over hunting for buttons. Use `set_value` to \
 fill a text field directly and `type` when that does not work.
 
 Actions and their parameters
 - status: permission and display information. screenshot: specify region [x1,y1,x2,y2] in display points unless full-screen is enabled; optional `display` (1-based) for another monitor. zoom: `region` [x1, y1, x2, y2] of the last screenshot, \
 to read small text. After zoom keep using the original screenshot coordinates.
+- list_windows: optional app, returns exact window titles. focus_window: exact unique title in text for the frontmost app. wait_for: text to appear in the active window, optional duration timeout (default 5s, max 30s), optional app. Use open_app before focusing a background window.
 - snapshot: optional `app` (name or bundle id; default the frontmost app), optional `full` (boolean).
 - left_click, right_click, middle_click, double_click, triple_click: `element` or `coordinate`; optional `text` = \
 modifier keys held during the click (e.g. \"cmd\", \"shift+cmd\").
@@ -125,6 +127,9 @@ fn summarize(args: &Value) -> String {
         "open_app" => {
             ::djg_l10n::t!("打开 {}", opt_str(args, "app").or(Some(text)).map(|s| clip(s, 40)).unwrap_or_default())
         }
+        "list_windows" => ::djg_l10n::t!("列出应用窗口").to_string(),
+        "focus_window" => ::djg_l10n::t!("切换到窗口「{}」", clip(text, 80)),
+        "wait_for" => ::djg_l10n::t!("等待界面出现「{}」", clip(text, 60)),
         "list_apps" => ::djg_l10n::t!("列出运行中的应用").to_string(),
         "wait" => ::djg_l10n::t!("等待界面").to_string(),
         "cursor_position" => ::djg_l10n::t!("读取鼠标位置").to_string(),
@@ -135,6 +140,13 @@ fn summarize(args: &Value) -> String {
         "" => ::djg_l10n::t!("电脑操作").to_string(),
         other => ::djg_l10n::t!("电脑操作：{other}"; other: other),
     };
+    if matches!(
+        opt_str(args, "action").map(str::to_ascii_lowercase).as_deref(),
+        Some("menu" | "focus_window" | "wait_for" | "list_windows")
+    ) && let Some(app) = opt_str(args, "app")
+    {
+        summary.push_str(&format!(" · {}", clip(app, 60)));
+    }
     if matches!(opt_str(args, "observe"), Some("both" | "screenshot")) {
         summary.push_str(&format!(" · {}", ::djg_l10n::t!("截屏")));
     }
@@ -156,12 +168,13 @@ fn validate_step(args: &Value, require_region: bool) -> Result<(), String> {
             target("element", "coordinate")
         }
         "left_click_drag" => target("element", "start_coordinate") && target("to_element", "coordinate"),
-        "key" | "menu" | "type" => has("text"),
+        "type" => opt_str(args, "text").is_some_and(|t| t.chars().count() <= 4096),
+        "key" | "menu" | "focus_window" | "wait_for" => opt_str(args, "text").is_some_and(|t| !t.trim().is_empty()),
         "set_value" => args.get("element").is_some() && args.get("text").is_some_and(Value::is_string),
         "open_app" => has("app") || has("text"),
         "scroll" => matches!(opt_str(args, "scroll_direction").unwrap_or("down"), "up" | "down" | "left" | "right"),
         "zoom" => args.get("region").is_some(),
-        "status" | "screenshot" | "snapshot" | "wait" | "cursor_position" | "list_apps" => true,
+        "status" | "screenshot" | "snapshot" | "wait" | "cursor_position" | "list_apps" | "list_windows" => true,
         _ => false,
     };
     let invalid_number = |v: &Value| {
@@ -184,6 +197,8 @@ fn validate_step(args: &Value, require_region: bool) -> Result<(), String> {
         }
     };
     if !valid
+        || args.get("app").is_some_and(|a| a.as_str().is_none_or(|v| v.trim().is_empty()))
+        || args.get("full").is_some_and(|v| !v.is_boolean())
         || ["coordinate", "start_coordinate"].iter().any(|key| args.get(*key).is_some_and(bad_point))
         || (action == "scroll" && args.get("coordinate").is_some() && args.get("element").is_some())
         || args.get("duration").is_some_and(|v| v.as_f64().is_none_or(|n| n <= 0.))
@@ -232,7 +247,7 @@ impl Tool for ComputerTool {
                     "enum": [
                         "status", "screenshot", "zoom", "snapshot", "left_click", "right_click", "middle_click", "double_click",
                         "triple_click", "mouse_move", "left_click_drag", "scroll", "type", "key", "set_value", "menu",
-                        "open_app", "list_apps", "wait", "cursor_position", "batch"
+                        "open_app", "list_apps","list_windows","focus_window","wait_for", "wait", "cursor_position", "batch"
                     ],
                     "description": "What to do."
                 },
@@ -249,7 +264,7 @@ impl Tool for ComputerTool {
                 "display": { "type": "integer", "description": "screenshot: monitor number, 1-based." },
                 "scroll_direction": { "type": "string", "enum": ["up", "down", "left", "right"] },
                 "scroll_amount": { "type": "integer", "description": "Scroll distance in lines (default 5)." },
-                "duration": { "type": "number", "description": "wait: seconds (default 1, max 30)." },
+                "duration": { "type": "number", "description": "wait or wait_for: seconds (max 30)." },
                 "observe": {
                     "type": "string",
                     "enum": ["none", "screenshot", "snapshot", "both"],
@@ -355,7 +370,7 @@ impl ComputerTool {
                 .collect();
             return ToolOutput::ok(
                 json!({
-                    "accessibility":s.accessibility, "screen_recording":s.screen_recording,
+                    "accessibility":s.accessibility,"screen_locked":s.screen_locked, "screen_recording":s.screen_recording,
                     "allow_full_screenshot":allow_full_screenshot, "frontmost_app":s.frontmost_app, "displays":displays
                 })
                 .to_string(),
@@ -367,9 +382,26 @@ impl ComputerTool {
             params["observe"] = json!("snapshot");
         }
         params["want_image"] = json!(cx.harness.sees_images(&cx.session.meta()));
+        // 长等待或输入序列中关闭权限时也要断开连接，辅助进程在下一次检查停止。
+        let revoked = async {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                let current = self.config.get();
+                if !current.computer.enabled
+                    || current.permissions.deny.iter().any(|s| s.trim() == "computer:use")
+                    || (allow_full_screenshot && !current.computer.allow_full_screenshot)
+                {
+                    break;
+                }
+            }
+        };
+        cx.progress(::djg_l10n::t!("正在执行电脑操作 {}\n", action));
+        // 新一轮任务可能已经压缩掉旧观测，首张图和快照必须重新提供。
+        let baseline = format!("{}:{:?}", cx.session.id, cx.root_run_id);
         let run_result = tokio::select! {
             biased;
             _ = cx.cancel.cancelled() => return ToolOutput::err(::djg_l10n::t!("任务已中断。")),
+            _ = revoked=>return ToolOutput::err(::djg_l10n::t!("电脑操作权限已变化，已停止。请先核对已执行的步骤。")),
             res = self.host.run(params) => res,
         };
         match run_result {
@@ -379,15 +411,19 @@ impl ComputerTool {
                     result.text.find("App: ").filter(|&i| i == 0 || result.text[..i].ends_with('\n'))
                 {
                     let (note, tree) = result.text.split_at(index);
-                    format!("{note}{}", self.obs.compact_text(&cx.session.id, tree, full))
+                    format!("{note}{}", self.obs.compact_text(&baseline, tree, full))
                 } else {
                     result.text
                 };
                 let mut out = ToolOutput::ok(String::new());
+                if result.observation_failed {
+                    out.is_error = true;
+                    text.push_str(::djg_l10n::t!("\n动作已发出，但未能确认结果。请只重新观察，不要重复执行。"));
+                }
                 if let Some(image) = result.image {
                     match base64::engine::general_purpose::STANDARD.decode(image.data.as_bytes()) {
                         Ok(bytes) => {
-                            if self.obs.is_duplicate_image(&cx.session.id, &bytes) && !full {
+                            if self.obs.is_duplicate_image(&baseline, &bytes) && !full {
                                 if !text.is_empty() {
                                     text.push('\n');
                                 }
@@ -435,6 +471,10 @@ impl ComputerTool {
             .unwrap_or("snapshot");
 
         let require_region = !allow_full_screenshot && cx.harness.sees_images(&cx.session.meta());
+        if args.get("observe").is_some_and(|v| !matches!(v.as_str(), Some("none" | "snapshot" | "both" | "screenshot")))
+        {
+            return ToolOutput::err(::djg_l10n::t!("电脑操作「{action}」参数缺失或无效。";action:"batch"));
+        }
         let mut prepared = Vec::new();
         for (idx, step) in steps.iter().enumerate() {
             let mut step = step.clone();
@@ -464,6 +504,7 @@ impl ComputerTool {
         for (idx, step) in prepared.into_iter().enumerate() {
             let is_last = idx + 1 == steps.len();
             let sub_action = opt_str(&step, "action").unwrap_or_default().to_ascii_lowercase();
+            cx.progress(format!("[{}/{}] ", idx + 1, steps.len()));
             let res = self.execute_single(step, allow_full_screenshot, full && is_last, cx).await;
             images.extend(res.images);
             if res.is_error {
@@ -498,10 +539,16 @@ mod tests {
             json!({"action":"screenshot","region":[1,2,3,4]}),
             json!({"action":"left_click","coordinate":[1,2],"element":2}),
             json!({"action":"wait","duration":-1}),
+            json!({"action":"wait_for","text":" "}),
+            json!({"action":"focus_window"}),
+            json!({"action":"list_windows","app":false}),
+            json!({"action":"type","text":"a".repeat(4097)}),
         ] {
             assert!(validate_step(&step, true).is_err());
         }
         assert!(validate_step(&json!({"action":"status"}), true).is_ok());
+        assert!(validate_step(&json!({"action":"wait_for","text":"Saved","duration":2}), true).is_ok());
+        assert!(validate_step(&json!({"action":"focus_window","text":"Report"}), true).is_ok());
         assert!(validate_step(&json!({"action":"screenshot","display":2,"region":[0,0,200,200]}), true).is_ok());
         assert!(validate_step(&json!({"action":"screenshot"}), false).is_ok());
     }

@@ -171,6 +171,8 @@ pub struct State {
     element_pid: Option<i32>,
     shot_pid: Option<i32>,
     front_pid: Option<i32>,
+    window: Option<ax::WindowStamp>,
+    identities: Vec<(String, String)>,
     shot: Option<Shot>,
     /// 最近一次界面快照里的元素，下标 + 1 就是对模型显示的编号。
     elements: Vec<Ax>,
@@ -185,6 +187,28 @@ impl State {
         if self.session != session {
             *self = Self { session: session.to_owned(), ..Default::default() };
         }
+    }
+
+    fn record_window(&mut self, pid: i32, window: Option<ax::WindowStamp>) {
+        if self.front_pid != Some(pid)
+            || !self.window.as_ref().zip(window.as_ref()).is_some_and(|(a, b)| a.matches(b, true))
+        {
+            self.elements.clear();
+            self.identities.clear();
+            self.element_pid = None;
+            self.shot = None;
+            self.shot_pid = None;
+        }
+        self.front_pid = Some(pid);
+        self.window = window;
+    }
+
+    fn record_snapshot(&mut self, pid: i32, snap: ax::Snapshot) -> String {
+        self.record_window(pid, snap.window);
+        self.element_pid = Some(pid);
+        self.elements = snap.elements;
+        self.identities = snap.identities;
+        snap.text
     }
 
     fn shot_display(&self) -> Option<(&Shot, Display)> {
@@ -268,6 +292,7 @@ pub fn run(state: &mut State, p: &Value, cancelled: &dyn Fn() -> bool) -> Res<Ru
     let shot_request = (display, region, full_allowed);
     let mut text = String::new();
     let mut image: Option<ImageData> = None;
+    let mut observation_failed = false;
 
     match action.as_str() {
         "screenshot" => {
@@ -282,6 +307,9 @@ pub fn run(state: &mut State, p: &Value, cancelled: &dyn Fn() -> bool) -> Res<Ru
             }
         }
         "zoom" => {
+            if state.shot.is_some() {
+                guard_window(state, true, cancelled)?;
+            }
             if !want_image {
                 text.push_str(::djg_l10n::t!("当前模型看不了图，改为返回界面结构：\n"));
                 text.push_str(&snapshot_text(state, p, 500)?);
@@ -307,6 +335,33 @@ pub fn run(state: &mut State, p: &Value, cancelled: &dyn Fn() -> bool) -> Res<Ru
             text = ::djg_l10n::t!("鼠标在 {}", state.show_point(x, y));
         }
         "list_apps" => text = list_apps(),
+        "list_windows" => {
+            require_ax()?;
+            let app = target_app(p)?;
+            if is_private(&app) {
+                return Err(blocked(private_note(&app)));
+            }
+            let current = ax::window(app.pid);
+            let rows: Vec<_> = ax::windows(app.pid)
+                .take(64)
+                .map(|(title, w)| {
+                    serde_json::json!({
+                        "title":title,"focused": current.as_ref().is_some_and(|v|v.window==w)
+                    })
+                })
+                .collect();
+            text = serde_json::json!({"app":app.label(),"active":app.active,"windows":rows}).to_string();
+        }
+        "wait_for" => {
+            text = wait_for(state, p, cancelled)?;
+            if mode.screenshot {
+                check_active(cancelled)?;
+                guard_private()?;
+                let (img, desc) = take_screenshot(state, shot_request)?;
+                image = Some(img);
+                text.push_str(&desc);
+            }
+        }
         "wait" => {
             let secs = p.get("duration").and_then(number).unwrap_or(1.0).clamp(0.1, 30.0);
             let end = Instant::now() + Duration::from_secs_f64(secs);
@@ -316,14 +371,116 @@ pub fn run(state: &mut State, p: &Value, cancelled: &dyn Fn() -> bool) -> Res<Ru
             }
             text =
                 ::djg_l10n::t!("已等待 {duration}"; duration: ::djg_l10n::units::duration_ms((secs * 1_000.) as u64));
-            image = observe(state, mode, &mut text, shot_request, cancelled);
+            (image, observation_failed) = observe(state, mode, &mut text, shot_request, cancelled);
         }
         _ => {
             text = act(state, &action, p, cancelled)?;
-            image = observe(state, mode, &mut text, shot_request, cancelled);
+            (image, observation_failed) = observe(state, mode, &mut text, shot_request, cancelled);
         }
     }
-    Ok(RunResult { text, image })
+    check_active(cancelled)?;
+    Ok(RunResult { text, image, observation_failed })
+}
+
+fn changed_target() -> ActionError {
+    blocked(::djg_l10n::t!("目标窗口、控件或遮挡情况已变化，请重新读取界面。"))
+}
+
+fn guard_window(state: &State, coordinates: bool, cancelled: &dyn Fn() -> bool) -> Res<i32> {
+    check_active(cancelled)?;
+    let app =
+        apps::frontmost().filter(|a| Some(a.pid) == state.front_pid && !is_private(a)).ok_or_else(changed_target)?;
+    match (&state.window, ax::window(app.pid)) {
+        (Some(expected), Some(actual)) if expected.matches(&actual, coordinates) => {}
+        (None, None) => {}
+        _ => return Err(changed_target()),
+    }
+    Ok(app.pid)
+}
+
+fn guard_point(state: &State, x: f64, y: f64, cancelled: &dyn Fn() -> bool) -> Result<(), String> {
+    let pid = guard_window(state, true, cancelled).map_err(|e| e.message)?;
+    if !ax::hit_test(pid, state.window.as_ref(), x, y) {
+        return Err(changed_target().message);
+    }
+    check_active(cancelled).map_err(|e| e.message)
+}
+
+fn window_text_contains(text: &str, wanted: &str) -> bool {
+    text.split_once("Window:\n").is_some_and(|(_, body)| {
+        body.lines()
+            .take_while(|l| !l.starts_with("Menu bar") && !l.starts_with("Other windows:"))
+            .filter_map(|line| line.split_once('"').map(|(_, label)| label))
+            .any(|label| label.split('"').step_by(2).any(|s| s.contains(wanted)))
+    })
+}
+
+fn wait_for(state: &mut State, p: &Value, cancelled: &dyn Fn() -> bool) -> Res<String> {
+    require_ax()?;
+    let wanted = trimmed(p, "text").ok_or_else(|| bad(::djg_l10n::t!("请指定要等待的界面文字。")))?;
+    let timeout = p.get("duration").and_then(number).unwrap_or(5.).clamp(0.1, 30.);
+    let end = Instant::now() + Duration::from_secs_f64(timeout);
+    let app = target_app(p)?;
+    if is_private(&app) {
+        return Err(blocked(private_note(&app)));
+    }
+    // 同一进程也可能切换文档。等待期间允许标题和布局更新，但不能换成另一扇窗口。
+    let expected = ax::window(app.pid).ok_or_else(changed_target)?;
+    loop {
+        check_active(cancelled)?;
+        if let Some(current) = apps::frontmost().filter(|a| a.pid == app.pid) {
+            let budget = end.saturating_duration_since(Instant::now()).min(Duration::from_millis(1000));
+            let snap = ax::snapshot(&current, 500, budget);
+            if snap.window.as_ref().is_none_or(|w| w.window != expected.window) {
+                return Err(changed_target());
+            }
+            if window_text_contains(&snap.text, wanted) {
+                if ax::window(app.pid).is_none_or(|w| w.window != expected.window)
+                    || apps::frontmost().is_none_or(|f| f.pid != app.pid)
+                {
+                    return Err(changed_target());
+                }
+                return Ok(state.record_snapshot(app.pid, snap));
+            }
+        } else {
+            return Err(changed_target());
+        }
+        if Instant::now() >= end {
+            return Err(failed(::djg_l10n::t!("等待界面文字超时，请检查目标窗口或重新读取界面。")));
+        }
+        sleep(end.saturating_duration_since(Instant::now()).min(Duration::from_millis(200)));
+    }
+}
+
+fn focus_window(state: &mut State, p: &Value, cancelled: &dyn Fn() -> bool) -> Res<String> {
+    require_ax()?;
+    let title = trimmed(p, "text").ok_or_else(changed_target)?;
+    let app = target_app(p)?;
+    if !app.active || is_private(&app) {
+        return Err(changed_target());
+    }
+    let mut matches = ax::windows(app.pid).filter(|(t, _)| t.trim() == title);
+    let Some((_, win)) = matches.next().filter(|_| matches.next().is_none()) else {
+        return Err(bad(::djg_l10n::t!("窗口标题不唯一或找不到窗口，请用 list_windows 核对。")));
+    };
+    check_active(cancelled)?;
+    if !apps::frontmost().is_some_and(|a| a.pid == app.pid) {
+        return Err(changed_target());
+    }
+    win.perform("AXRaise").map_err(|_| changed_target())?;
+    let end = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < end {
+        check_active(cancelled)?;
+        if !apps::frontmost().is_some_and(|a| a.pid == app.pid) {
+            return Err(changed_target());
+        }
+        if let Some(active) = ax::window(app.pid).filter(|w| w.window == win) {
+            state.record_window(app.pid, Some(active));
+            return Ok(::djg_l10n::t!("已切换到窗口「{}」。", title));
+        }
+        sleep(Duration::from_millis(75));
+    }
+    Err(changed_target())
 }
 
 /// 会动鼠标键盘或切换应用的动作。
@@ -341,9 +498,13 @@ fn act(state: &mut State, action: &str, p: &Value, cancelled: &dyn Fn() -> bool)
             | "type"
             | "key"
             | "set_value"
+            | "menu"
     ) {
         guard_private()?;
         let front = apps::frontmost().ok_or_else(|| failed(::djg_l10n::t!("现在没有最前面的应用")))?;
+        if p.get("app").is_some() && target_app(p)?.pid != front.pid {
+            return Err(changed_target());
+        }
         let expected = if p.get("element").is_some() || p.get("to_element").is_some() {
             state.element_pid
         } else if p.get("coordinate").is_some() || p.get("start_coordinate").is_some() {
@@ -357,22 +518,23 @@ fn act(state: &mut State, action: &str, p: &Value, cancelled: &dyn Fn() -> bool)
         {
             return Err(blocked(::djg_l10n::t!("前台应用与上次观察不符，请先切换到目标应用并重新读取界面。")));
         }
-        check_active(cancelled)?;
+        guard_window(state, p.get("coordinate").is_some() || p.get("start_coordinate").is_some(), cancelled)?;
     }
     match action {
-        "left_click" => click(state, p, Button::Left, 1),
-        "right_click" => click(state, p, Button::Right, 1),
-        "middle_click" => click(state, p, Button::Middle, 1),
-        "double_click" => click(state, p, Button::Left, 2),
-        "triple_click" => click(state, p, Button::Left, 3),
-        "mouse_move" => mouse_move(state, p),
-        "left_click_drag" => drag(state, p),
-        "scroll" => scroll(state, p),
+        "left_click" => click(state, p, Button::Left, 1, cancelled),
+        "right_click" => click(state, p, Button::Right, 1, cancelled),
+        "middle_click" => click(state, p, Button::Middle, 1, cancelled),
+        "double_click" => click(state, p, Button::Left, 2, cancelled),
+        "triple_click" => click(state, p, Button::Left, 3, cancelled),
+        "mouse_move" => mouse_move(state, p, cancelled),
+        "left_click_drag" => drag(state, p, cancelled),
+        "scroll" => scroll(state, p, cancelled),
         "type" => type_text(state, p, cancelled),
         "key" => key(state, p, cancelled),
-        "set_value" => set_value(state, p),
+        "set_value" => set_value(state, p, cancelled),
         "open_app" => open_app(state, p),
-        "menu" => menu(state, p),
+        "focus_window" => focus_window(state, p, cancelled),
+        "menu" => menu(state, p, cancelled),
         other => Err(bad(
             ::djg_l10n::t!("不认识的 action「{other}」。可用：screenshot、zoom、snapshot、left_click、right_click、middle_click、double_click、\
              triple_click、mouse_move、left_click_drag、scroll、type、key、set_value、menu、open_app、list_apps、wait、cursor_position"
@@ -386,6 +548,7 @@ fn act(state: &mut State, action: &str, p: &Value, cancelled: &dyn Fn() -> bool)
 fn guard_private() -> Res<()> {
     match apps::frontmost() {
         Some(app) if is_private(&app) => Err(blocked(private_note(&app))),
+        None => Err(changed_target()),
         _ => Ok(()),
     }
 }
@@ -399,22 +562,23 @@ fn observe(
     text: &mut String,
     request: ShotRequest,
     cancelled: &dyn Fn() -> bool,
-) -> Option<ImageData> {
+) -> (Option<ImageData>, bool) {
     if !mode.screenshot && !mode.snapshot {
-        return None;
+        return (None, false);
     }
     sleep(SETTLE);
     if let Err(e) = check_active(cancelled) {
         text.push_str(&format!("\n{}", e.message));
-        return None;
+        return (None, true);
     }
     let front = apps::frontmost();
     if let Some(app) = front.as_ref().filter(|a| is_private(a)) {
         text.push_str("\n\n");
         text.push_str(&private_note(app));
-        return None;
+        return (None, true);
     }
     let mut image = None;
+    let mut snapshot_ok = !mode.snapshot;
     if mode.screenshot {
         match require_screen().and_then(|_| take_screenshot(state, request)) {
             Ok((img, desc)) => {
@@ -431,11 +595,10 @@ fn observe(
         match (require_ax(), front) {
             (Ok(()), Some(app)) => {
                 let snap = ax::snapshot(&app, 200, Duration::from_secs(3));
-                state.element_pid = Some(app.pid);
-                state.front_pid = Some(app.pid);
-                state.elements = snap.elements;
+                snapshot_ok = true;
+                let tree = state.record_snapshot(app.pid, snap);
                 text.push_str(::djg_l10n::t!("\n\n操作之后的界面：\n"));
-                text.push_str(&snap.text);
+                text.push_str(&tree);
             }
             (Err(e), _) => {
                 let _ = std::fmt::Write::write_str(text, &::djg_l10n::t!("\n\n（没能读取界面：{}）", e.message));
@@ -443,7 +606,8 @@ fn observe(
             (Ok(()), None) => text.push_str(::djg_l10n::t!("\n\n（现在没有最前面的应用）")),
         }
     }
-    image
+    let failed = !snapshot_ok || (mode.screenshot && image.is_none());
+    (image, failed)
 }
 
 fn encode(frame: &capture::Frame) -> Res<ImageData> {
@@ -505,11 +669,18 @@ fn screenshot_area(
 
 fn take_screenshot(state: &mut State, (display_index, points, full_allowed): ShotRequest) -> Res<(ImageData, String)> {
     let (displays, display, region) = screenshot_area(state, display_index, points, full_allowed)?;
+    let front = apps::frontmost().ok_or_else(changed_target)?;
+    let window = if perms::accessibility() { ax::window(front.pid) } else { None };
     let (w, h) = capture::fit_size(region.w, region.h, display.scale);
     let frame = capture::capture(&display, points.map(|_| region), w, h).map_err(map_capture)?;
     let image = encode(&frame)?;
-    state.shot_pid = apps::frontmost().map(|a| a.pid);
-    state.front_pid = state.shot_pid;
+    if apps::frontmost().is_none_or(|a| a.pid != front.pid)
+        || window.as_ref().is_some_and(|w| ax::window(front.pid).is_none_or(|v| !w.matches(&v, true)))
+    {
+        return Err(changed_target());
+    }
+    state.record_window(front.pid, window);
+    state.shot_pid = Some(front.pid);
     state.shot = Some(Shot { display_id: display.id, display_bounds: display.bounds, region, out_w: w, out_h: h });
 
     let index = displays.iter().position(|d| d.id == display.id).map_or(1, |i| i + 1);
@@ -590,10 +761,7 @@ fn snapshot_text(state: &mut State, p: &Value, max: usize) -> Res<String> {
         return Err(blocked(private_note(&app)));
     }
     let snap = ax::snapshot(&app, max, Duration::from_secs(5));
-    state.element_pid = Some(app.pid);
-    state.front_pid = Some(app.pid);
-    state.elements = snap.elements;
-    Ok(snap.text)
+    Ok(state.record_snapshot(app.pid, snap))
 }
 
 fn list_apps() -> String {
@@ -625,6 +793,12 @@ struct Target {
 
 fn element_at(state: &State, n: i64) -> Res<(usize, Ax)> {
     let idx = usize::try_from(n).ok().filter(|i| *i >= 1);
+    if let Some(i) = idx
+        && let (Some(el), Some(identity)) = (state.elements.get(i - 1), state.identities.get(i - 1))
+        && !ax::same_element(el, identity)
+    {
+        return Err(changed_target());
+    }
     idx.and_then(|i| state.elements.get(i - 1).map(|e| (i, e.clone()))).ok_or_else(|| {
         bad(::djg_l10n::t!("没有编号为 {n} 的元素。元素编号只在最近一次 snapshot 里有效，请重新 snapshot 取一次"; n: n))
     })
@@ -690,7 +864,7 @@ fn describe(target: &Target, state: &State) -> String {
 const MAX_TYPE_CHARS: usize = 4_096;
 const MAX_KEY_CHORDS: usize = 32;
 
-fn click(state: &mut State, p: &Value, button: Button, count: u32) -> Res<String> {
+fn click(state: &mut State, p: &Value, button: Button, count: u32, cancelled: &dyn Fn() -> bool) -> Res<String> {
     require_ax()?;
     guard_private()?;
     let flags = modifiers(p)?;
@@ -717,23 +891,25 @@ fn click(state: &mut State, p: &Value, button: Button, count: u32) -> Res<String
             && let Some(action) = wanted
             && el.actions().iter().any(|a| a == action)
         {
+            guard_window(state, false, cancelled)?;
             el.perform(action).map_err(|_| failed(::djg_l10n::t!("无法确认点击结果，请先重新读取界面。")))?;
             return Ok(::djg_l10n::t!("{verb}了元素 [{n}] {}", ax::short(&el); verb: verb, n: n));
         }
     }
     let t = required_target(state, p)?;
-    input::click(t.x, t.y, button, count, flags).map_err(failed)?;
+    input::click(t.x, t.y, button, count, flags, || guard_point(state, t.x, t.y, cancelled)).map_err(failed)?;
     Ok(::djg_l10n::t!("{verb}了 {}", describe(&t, state); verb: verb))
 }
 
-fn mouse_move(state: &mut State, p: &Value) -> Res<String> {
+fn mouse_move(state: &mut State, p: &Value, cancelled: &dyn Fn() -> bool) -> Res<String> {
     require_ax()?;
     let t = required_target(state, p)?;
+    guard_point(state, t.x, t.y, cancelled).map_err(blocked)?;
     input::move_to(t.x, t.y).map_err(failed)?;
     Ok(::djg_l10n::t!("鼠标移到了 {}", describe(&t, state)))
 }
 
-fn drag(state: &mut State, p: &Value) -> Res<String> {
+fn drag(state: &mut State, p: &Value, cancelled: &dyn Fn() -> bool) -> Res<String> {
     require_ax()?;
     guard_private()?;
     let from = target(state, p, "start_coordinate", "element")?
@@ -741,11 +917,16 @@ fn drag(state: &mut State, p: &Value) -> Res<String> {
     let to = target(state, p, "coordinate", "to_element")?
         .ok_or_else(|| bad(::djg_l10n::t!("拖拽需要终点：`coordinate` 或 `to_element`")))?;
     let flags = modifiers(p)?;
-    input::drag((from.x, from.y), (to.x, to.y), flags).map_err(failed)?;
+    guard_point(state, from.x, from.y, cancelled).map_err(blocked)?;
+    guard_point(state, to.x, to.y, cancelled).map_err(blocked)?;
+    input::drag((from.x, from.y), (to.x, to.y), flags, || {
+        guard_window(state, true, cancelled).map(|_| ()).map_err(|e| e.message)
+    })
+    .map_err(failed)?;
     Ok(::djg_l10n::t!("从 {} 拖到了 {}", describe(&from, state), describe(&to, state)))
 }
 
-fn scroll(state: &mut State, p: &Value) -> Res<String> {
+fn scroll(state: &mut State, p: &Value, cancelled: &dyn Fn() -> bool) -> Res<String> {
     require_ax()?;
     let dir = trimmed(p, "scroll_direction").unwrap_or("down").to_lowercase();
     let amount = int(p, "scroll_amount").unwrap_or(5).clamp(1, 50) as i32;
@@ -767,7 +948,7 @@ fn scroll(state: &mut State, p: &Value) -> Res<String> {
             (d.bounds.x + d.bounds.w / 2.0, d.bounds.y + d.bounds.h / 2.0)
         }),
     };
-    input::scroll(x, y, dx, dy, modifiers(p)?).map_err(failed)?;
+    input::scroll(x, y, dx, dy, modifiers(p)?, || guard_point(state, x, y, cancelled)).map_err(failed)?;
     Ok(::djg_l10n::t!("在 {} 向{}滚动了 {amount} 行",
         state.show_point(x, y),
         match dir.as_str() {
@@ -785,7 +966,7 @@ fn guard_focus(expected_pid: Option<i32>, expected_element: Option<&Ax>, cancell
     let lost = || blocked(::djg_l10n::t!("无法确认键盘焦点，请重新读取界面并选中目标。"));
     let app = apps::frontmost().filter(|app| Some(app.pid) == expected_pid).ok_or_else(lost)?;
     let focus = ax::focused(&app).ok_or_else(lost)?;
-    if focus.subrole() == "AXSecureTextField" {
+    if focus.sensitive() {
         return Err(blocked(::djg_l10n::t!("键盘焦点在密码输入框里，不会代为输入。请让用户自己输入密码")));
     }
     if focus.role().is_empty() || expected_element.is_some_and(|el| el != &focus) {
@@ -809,13 +990,16 @@ fn type_text(state: &mut State, p: &Value, cancelled: &dyn Fn() -> bool) -> Res<
         if el.flag("AXEnabled") == Some(false) {
             return Err(blocked(::djg_l10n::t!("目标控件已禁用。")));
         }
-        if el.subrole() == "AXSecureTextField" {
+        if el.sensitive() {
             return Err(blocked(::djg_l10n::t!("这是密码输入框，不会代为输入。请让用户自己输入密码")));
         }
         // 先让它拿到键盘焦点；设置不了就点一下
         if el.focus().is_err() {
             let (x, y) = center_of(el, *n)?;
-            input::click(x, y, Button::Left, 1, core_graphics::event::CGEventFlags::empty()).map_err(failed)?;
+            input::click(x, y, Button::Left, 1, core_graphics::event::CGEventFlags::empty(), || {
+                guard_point(state, x, y, cancelled)
+            })
+            .map_err(failed)?;
         }
         sleep(Duration::from_millis(120));
     }
@@ -831,7 +1015,11 @@ fn type_text(state: &mut State, p: &Value, cancelled: &dyn Fn() -> bool) -> Res<
         None
     };
     let expected = target.as_ref().map(|(_, el)| el).or(initial_focus.as_ref());
-    input::type_text(text, || guard_focus(pid, expected, cancelled).map_err(|e| e.message)).map_err(failed)?;
+    input::type_text(text, || {
+        guard_window(state, false, cancelled).map_err(|e| e.message)?;
+        guard_focus(pid, expected, cancelled).map_err(|e| e.message)
+    })
+    .map_err(failed)?;
     Ok(::djg_l10n::t!("输入了 {} 个字符", text.chars().count()))
 }
 
@@ -850,13 +1038,14 @@ fn key(state: &State, p: &Value, cancelled: &dyn Fn() -> bool) -> Res<String> {
         return Err(blocked(::djg_l10n::t!("「{}」：{why}", c.label; why: why)));
     }
     for chord in &chords {
+        guard_window(state, false, cancelled)?;
         guard_focus(state.front_pid, None, cancelled)?;
         input::press(chord).map_err(failed)?;
     }
     Ok(::djg_l10n::t!("按下了 {spec}"; spec: spec))
 }
 
-fn set_value(state: &mut State, p: &Value) -> Res<String> {
+fn set_value(state: &mut State, p: &Value, cancelled: &dyn Fn() -> bool) -> Res<String> {
     require_ax()?;
     guard_private()?;
     let n = int(p, "element").ok_or_else(|| bad(::djg_l10n::t!("set_value 需要 `element`（snapshot 里的编号）")))?;
@@ -865,12 +1054,16 @@ fn set_value(state: &mut State, p: &Value) -> Res<String> {
     if el.flag("AXEnabled") == Some(false) {
         return Err(blocked(::djg_l10n::t!("目标控件已禁用。")));
     }
-    if el.subrole() == "AXSecureTextField" {
+    if el.sensitive() {
         return Err(blocked(::djg_l10n::t!("这是密码输入框，不会代为输入。请让用户自己输入密码")));
     }
+    guard_window(state, false, cancelled)?;
     el.set_text(text).map_err(|e| {
         failed(::djg_l10n::t!("元素 [{idx}] 不接受直接设值（AX 错误 {e}），改用 click 选中它再 type"; idx: idx, e: e))
     })?;
+    if el.string("AXValue").is_some_and(|value| value != text) {
+        return Err(failed(::djg_l10n::t!("控件返回的内容不符，请先检查界面再决定是否重试。")));
+    }
     Ok(::djg_l10n::t!("把元素 [{idx}] {} 的内容设成了 {} 个字符", ax::short(&el), text.chars().count(); idx: idx))
 }
 
@@ -879,13 +1072,13 @@ fn open_app(state: &mut State, p: &Value) -> Res<String> {
         .or_else(|| trimmed(p, "text"))
         .ok_or_else(|| bad(::djg_l10n::t!("open_app 需要 `app`（应用名或 Bundle ID）")))?;
     let app = apps::open(name).map_err(failed)?;
+    state.record_window(app.pid, if perms::accessibility() { ax::window(app.pid) } else { None });
     state.elements.clear();
     state.shot = None;
-    state.front_pid = Some(app.pid);
     Ok(::djg_l10n::t!("已打开并切到 {}", app.label()))
 }
 
-fn menu(state: &mut State, p: &Value) -> Res<String> {
+fn menu(state: &mut State, p: &Value, cancelled: &dyn Fn() -> bool) -> Res<String> {
     require_ax()?;
     let spec =
         trimmed(p, "text").ok_or_else(|| bad(::djg_l10n::t!("menu 需要 `text`：菜单路径，如 \"File > Save As…\"")))?;
@@ -897,7 +1090,11 @@ fn menu(state: &mut State, p: &Value) -> Res<String> {
     if is_private(&app) {
         return Err(blocked(private_note(&app)));
     }
-    let done = ax::press_menu(&app, &path).map_err(failed)?;
+    if Some(app.pid) != state.front_pid || !app.active {
+        return Err(changed_target());
+    }
+    let done = ax::press_menu(&app, &path, || guard_window(state, false, cancelled).map(|_| ()).map_err(|e| e.message))
+        .map_err(failed)?;
     state.elements.clear();
     Ok(::djg_l10n::t!("在 {} 里执行了菜单「{done}」", app.name; done: done))
 }
@@ -1143,6 +1340,17 @@ mod tests {
         assert_eq!(e.code, code::BAD_REQUEST);
         assert!(e.message.contains("not_a_real_action"));
         assert!(state.shot.is_none() && state.elements.is_empty());
+    }
+
+    #[test]
+    fn 等待只匹配目标窗口的控件内容() {
+        let tree = "App: App\nWindow:\n [1] button \"Submit\" (enabled)\n [2] text value=\"Saved\"\nOther windows: Other\nMenu bar:\n [3] menu \"Save As\"";
+        for text in ["Submit", "Saved"] {
+            assert!(window_text_contains(tree, text));
+        }
+        for text in ["App", "Other", "Save As", "button", "enabled"] {
+            assert!(!window_text_contains(tree, text));
+        }
     }
 
     #[test]
