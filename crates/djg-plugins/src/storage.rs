@@ -175,9 +175,7 @@ fn artifacts_signature(artifacts: &Path) -> Vec<String> {
                 let mut cp_lines: Vec<String> = cps
                     .flatten()
                     .filter_map(|e| {
-                        fs::symlink_metadata(e.path())
-                            .ok()
-                            .map(|m| (e.file_name().to_string_lossy().into_owned(), m))
+                        fs::symlink_metadata(e.path()).ok().map(|m| (e.file_name().to_string_lossy().into_owned(), m))
                     })
                     .map(|(n, m)| format!("{n}:{}:{}", m.len(), mtime_ns(&m)))
                     .collect();
