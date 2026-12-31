@@ -43,7 +43,9 @@ fn home() -> (Home, AppPaths) {
         .update(|c| {
             let preset =
                 djg_plugins::config::presets().into_iter().find(|p| p.id == "deepseek").expect("deepseek preset");
-            c.providers.insert("deepseek".into(), djg_plugins::config::preset_entry(&preset));
+            let mut entry = djg_plugins::config::preset_entry(&preset);
+            entry.models = vec![djg_plugins::config::guess_model_info("deepseek-v4-flash")];
+            c.providers.insert("deepseek".into(), entry);
             c.providers.insert(
                 "ollama".into(),
                 ProviderEntry {

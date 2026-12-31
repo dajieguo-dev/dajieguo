@@ -349,6 +349,10 @@ pub(crate) mod fixture {
                 let preset =
                     djg_plugins::config::presets().into_iter().find(|p| p.id == "deepseek").expect("deepseek preset");
                 let mut deepseek = djg_plugins::config::preset_entry(&preset);
+                deepseek.models = ["deepseek-v4-pro", "deepseek-v4-flash"]
+                    .into_iter()
+                    .map(djg_plugins::config::guess_model_info)
+                    .collect();
                 deepseek.base_url = Some("https://cloud.invalid/v1".into());
                 deepseek.api_key_env = Some("DJG_P07_TEST_NO_SUCH_VARIABLE".into());
                 c.providers.insert("deepseek".into(), deepseek);

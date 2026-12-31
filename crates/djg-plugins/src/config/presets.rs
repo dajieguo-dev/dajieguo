@@ -32,28 +32,18 @@ pub fn protocol_short(protocol: &str) -> &str {
     protocols().iter().find(|(id, _, _)| *id == protocol).map(|(_, _, short)| *short).unwrap_or(protocol)
 }
 
-fn deepseek_models() -> Vec<ModelInfo> {
-    [("deepseek-v4-flash", "DeepSeek V4 Flash"), ("deepseek-v4-pro", "DeepSeek V4 Pro")]
-        .into_iter()
-        .map(|(id, name)| ModelInfo {
-            id: id.to_string(),
-            name: Some(name.to_string()),
-            context_window: Some(1_000_000),
-            max_output_tokens: Some(256_000),
-            listed_max_output_tokens: None,
-            reasoning: true,
-            reasoning_efforts: vec![
-                djg_core::ReasoningEffort::Off,
-                djg_core::ReasoningEffort::Low,
-                djg_core::ReasoningEffort::High,
-                djg_core::ReasoningEffort::Max,
-            ],
-            images: false,
-            tools: true,
-            input_price_per_m: None,
-            output_price_per_m: None,
-        })
-        .collect()
+/// 预设对应的官方控制台密钥页；只收录确定的地址，未收录的预设不显示「获取 API Key」按钮。
+pub fn api_key_console_url(provider_id: &str) -> Option<&'static str> {
+    match provider_id {
+        "anthropic" => Some("https://console.anthropic.com/settings/keys"),
+        "openai" => Some("https://platform.openai.com/api-keys"),
+        "gemini" => Some("https://aistudio.google.com/app/apikey"),
+        "openrouter" => Some("https://openrouter.ai/keys"),
+        "deepseek" => Some("https://platform.deepseek.com/api_keys"),
+        "groq" => Some("https://console.groq.com/keys"),
+        "xai" => Some("https://console.x.ai/"),
+        _ => None,
+    }
 }
 
 /// 凭模型名猜它能不能看图。猜「能」而实际不能，请求会被服务端拒绝；猜「不能」只是少了截图——
@@ -242,9 +232,9 @@ pub fn output_limit(info: Option<&ModelInfo>, model_id: &str) -> OutputLimit {
 }
 
 /// 根据预设生成一份可直接写入 `config.providers` 的条目。
+/// 预设只填协议、地址、环境变量与兼容开关，不预置具体模型；模型列表在添加或导入后从服务商拉取。
 pub fn preset_entry(preset: &ProviderPreset) -> ProviderEntry {
     let chat_quirks = preset.protocol == PROTOCOL_OPENAI_CHAT;
-    let is_deepseek = preset.id == DEEPSEEK_ID;
     ProviderEntry {
         name: Some(preset.name.to_string()),
         protocol: Some(preset.protocol.to_string()),
@@ -254,11 +244,11 @@ pub fn preset_entry(preset: &ProviderPreset) -> ProviderEntry {
         secret_headers: Vec::new(),
         model_headers: IndexMap::new(),
         keys: Vec::new(),
-        models: if is_deepseek { deepseek_models() } else { Vec::new() },
+        models: Vec::new(),
         send_reasoning: chat_quirks.then_some(preset.send_reasoning),
         thinking_param: chat_quirks.then_some(preset.thinking_param),
-        stream_usage: is_deepseek.then_some(true),
-        max_tokens_field: is_deepseek.then(|| "max_tokens".to_string()),
+        stream_usage: None,
+        max_tokens_field: None,
         anthropic_cache_ttl_1h: None,
         prompt_cache_key: None,
         prompt_cache_retention: None,
@@ -287,7 +277,7 @@ pub fn presets() -> Vec<ProviderPreset> {
         send_reasoning: false,
         thinking_param: false,
     };
-    vec![
+    let mut list = vec![
         ProviderPreset {
             send_reasoning: true,
             thinking_param: true,
@@ -335,7 +325,9 @@ pub fn presets() -> Vec<ProviderPreset> {
         p("ollama", ::djg_l10n::t!("Ollama（本地）"), "http://localhost:11434/v1", ""),
         p("lmstudio", ::djg_l10n::t!("LM Studio（本地）"), "http://localhost:1234/v1", ""),
         p("custom", ::djg_l10n::t!("自定义（OpenAI 兼容）"), "", ""),
-    ]
+    ];
+    list.sort_by_key(|preset| preset.id);
+    list
 }
 
 /// 敏感请求头在凭据库中的键名。

@@ -760,7 +760,7 @@ mod tests {
     }
 
     #[test]
-    fn 默认不注入_deepseek_也不自动启用() {
+    fn 默认不注入任何服务商也不自动启用() {
         let home = TempHome::new();
         let paths = home.paths();
         let store = ConfigStore::open(paths);
@@ -768,10 +768,15 @@ mod tests {
         assert!(store.providers().is_empty());
         assert!(store.effective_entry(DEEPSEEK_ID).is_none());
 
-        let preset = presets().into_iter().find(|p| p.id == DEEPSEEK_ID).expect("deepseek preset exists");
+        let all = presets();
+        assert!(all.windows(2).all(|w| w[0].id < w[1].id), "预设按 id 排序，无厂商优先");
+        for preset in &all {
+            assert!(preset_entry(preset).models.is_empty(), "预设 {} 不得硬编码模型列表", preset.id);
+        }
+
+        let preset = all.into_iter().find(|p| p.id == DEEPSEEK_ID).expect("deepseek preset exists");
         let entry = preset_entry(&preset);
         assert_eq!(entry.api_key_env.as_deref(), Some("DEEPSEEK_API_KEY"));
-        assert!(!entry.models.is_empty());
         assert_eq!(entry.send_reasoning, Some(true));
         assert_eq!(entry.thinking_param, Some(true));
     }

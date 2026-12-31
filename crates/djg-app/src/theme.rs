@@ -1,4 +1,4 @@
-//! 主题：组件库自带的浅色与深色主题，换上 DeepSeek 蓝作为品牌色。
+//! 主题：组件库自带的浅色与深色主题，换上品牌蓝。
 //!
 //! 品牌色只用在主按钮、选中项、链接与进度上；其余沿用库的中性色，
 //! 所以浅色和深色下的对比度都已经被库照顾过。
@@ -8,7 +8,7 @@ use std::rc::Rc;
 use gpui_kit::component::{ColorName, Colorize as _, Theme, ThemeConfig, ThemeConfigColors, ThemeMode, ThemeRegistry};
 use gpui_kit::*;
 
-/// DeepSeek 蓝：按钮与选中项的底色（上面放白字）。
+/// 品牌蓝：按钮与选中项的底色（上面放白字）。
 const BRAND: u32 = 0x4D6BFE;
 /// 深色界面里用作文字的亮一档品牌色。
 const BRAND_BRIGHT: u32 = 0x8FA3FF;

@@ -9,8 +9,8 @@ mod store;
 
 pub use presets::{
     DEEPSEEK_ID, PROTOCOL_ANTHROPIC, PROTOCOL_GEMINI, PROTOCOL_OPENAI_CHAT, PROTOCOL_OPENAI_RESPONSES, ProviderPreset,
-    guess_limits, guess_model_info, guess_reasoning, guess_vision, is_sensitive_header, output_limit, preset_entry,
-    presets, protocol_label, protocol_short, protocols, secret_header_credential_key,
+    api_key_console_url, guess_limits, guess_model_info, guess_reasoning, guess_vision, is_sensitive_header,
+    output_limit, preset_entry, presets, protocol_label, protocol_short, protocols, secret_header_credential_key,
 };
 pub use sections::{
     AgentSettings, AppMode, AuditSettings, ComputerSettings, Defaults, MemorySettings, NetworkSettings,

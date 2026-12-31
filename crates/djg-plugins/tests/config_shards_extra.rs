@@ -355,11 +355,12 @@ fn 模型猜测输出上限与敏感请求头边界() {
     ids.sort_unstable();
     ids.dedup();
     assert_eq!(ids.len(), all.len(), "预设 id 不应重复");
+    assert!(all.windows(2).all(|w| w[0].id < w[1].id), "预设按 id 排序，无厂商优先");
     let ds = all.iter().find(|p| p.id == "deepseek").unwrap();
     let entry = preset_entry(ds);
     assert_eq!(entry.protocol.as_deref(), Some(PROTOCOL_OPENAI_CHAT));
-    assert_eq!(entry.max_tokens_field.as_deref(), Some("max_tokens"));
-    assert!(!entry.models.is_empty());
+    assert_eq!(entry.max_tokens_field.as_deref(), None);
+    assert!(entry.models.is_empty());
 }
 
 #[test]

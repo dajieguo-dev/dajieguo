@@ -8,7 +8,7 @@
 
 用户按项目组织会话，选择模型、权限和可用的沙箱，查看每次工具调用的结果，并可按计划运行任务。
 
-- 以 DeepSeek（`deepseek-v4-flash` / `deepseek-v4-pro`）为一等公民，同时兼容任意 OpenAI Chat Completions 协议的服务（OpenAI、OpenRouter、Moonshot、Qwen、智谱、SiliconFlow、Ollama…）。
+- 模型无关的通用框架：不预置默认服务商或默认模型，原生支持 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 与 Gemini 四种协议，兼容 OpenAI、DeepSeek、OpenRouter、Moonshot、Qwen、智谱、SiliconFlow、Ollama 等任意端点。
 - 会话 = 追加写入的事件日志；UI、续聊、压缩、回放都由日志派生（"模型可见即已记录"）。
 - 工具有统一管线：`pre → permission → execute → post`；默认按逐步确认规则审批写入和命令，macOS 默认启用命令沙箱。
 - 内核是库（`djg-core`），GUI 与 CLI 只是两个前端，复用同一套引擎。
@@ -284,7 +284,7 @@ MCP 工具（`mcp__…`，见 4.25）和电脑操作一样：做什么由外部�
 
 | `protocol` | 适配器 | 要点 |
 | --- | --- | --- |
-| `openai-chat` | OpenAI Chat Completions 及一切兼容服务（DeepSeek 默认） | `stream_options.include_usage`、增量 tool_call 拼装、`reasoning_content`/`reasoning` 兼容、`thinking` + `reasoning_effort`、缓存命中统计（`prompt_cache_hit_tokens`） |
+| `openai-chat` | OpenAI Chat Completions 及一切兼容服务 | `stream_options.include_usage`、增量 tool_call 拼装、`reasoning_content`/`reasoning` 兼容、`thinking` + `reasoning_effort`、缓存命中统计（`prompt_cache_hit_tokens`） |
 | `anthropic` | Anthropic Messages（也覆盖各家的 Anthropic 兼容入口） | 必须给 `max_tokens`；思考预算 ≥ 1024 且小于它；思考块带签名，工具循环里原样回传；`cache_control` 断点打在系统提示、工具清单、最后一条消息上；官方用 `x-api-key`，兼容入口同时带 `Authorization: Bearer` |
 | `openai-responses` | OpenAI Responses（无状态，`store: false`） | 每次带完整历史；思考模型要 `include: reasoning.encrypted_content`，把每步的输出项（去掉服务端 id）存进 `provider_data` 原样放回；不能要思考摘要的账号去掉 `summary` 重试并记住 |
 | `gemini` | Google Gemini（`streamGenerateContent?alt=sse`） | 工具参数要清洗成 OpenAPI 子集；Gemini 3 的 `thoughtSignature` 必须原样回传；函数调用没有 id，自己编一个再按 id 找回函数名；流里没有结束事件，读到 `finishReason` 且连接正常关闭才算完整 |
@@ -292,7 +292,7 @@ MCP 工具（`mcp__…`，见 4.25）和电脑操作一样：做什么由外部�
 - **跨协议的私有数据**：思考签名、加密推理项这类只能回传给同一协议、同一模型的数据，由适配器在流末尾发一个 `StreamChunk::ProviderData`，引擎存进助手消息的 `provider_data { protocol, model, … }`（日志里是追加字段）；换了协议或模型就不再回传，按文字与工具调用重新拼。
 - **输出上限（`max_tokens`）**：对话请求一定带上，数从哪来分四等（`djg_core::OutputLimit`）：服务端模型列表报的（`ModelInfo.listed_max_output_tokens`，OpenRouter 的 `max_completion_tokens`、OpenAI 的 `max_output_tokens`、Anthropic 的 `max_tokens`、Gemini 的 `outputTokenLimit`，「获取模型」时记下来并更新已有的模型）＞ 用户在设置里填的（`max_output_tokens`，模型标签上的铅笔图标）＞ 凭模型名知道的 ＞ 默认的 256k（`DEFAULT_MAX_OUTPUT_TOKENS`）。无论哪一等，都不超过上下文窗口里放得下的位置。后两等是我们自己估的：服务端用 400 / 422 拒了就去掉上限重发一次（Anthropic 必须带，换成 8192），这次运行里对这个模型不再带；前两等被拒照常报错，报错里说明去「设置 → 模型服务」里改。给输出留的压缩位置（`reserve`）按上限算，用默认值的照旧只留 4096。**Token 预算是例外**：`Session::reserve_tokens` 按请求累加、跑完才退，只有用户填的上限拿来预留，其余按 4096（`BUDGET_OUTPUT_FALLBACK`），请求带的上限也被它压住——按 256k 预留，一次请求就把整个额度占满。金额账本没有这个问题（每次请求结束就按实际用量结算），估价和发请求带的是同一个数。
 - 错误分类（所有协议一致）：`auth` 401/403、`rate_limit` 429（带 `Retry-After`）、`context_overflow` 400 特征、`server` 5xx、`network`；空闲超时、指数退避。
-- Provider 预设：DeepSeek（默认，`openai-chat`）、Anthropic Claude（`anthropic`）、OpenAI（`openai-responses`）、Google Gemini（`gemini`）、OpenRouter、Moonshot、Qwen（DashScope 兼容模式）、智谱、SiliconFlow、Ollama、LM Studio、自定义；预设只在设置页「添加服务商」时用来填表（协议、地址、密钥环境变量），添加之后各项都存进 `config.toml`，所以已经添加的服务商不会被后来改动的预设影响；协议是添加时选的，要换就改 `config.toml` 里的 `protocol`，或删掉重加。
+- Provider 预设：Anthropic Claude（`anthropic`）、OpenAI（`openai-responses`）、Google Gemini（`gemini`）、DeepSeek、OpenRouter、Moonshot、Qwen（DashScope 兼容模式）、智谱、SiliconFlow、Ollama、LM Studio、自定义等，列表按 `id` 字母序排列、不偏向任何厂商。框架默认不注入也不启用任何服务商或模型；「添加服务商」默认停在「自定义（OpenAI 兼容）」空白表单。预设只用来填表（协议、地址、密钥环境变量、协议兼容开关），不硬编码模型列表，模型统一在添加或导入后从服务商 `/models` 拉取或手动填写；添加之后各项都存进 `config.toml`，所以已经添加的服务商不会被后来改动的预设影响；协议是添加时选的，要换就改 `config.toml` 里的 `protocol`，或删掉重加。
 - 密钥解析顺序：`~/.dajieguo/credentials.json`（0600，设置页保存的）→ Provider 配置的环境变量（如 `DEEPSEEK_API_KEY`）。
   环境变量先查进程环境，再回退到登录 shell 的环境（启动时跑一次 `$SHELL -ilc env` 并缓存），
   这样从 Dock/Finder 启动的 GUI 也能读到写在 `.zshrc` 里的 Key 和 PATH；`bash` 工具的子进程同样使用这份环境。
@@ -781,7 +781,7 @@ Windows 上数据目录是 `%USERPROFILE%\.dajieguo`。数据目录之外，macO
 - **分工**：左侧栏管会话（最上面是「我的工作台」，点一下中间区域换成任务中心，见 4.11；然后是新对话、定时任务、打开文件夹、按项目分组的会话、已归档，不属于任何项目的在「全局任务」组里；定时任务开出的会话带小钟）。**中间永远是当前选中的那一个对话**，没有标签条——想看别的对话就在左侧点它，或者用顶栏的后退 / 前进（⌘[ · ⌘]，像浏览器一样在看过的对话之间走，最多记 50 项）。**右侧栏是带标签的功能区**：文件树、Git、会话详情、打开的文件、Diff 与终端都是它里面的标签；对话需要更多窗口时，一律开在右侧栏里。
   顶栏（`shell.rs::title_bar`）从左到右：左侧栏开关、后退、前进、搜索，中间是「项目 / 对话标题」（悬停看完整路径），右端是设置（⌘,）和右侧栏开关（⌥⌘B，展开 / 收起）。搜索（⌘K）弹出会话搜索面板（`search.rs`）：输入时按标题与项目名筛会话，↑↓ 选择、回车打开；要搜消息正文，就选中最后一行「在对话内容里搜索」按回车（走工作台库里的正文索引表 `session_fts` 预筛再精确核对；中文与 ASCII 不依赖大小写折叠差异的查询直接查索引，含大小写变化的非 ASCII 查询回退扫描记录），Esc 关闭。正文索引由后台记录线程在启动时按各会话 `MAX(seq)` 增量回填、运行中随会话事件实时写入，只索引非子任务的非注入用户正文与助手正文。
   聊天页没有自己的页头：会话标题在顶栏上，上下文用量和手动压缩在右侧栏的「会话详情」标签里，也可以点输入框下面指标栏里的「上下文」在它上方查看、手动压缩。右侧栏默认关着，开合、宽度、里面的标签与前台的那一个都会记住。外观（浅色 / 深色 / 跟随系统）在设置的「通用」里改，也可以从菜单「视图 → 外观」直接切。
-- 视觉：中性色 + DeepSeek 蓝（`#4D6BFE`）强调色，亮/暗/跟随系统；圆角卡片、细边框、层级靠底色而非阴影；字体用系统 UI 字体 + 等宽字体。
+- 视觉：中性色 + 品牌蓝（`#4D6BFE`）强调色，亮/暗/跟随系统；圆角卡片、细边框、层级靠底色而非阴影；字体用系统 UI 字体 + 等宽字体。
 - **消息流**：Markdown（`TextView`，代码块 syntect 高亮）；思考内容默认折叠，流式中展示 shimmer；工具卡片显示 图标 + 摘要 + 状态 + 耗时，展开看详情
   （`bash` 命令/输出、`edit` 统一 diff 高亮、`read` 范围、`grep` 命中、`todo_write` 清单、`subagent` 子会话进度、`computer` 当时的截图缩略图——点一下在编辑器标签里看原图）。
 - **审批 / 提问卡片**：固定在输入框正上方（不随消息滚走，也不会被漏看），左侧色条表示轻重；含命令/diff/路径/风险说明，按钮「允许一次 / 本会话允许 / 始终允许 / 拒绝 / 拒绝并说明…」；提问卡支持单选、多选与自由输入；多个待处理项排队显示。侧栏对应会话显示琥珀色等待点。

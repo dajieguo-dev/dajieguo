@@ -126,7 +126,9 @@ async fn 主项目关联_子任务继承_定时隔离_记忆与排除和撤权�
     app.config
         .update(|c| {
             let preset = djg_plugins::config::presets().into_iter().find(|p| p.id == "deepseek").unwrap();
-            c.providers.insert("deepseek".into(), djg_plugins::config::preset_entry(&preset));
+            let mut entry = djg_plugins::config::preset_entry(&preset);
+            entry.models = vec![djg_plugins::config::guess_model_info("deepseek-v4-flash")];
+            c.providers.insert("deepseek".into(), entry);
         })
         .unwrap();
     let (a, b) = (f.0.join("web"), f.0.join("api"));

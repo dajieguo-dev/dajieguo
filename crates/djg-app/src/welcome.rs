@@ -1,7 +1,7 @@
 //! 还没有会话时的主区：说明、工作文件夹、第一次使用的密钥设置与几个起手的话。
 
 use djg_core::ModelRef;
-use djg_plugins::config::{AppMode, DEEPSEEK_ID, ProviderPreset, preset_entry};
+use djg_plugins::config::{AppMode, ProviderPreset, api_key_console_url, preset_entry};
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -150,6 +150,7 @@ impl Welcome {
         update_config(&self.model, window, cx, move |c| {
             c.providers.entry(saved_id).or_insert(entry);
         });
+        crate::settings::fetch_provider_models(&self.model, &id, window, cx);
         self.provider_id = id;
         self.detected_keys.retain(|p| p.id != preset.id);
         kit::ok(window, cx, ::djg_l10n::t!("已添加 {name}"; name: name));
@@ -419,15 +420,13 @@ impl Welcome {
                     h_flex()
                         .gap_3()
                         .flex_wrap()
-                        .when(active_id == DEEPSEEK_ID, |row| {
-                            row.child(
-                                Button::new("welcome-get-key")
-                                    .link()
-                                    .small()
-                                    .label(::djg_l10n::t!("获取 API Key"))
-                                    .on_click(|_, _, cx| cx.open_url("https://platform.deepseek.com/api_keys")),
-                            )
-                        })
+                        .children(api_key_console_url(&active_id).map(|url| {
+                            Button::new("welcome-get-key")
+                                .link()
+                                .small()
+                                .label(::djg_l10n::t!("获取 API Key"))
+                                .on_click(move |_, _, cx| cx.open_url(url))
+                        }))
                         .child(import_tools)
                         .child(settings)
                         .child(demo)

@@ -312,9 +312,11 @@ impl SettingsView {
         let entry = preset_entry(&preset);
         let id = preset.id.to_string();
         let name = preset.name;
+        let saved_id = id.clone();
         self.edit(window, cx, move |c| {
-            c.providers.entry(id).or_insert(entry);
+            c.providers.entry(saved_id).or_insert(entry);
         });
+        fetch_provider_models(&self.model, &id, window, cx);
         self.detected_keys.retain(|p| p.id != preset.id);
         kit::ok(window, cx, ::djg_l10n::t!("已添加 {name}"; name: name));
         cx.notify();
@@ -3180,6 +3182,26 @@ pub(crate) fn merge_models(
     });
 }
 
+/// 添加预设服务商后异步拉取模型列表并合并进配置；任务挂在 Model 上，弹窗关闭后照常跑完。
+pub(crate) fn fetch_provider_models(model: &Entity<Model>, id: &str, window: &Window, cx: &mut App) {
+    let Ok(future) = probe_models(model, id, cx) else { return };
+    let model_ent = model.clone();
+    let id = id.to_string();
+    let window_handle = window.window_handle();
+    model.update(cx, |_, mcx| {
+        mcx.spawn(async move |_, cx| {
+            if let Ok(models) = future.await
+                && !models.is_empty()
+            {
+                let _ = window_handle.update(cx, |_, window, cx| {
+                    merge_models(&model_ent, &id, models, window, cx);
+                });
+            }
+        })
+        .detach();
+    });
+}
+
 /// 向服务商拉模型列表（在 tokio 运行时里发请求）。
 fn probe_models(
     model: &Entity<Model>,
@@ -3440,9 +3462,18 @@ impl AddProvider {
         let key = cx.new(|cx| {
             InputState::new(window, cx).masked(true).placeholder(::djg_l10n::t!("API Key（本地服务可留空）"))
         });
-        let mut form =
-            Self { model, preset: 0, protocol: PROTOCOL_OPENAI_CHAT.into(), name, base_url, key_env, key, busy: false };
-        form.apply_preset(0, window, cx);
+        let default_ix = add_presets().iter().position(|p| p.id == "custom").unwrap_or(0);
+        let mut form = Self {
+            model,
+            preset: default_ix,
+            protocol: PROTOCOL_OPENAI_CHAT.into(),
+            name,
+            base_url,
+            key_env,
+            key,
+            busy: false,
+        };
+        form.apply_preset(default_ix, window, cx);
         form
     }
 
