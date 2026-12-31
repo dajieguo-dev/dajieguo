@@ -149,19 +149,21 @@ pub fn verify_shipping_workspace(workspace: &Path, expected_verifier_digest: Opt
         }
     };
 
+    let Some((compare, threshold)) = parse_shipping(&source) else {
+        cases.push(VerificationCase {
+            name: "shipping_syntax".into(),
+            passed: false,
+            detail: "expected one free_shipping(total) function returning a single integer comparison".into(),
+        });
+        return VerificationReport::failed("shipping implementation is outside the supported example syntax", cases);
+    };
     for (total, expected) in [(49i64, false), (50, true), (51, true)] {
-        match eval_free_shipping(&source, total) {
-            Some(actual) => cases.push(VerificationCase {
-                name: format!("total_{total}"),
-                passed: actual == expected,
-                detail: format!("expected {expected}, got {actual}"),
-            }),
-            None => cases.push(VerificationCase {
-                name: format!("total_{total}"),
-                passed: false,
-                detail: "could not parse `def free_shipping(total): return <expr>`".into(),
-            }),
-        }
+        let actual = compare(total, threshold);
+        cases.push(VerificationCase {
+            name: format!("total_{total}"),
+            passed: actual == expected,
+            detail: format!("expected {expected}, got {actual}"),
+        });
     }
 
     let passed_count = cases.iter().filter(|c| c.passed).count();
@@ -173,45 +175,54 @@ pub fn verify_shipping_workspace(workspace: &Path, expected_verifier_digest: Opt
     }
 }
 
-/// 解析简单的 `def free_shipping(total):\n    return total <op> <num>` 比较表达式。
-fn eval_free_shipping(source: &str, total: i64) -> Option<bool> {
-    let mut in_fn = false;
-    let mut expr = None;
-    for raw in source.lines() {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if trimmed.starts_with("def free_shipping(") && trimmed.ends_with(':') {
-            in_fn = true;
-            continue;
-        }
-        if in_fn {
-            if !raw.starts_with(' ') && !raw.starts_with('\t') {
-                break;
-            }
-            if let Some(rest) = trimmed.strip_prefix("return ") {
-                expr = Some(rest.trim());
-                break;
-            }
-        }
+type Compare = fn(i64, i64) -> bool;
+
+/// 只接受示例约定的完整函数。跳过其他语句会改变待验证程序的含义。
+fn parse_shipping(source: &str) -> Option<(Compare, i64)> {
+    if source.contains('\0') {
+        return None;
     }
-    let expr = expr?.trim_matches(|c| c == '(' || c == ')').trim();
-    let rest = expr.strip_prefix("total")?.trim();
-    for (op, cmp) in [
-        (">=", (|a: i64, b: i64| a >= b) as fn(i64, i64) -> bool),
+    let whitespace = [' ', '\t'];
+    let mut statements = source.lines().filter(|line| {
+        let content = line.trim_start_matches(whitespace);
+        !content.is_empty() && !content.starts_with('#')
+    });
+    if statements.next()?.trim_end_matches(whitespace) != "def free_shipping(total):" {
+        return None;
+    }
+    let body = statements.next()?;
+    if !body.starts_with(whitespace) || statements.next().is_some() {
+        return None;
+    }
+    let rest = body.trim_matches(whitespace).strip_prefix("return")?;
+    if !rest.starts_with(whitespace) {
+        return None;
+    }
+    let mut expr = rest.trim_matches(whitespace);
+    while let Some(inner) = expr.strip_prefix('(') {
+        expr = inner.strip_suffix(')')?.trim_matches(whitespace);
+    }
+    let rhs = expr.strip_prefix("total")?.trim_start_matches(whitespace);
+    let operators: [(&str, Compare); 6] = [
+        (">=", |a, b| a >= b),
         ("<=", |a, b| a <= b),
         ("==", |a, b| a == b),
         ("!=", |a, b| a != b),
         (">", |a, b| a > b),
         ("<", |a, b| a < b),
-    ] {
-        if let Some(rhs) = rest.strip_prefix(op) {
-            let value: i64 = rhs.trim().parse().ok()?;
-            return Some(cmp(total, value));
-        }
+    ];
+    let (number, compare) =
+        operators.into_iter().find_map(|(op, compare)| rhs.strip_prefix(op).map(|number| (number, compare)))?;
+    let number = number.trim_matches(whitespace);
+    let digits = number.strip_prefix(['+', '-']).unwrap_or(number);
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
     }
-    None
+    // Python 的十进制整数字面量不能给非零整数补前导零。
+    if digits.starts_with('0') && digits.bytes().any(|byte| byte != b'0') {
+        return None;
+    }
+    Some((compare, number.parse().ok()?))
 }
 
 /// 可控等待点：让测试在模型等待期确定性介入（取消、改配置或校验旧运行无法打断新运行）。

@@ -159,9 +159,6 @@ fn 纯rust表达式解析覆盖比较符缩进括号与坏语法() {
         ("def free_shipping(total):\n    return total == 50\n", [true, true, false]),
         ("def free_shipping(total):\n    return total != 50\n", [false, false, true]),
         ("def free_shipping(total):\n    return total < 50\n", [false, false, false]),
-        ("def free_shipping(total):\n    return total >= fifty\n", [false, false, false]),
-        ("def free_shipping(total):\nreturn total >= 50\n", [false, false, false]),
-        ("def other(total):\n    return total >= 50\n", [false, false, false]),
     ];
 
     for (source, expected_cases) in cases {
@@ -174,11 +171,32 @@ fn 纯rust表达式解析覆盖比较符缩进括号与坏语法() {
         let expected_status =
             if expected_cases == [true, true, true] { VerificationStatus::Passed } else { VerificationStatus::Failed };
         assert_eq!(report.status, expected_status);
-        if source.contains("fifty") || source.contains("return total\n") || source.starts_with("def other") {
-            for case in &report.cases[1..] {
-                assert_eq!(case.detail, "could not parse `def free_shipping(total): return <expr>`");
-            }
-        }
+    }
+}
+
+#[test]
+fn 验证完整的函数并拒绝不支持的语法() {
+    for source in [
+        "def free_shipping(total):\n    total = 0\n    return total >= 50\n",
+        "def free_shipping(total):\n    return total >= 50\n    total = 0\n",
+        "def free_shipping(total):\n    return total >= 50\ndef free_shipping(total):\n    return total > 50\n",
+        "def free_shipping(total, extra):\n    return total >= 50\n",
+        "def other(total):\n    return total >= 50\n",
+        " def free_shipping(total):\n    return total >= 50\n",
+        "def free_shipping(total):\nreturn total >= 50\n",
+        "def free_shipping(total):\n    return total >= fifty\n",
+        "def free_shipping(total):\n    return (total >= 50\n",
+        "def free_shipping(total):\n    return total >= 50)\n",
+        "def free_shipping(total):\n    return total >= 050\n",
+        "def free_shipping(total):\n    return total >= 50\nfree_shipping = None\n",
+    ] {
+        let proj = ShippingProject::new().unwrap();
+        fs::write(proj.shipping_path(), source).unwrap();
+        let report = proj.verify_host();
+        assert_eq!(report.status, VerificationStatus::Failed, "{source}");
+        assert_eq!(report.cases.len(), 2);
+        assert_eq!(report.cases[1].name, "shipping_syntax");
+        assert!(!report.cases[1].passed);
     }
 }
 
