@@ -99,7 +99,7 @@ impl External {
             let headless = self.headless;
             #[cfg(not(test))]
             let headless = false;
-            let mut pipe = Pipe::start(self.config.clone(), backend, headless)?;
+            let mut pipe = Pipe::start(self.config.clone(), &cmd.session_id, backend, headless)?;
             pipe.call(None, "Browser.setDownloadBehavior", json!({"behavior":"deny"})).await?;
             instances.insert(key.clone(), Browser { pipe, tabs: BTreeMap::new(), current: None });
         }
@@ -214,7 +214,9 @@ impl Browser {
             }
             _ => {}
         }
-        self.current = Some(id);
+        if action != "snapshot" || args["review_only"] != true {
+            self.current = Some(id);
+        }
         let mut loader = None;
         if matches!(action, "navigate" | "open_tab")
             && let Some(url) = args["url"].as_str()

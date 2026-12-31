@@ -1613,7 +1613,7 @@ impl SettingsView {
                         cx,
                     ))
                     .child(crate::capability::summary_view(&summary, cx))
-                    .when(cfg!(unix), |card| card.child(hint(::djg_l10n::t!("需要独立窗口时，可以指定 Chrome 或 Edge。每个对话使用临时配置，不共享日常登录状态。手动接管后，恢复控制需要单独批准，全自动模式会拒绝恢复。"),cx))),
+                    .when(cfg!(unix), |card| card.child(hint(::djg_l10n::t!("需要独立窗口时，可以指定 Chrome 或 Edge。默认使用临时身份，可在对话的「操作进度」中保留登录。手动接管后，恢复控制需要单独批准，全自动模式会拒绝恢复。"),cx))),
             )
             .child(
                 card(cx)

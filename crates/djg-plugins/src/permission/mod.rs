@@ -568,8 +568,7 @@ impl PermissionHook {
             return Decision::Allow;
         }
         let mut reason = if matches!(args["backend"].as_str(), Some("chrome" | "edge")) {
-            ::djg_l10n::t!("这项操作会控制独立的外部浏览器窗口。它使用临时配置，不共享日常浏览器的登录状态。")
-                .to_string()
+            ::djg_l10n::t!("这项操作会控制本对话的独立浏览器窗口。它使用此对话的浏览器身份。").to_string()
         } else {
             ::djg_l10n::t!("这项操作会控制内置浏览器，需要你确认。").to_string()
         };

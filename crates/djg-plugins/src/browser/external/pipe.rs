@@ -11,6 +11,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
 use super::{allowed, disconnected};
+use crate::browser::identity;
 use crate::config::ConfigStore;
 
 fn executable(backend: &str) -> Option<&'static str> {
@@ -32,11 +33,17 @@ fn executable(backend: &str) -> Option<&'static str> {
     choices.iter().copied().find(|p| Path::new(p).is_file())
 }
 
-struct Profile(PathBuf);
+struct Profile {
+    path: PathBuf,
+    temporary: bool,
+    _lease: std::fs::File,
+}
 
 impl Drop for Profile {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if self.temporary {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
     }
 }
 
@@ -57,13 +64,21 @@ impl Pipe {
         self.requests.is_closed()
     }
 
-    pub fn start(config: Arc<ConfigStore>, backend: &str, headless: bool) -> Result<Self, String> {
+    pub fn start(config: Arc<ConfigStore>, session: &str, backend: &str, headless: bool) -> Result<Self, String> {
         let exe = executable(backend)
             .ok_or_else(|| ::djg_l10n::t!("未找到所选外部浏览器，请先安装 Chrome 或 Edge。").to_string())?;
         let failure = |_| ::djg_l10n::t!("无法启动独立浏览器，请检查安装和临时目录权限。").to_string();
-        let dir = std::env::temp_dir().join(format!("djg-browser-{}", uuid::Uuid::new_v4()));
-        std::fs::DirBuilder::new().mode(0o700).create(&dir).map_err(failure)?;
-        let profile = Profile(dir);
+        let dir = config.paths().browser_dir();
+        let (persistent, lease) = identity::lock(&dir, session, backend)?;
+        let temporary = !identity::enabled(&dir, session, backend)?;
+        let path = if temporary {
+            let path = std::env::temp_dir().join(format!("djg-browser-{}", uuid::Uuid::new_v4()));
+            std::fs::DirBuilder::new().mode(0o700).create(&path).map_err(failure)?;
+            path
+        } else {
+            persistent
+        };
+        let profile = Profile { path, temporary, _lease: lease };
         let (parent, child) = UnixStream::pair().map_err(failure)?;
         parent.set_nonblocking(true).map_err(failure)?;
         let socket = tokio::net::UnixStream::from_std(parent).map_err(failure)?;
@@ -81,7 +96,7 @@ impl Pipe {
                 "--disable-session-crashed-bubble",
                 "--no-startup-window",
             ])
-            .arg(format!("--user-data-dir={}", profile.0.display()))
+            .arg(format!("--user-data-dir={}", profile.path.display()))
             .stdin(Stdio::from(OwnedFd::from(child.try_clone().map_err(failure)?)))
             .stdout(Stdio::from(OwnedFd::from(child)))
             .stderr(Stdio::null())
@@ -143,11 +158,15 @@ impl Pipe {
                     break;
                 }
             }
+            // 空闲或正常退出时请求 Chromium 先刷新登录数据，再关闭管道。
+            let close = b"{\"id\":0,\"method\":\"Browser.close\"}\0";
+            let _ = tokio::time::timeout(Duration::from_secs(1), write.write_all(close)).await;
+            let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
             drop(commands);
             drop(replies);
             drop(reader);
             drop(write);
-            if tokio::time::timeout(Duration::from_secs(3), child.wait()).await.is_err() {
+            if !matches!(child.try_wait(), Ok(Some(_))) {
                 let _ = child.kill().await;
             }
             let _ = tokio::task::spawn_blocking(move || drop(profile)).await;

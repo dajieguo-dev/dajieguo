@@ -5,6 +5,8 @@
 
 #[cfg(unix)]
 pub(crate) mod external;
+#[cfg(unix)]
+pub mod identity;
 pub mod snapshot_js;
 
 use std::path::PathBuf;
