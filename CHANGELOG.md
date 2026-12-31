@@ -1,5 +1,13 @@
 # Changes · 更新记录
 
+## 0.25.0
+
+- Be a model-agnostic framework with no default provider or model: presets only describe protocol, base URL, key env and compatibility flags (no hardcoded model lists), Add Provider opens on a blank custom OpenAI-compatible form, and model lists are fetched uniformly after adding or importing. 成为模型无关的通用框架：不预置默认服务商或模型，预设不再硬编码模型列表，添加服务商默认打开自定义空白表单，模型列表在添加或导入后统一拉取。
+- Add Harness Monitor (H01-H10) for live agent-run diagnostics, with client protocol, `djg-sdk`, stdio server, and profiles. 新增 Harness Monitor（H01–H10）实时诊断 Agent 运行，配套客户端协议、`djg-sdk`、stdio 服务端与执行配置。
+- Extract portable versioned harness messages into `djg-protocol`, bind tool effects and versioned identities to model requests and approvals, and expose stream resets in CLI JSON. 抽取带版本的 `djg-protocol`，绑定工具副作用与版本化身份到模型请求和审批，并在 CLI JSON 中暴露流重置事件。
+- Make main-loop strategies configurable with benchmarks, retire pseudo-harness plugins, and let model adapters declare compaction prefix reuse and cost behavior. 主循环策略可配置并附基准测试，移除伪 harness 插件，模型适配器支持声明压缩前缀复用与成本行为。
+- Isolate dynamic tool schemas, cancel pending hooks, reject singleton collisions, translate tool and agent driver diagnostics for all locales, and auto-clean build artifacts. 隔离动态工具 schema、取消挂起钩子、拒绝单例冲突，补全工具与驱动诊断多语言，并新增构建产物自动清理。
+
 ## 0.24.0
 
 - Add a plugin center with turn-scoped Rust Wasm workflow updates, rollback, kernel scheduling/recovery drivers, and upstream Git tag verification. 新增插件中心（设置页与 `djg plugins`）、回合级 Rust Wasm 工作流热更新与回滚、版本化 Wasm 插件驱动内核调度与恢复，以及上游 Git tag 校验。
