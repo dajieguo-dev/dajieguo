@@ -1,5 +1,9 @@
 # Changes · 更新记录
 
+## 0.25.2
+
+- Includes 0.25.0–0.25.1 changes; gate the worktree `free_bytes` test assertion on `#[cfg(unix)]` to match the platform design (Windows intentionally does not pre-check free space). 包含 0.25.0–0.25.1 全部内容；按平台设计将 worktree 剩余空间断言限定在 Unix（Windows 不预查剩余空间）。
+
 ## 0.25.1
 
 - Includes all 0.25.0 changes (model-agnostic presets with no default provider/model, Harness Monitor, portable `djg-protocol`, configurable main-loop strategies). 包含 0.25.0 全部内容（模型无关预设、无默认服务商或模型、Harness Monitor、可移植 `djg-protocol`、可配置主循环策略）。
