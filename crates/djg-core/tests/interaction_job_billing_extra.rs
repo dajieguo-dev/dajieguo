@@ -469,8 +469,13 @@ async fn job回调时机等待者抑制回调panic标记失败与批量终止() 
             JobStatus::Killed
         })
         .unwrap();
-    let panicked_info = mgr1.wait(&id_panic, Duration::from_secs(2)).await.unwrap();
-    assert!(matches!(panicked_info.status, JobStatus::Failed(ref m) if m.contains("panicked")));
+    // 首次 panic 的 hook 在 Linux 上解析 DWARF 调试符号可能耗时数秒，超时需留足余量
+    let panicked_info = mgr1.wait(&id_panic, Duration::from_secs(30)).await.unwrap();
+    assert!(
+        matches!(panicked_info.status, JobStatus::Failed(ref m) if m.contains("panicked")),
+        "status: {:?}",
+        panicked_info.status
+    );
     assert!(panicked_info.finished_at.is_some());
 
     // kill_run / kill_subagents_for / forget_session 的范围
