@@ -4,14 +4,35 @@
 
 勾选表示通过本项写明的验收。已实现、已集成但缺少证据的任务保持未勾选。保留原任务编号便于检索历史，合并重复工作。新增验收记录时保留原条件。命令和测试均使用临时工作区及临时 `DAJIEGUO_HOME`。
 
-## 当前 · v0.25 无人值守完成一次交付
+<a id="v0253"></a>
+
+## 当前 · v0.25.3 验证结论与交付物一致
+
+以 v0.25.2 为基线。按下表顺序实施，每步单独提交。先用临时工程复现，再把反例固化到仓库测试。技术方案见[设计文档 3.7](docs/design.md#unattended-verification)。本轮保持 SDK 调用签名、交互模式和存储格式兼容，stdio 工具执行与持久会话留给 v0.26。
+
+| 顺序 | 任务与代码位置 | 完成条件 |
+| --- | --- | --- |
+| 1 · P0 | **T05 / T09** [会话队列](crates/djg-core/src/agent.rs)及 [SDK 取证](crates/djg-sdk/src/unattended.rs) | A 零写入、B 修好同一文件。A 验证失败，B 只写一次且通过。再反转顺序，A 的成功不能被 B 的错误覆盖 |
+| 2 · P0 | **T05** [审批与提问](crates/djg-core/src/interaction.rs)及[订阅](crates/djg-core/src/event.rs) | 排队期间前一轮的交互、带旧运行号的迟到事件、其他根会话的交互均不误停 B。本轮及其子任务的交互中止本轮，验证器调用零次 |
+| 3 · P0 | **T09** [运费验证器](crates/djg-sdk/src/shipping.rs)及[反例](crates/djg-sdk/tests/shipping_edge_cases.rs) | 先赋值再返回、重复定义、错误签名、额外语句、括号和数字格式错误均失败。保留原有合法表达式和摘要篡改回归 |
+| 4 · P1 | **T07** [仓库外示例](examples/README.md)及[现有 CI](.github/workflows/ci.yml) | 替换缺少示例 API 的 `e48f1df`。在仓库外按公开步骤和当前源码各跑一次，记录提交号、耗时及验证结果 |
+
+### 必须留存的验收证据
+
+- [ ] **队列时序**　在 [SDK 集成测试](crates/djg-sdk/tests/unattended_edge_cases.rs) 用可控等待点和通道记录顺序。A 验证期间 B 尚未派发，另一会话可以完成。B 开始后保持等待，A 仍能返回。覆盖直接启动、重排、取消排队项、停止、暂停与恢复。超时只用于兜底，禁止靠固定休眠决定先后。
+- [ ] **异常退出**　分别在领取前丢弃调用、让交接过期、让回调 panic。后续运行仍能启动，迟到的调用不能取证。每条路径核对订阅数、挂起交互和队列内容。真实审批和提问各测一次，保留旧插件直接发事件的用例。
+- [ ] **交付结果**　复跑 [T06 / T09](crates/djg-plugins/tests/unattended_delivery.rs)。连续三次独立工作区各写一次，摘要相同，恢复点还原正确。模型虚报、错误实现、越界写、强制确认、预算不足分别检查实际文件、拒绝原因和请求数。保留执行终态与验证结论两列。
+- [ ] **外部复现**　在仓库外生成独立 Cargo 工程，提供完整的 `src/main.rs` 获取步骤。公开示例固定到已包含上述修复且可获取的同一提交，验证两个依赖实际解析到该提交。CI 另用当前检出源码的路径依赖跑相同示例，不能用它替代公开版本验收。先生成锁文件并预取依赖，再用全新 target 和临时数据目录执行 `cargo run --locked --offline`，缓存依赖后每次限 10 分钟，无密钥、无真实请求。
+- [ ] **发布前**　运行下方[本地回归](#local-regression)及现有三平台 CI。记录通过的提交、平台、测试和耗时。上述验收全部通过后再关闭 T05、T07、T09，进入 v0.26。
+
+## v0.25 基础能力与复验记录
 
 首轮验收只提交一次任务。测试捕获审批或提问事件立即失败，禁止代答和无限等待。保留原有交互审批回归，暂不扩展审批协议。
 
-- [x] **T09 · 共享离线任务。** 从[全自动演示](crates/djg-cli/src/demo.rs)和[驱动测试](crates/djg-core/tests/driver.rs)提取脚本模型、临时文件、可控等待点和计数器。提供满 50 免运费的错误实现，宿主独立验证 49/50/51。连续三次无人介入，每次写入一次且验证通过。增加模型声称成功但文件仍错的反例。*（已在 [shipping.rs](crates/djg-sdk/src/shipping.rs)、[unattended.rs](crates/djg-sdk/src/unattended.rs) 和 [unattended_delivery.rs](crates/djg-plugins/tests/unattended_delivery.rs) 中通过 3 次连续运行、摘要一致、检查点还原与虚报反例验证。）*
+- [ ] **T09 · 共享离线任务。** 待补验错误实现和跨轮取证。从[全自动演示](crates/djg-cli/src/demo.rs)和[驱动测试](crates/djg-core/tests/driver.rs)提取脚本模型、临时文件、可控等待点和计数器。提供满 50 免运费的错误实现，宿主独立验证 49/50/51。连续三次无人介入，每次写入一次且验证通过。增加模型声称成功但文件仍错的反例。*（原验收已在 [shipping.rs](crates/djg-sdk/src/shipping.rs)、[unattended.rs](crates/djg-sdk/src/unattended.rs) 和 [unattended_delivery.rs](crates/djg-plugins/tests/unattended_delivery.rs) 中通过 3 次连续运行、摘要一致、检查点还原与虚报反例验证。）*
 - [x] **T06 · 执行限制与账本。** 复用[权限钩子](crates/djg-plugins/src/permission/mod.rs)和[请求账本](crates/djg-plugins/src/billing/ledger.rs)。只许修改实现文件，禁止改验证器。拒绝越界路径、未经允许的联网、强制确认和定义已变的工具调用，核对零副作用。预算不足时零请求，达到步数或时限停止派发，取消后核对账本。子任务不得扩大权限。限制无法生效时拒绝相应动作。*（已新增 [ScopeRules](crates/djg-plugins/src/permission/extension.rs) 并通过 [unattended_delivery.rs](crates/djg-plugins/tests/unattended_delivery.rs) 覆盖全部拒绝、预算零请求、步数/时限、取消后对账、子任务不扩权与 fail-closed。）*
-- [x] **T07 · 独立 Rust 示例。** 从空目录按公开说明创建独立 Cargo 工程，不继承主仓库配置。使用 SDK 跑 T09 和 T06，无需账号、密钥或审批回调，输出修改、验证结论、花费和受限原因。记录缓存依赖后首轮耗时，目标 10 分钟内。提供可复制的固定提交引用及校验命令。*（见 [examples/unattended-shipping](examples/unattended-shipping) 与 [examples/README.md](examples/README.md)；独立空目录 + 全新 target 首轮编译并运行实测 59 秒。）*
-- [x] **T05 · 运行身份和取消。** [SDK 测试](crates/djg-sdk/src/lib.rs)已覆盖同会话排队与重排、跨会话隔离、取消排队项、模型等待时取消及后续运行。补齐复读中止和订阅释放验证。同一请求只返回自己的终态，旧运行不能中断新运行。*（已补齐 `Bus::subscriber_count`、`repetition_loop_aborts_with_protocol_failure`、`subscriptions_are_released_after_runs_and_drops` 与 `stale_run_cannot_interrupt_active_run`，旧运行号取消返回 `ControlResult::AlreadyDone`。）*
+- [ ] **T07 · 独立 Rust 示例。** 待按公开固定提交重新验收。从空目录按公开说明创建独立 Cargo 工程，不继承主仓库配置。使用 SDK 跑 T09 和 T06，无需账号、密钥或审批回调，输出修改、验证结论、花费和受限原因。记录缓存依赖后首轮耗时，目标 10 分钟内。提供可复制的固定提交引用及校验命令。*（原验收见 [examples/unattended-shipping](examples/unattended-shipping) 与 [examples/README.md](examples/README.md)；独立空目录 + 全新 target 首轮编译并运行实测 59 秒。）*
+- [ ] **T05 · 运行身份和取消。** 待补验同会话验证顺序及交互归属。[SDK 测试](crates/djg-sdk/src/lib.rs)已覆盖同会话排队与重排、跨会话隔离、取消排队项、模型等待时取消及后续运行。补齐复读中止和订阅释放验证。同一请求只返回自己的终态，旧运行不能中断新运行。*（原验收已补齐 `Bus::subscriber_count`、`repetition_loop_aborts_with_protocol_failure`、`subscriptions_are_released_after_runs_and_drops` 与 `stale_run_cannot_interrupt_active_run`，旧运行号取消返回 `ControlResult::AlreadyDone`。）*
 - [x] **T22 / T23 · 配置实际生效。** 已接入 JSON Profile、驱动选择和步数、并发上限。本机模拟模型已核对 reviewer 的三种工具范围（默认三项、只读一个工具、空交集零工具）。用 T09 将预览和实际请求的对照纳入自动回归，验证限额取最小值、修改配置不影响当前回合，实测模型请求数和并行工具峰值。*（已在 `TurnState` 锁定回合开始时的 `max_parallel_tools`，并通过 [unattended_delivery.rs](crates/djg-plugins/tests/unattended_delivery.rs) 与 [compat_json.rs](crates/djg-cli/tests/compat_json.rs) 验证。）*
 - [x] **T02 / T03 · 固定兼容边界。** 列出稳定、预览、实验和内部接口。保留[协议样本](crates/djg-protocol/tests/compat_samples.rs)，增加历史 JSON 文件与 `djg run --json` 快照。验证中英文机器字段、流重置、未知方法和动作、新增可选字段、主次版本不兼容。旧配置和会话只增字段。*（已写入 [设计文档](docs/design.md)、[fixtures](crates/djg-protocol/tests/fixtures)、[compat_samples.rs](crates/djg-protocol/tests/compat_samples.rs)、[compat_json.rs](crates/djg-cli/tests/compat_json.rs) 及旧配置/JSONL 回归。）*
 
@@ -34,6 +55,8 @@
 - [x] **T01 · 开发者入口。** 中英文 README 连接路线图、示例、贡献指南与 SDK，`djg plugins list` 可核对四个随包附加插件。设计文档指向现行规划。
 - [x] **T04 · 轻量 SDK。** `cargo test --locked -p djg-sdk --no-default-features` 跑通内存会话和脚本模型。用 `cargo tree --locked -p djg-sdk --no-default-features -e normal` 核对无 GPUI、Office、电脑操作和默认插件依赖。
 - [x] **T08 · 客户端类型基础。** [协议测试](crates/djg-protocol/src/client.rs)验证超出 JS 安全整数的修订号以字符串往返。[stdio 测试](crates/djg-cli/tests/stdio.rs)用公开类型解析子进程握手、会话、启动、终态和控制结果。
+
+<a id="local-regression"></a>
 
 ## 本地回归
 
