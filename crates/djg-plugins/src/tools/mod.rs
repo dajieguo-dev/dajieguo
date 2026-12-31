@@ -17,6 +17,7 @@ mod batch_read;
 mod browser;
 mod compact_obs;
 mod computer;
+mod recovery;
 #[cfg(test)]
 mod context_tests;
 pub(crate) mod fs;

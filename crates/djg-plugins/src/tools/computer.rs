@@ -9,6 +9,7 @@ use djg_core::{Tool, ToolContext, ToolImageData, ToolIntent, ToolKind, ToolOutpu
 use serde_json::{Value, json};
 
 use super::compact_obs::ObservationCache;
+use super::recovery::{self, Journal};
 use super::{opt_bool, opt_str};
 use crate::config::ConfigStore;
 
@@ -36,6 +37,7 @@ final step returns a compact observation, stopping immediately if any step fails
 fill a text field directly and `type` when that does not work.
 
 Actions and their parameters
+- recover: read the last checkpoint after a failure or interruption. This never replays input. Recheck status, the intended app, window and a fresh snapshot before deciding what remains. Never reuse old coordinates or element numbers.
 - status: permission and display information. screenshot: specify region [x1,y1,x2,y2] in display points unless full-screen is enabled; optional `display` (1-based) for another monitor. zoom: `region` [x1, y1, x2, y2] of the last screenshot, \
 to read small text. After zoom keep using the original screenshot coordinates.
 - list_windows: optional app, returns exact window titles. focus_window: exact unique title in text for the frontmost app. wait_for: text to appear in the active window, optional duration timeout (default 5s, max 30s), optional app. Use open_app before focusing a background window.
@@ -93,6 +95,7 @@ fn summarize(args: &Value) -> String {
     let text = opt_str(args, "text").unwrap_or("");
     let target = || target_text(args, "coordinate", "element");
     let mut summary = match opt_str(args, "action").map(str::to_lowercase).as_deref().unwrap_or("") {
+        "recover" => ::djg_l10n::t!("查看操作恢复记录").to_string(),
         "status" => ::djg_l10n::t!("检查电脑操作权限与显示器").to_string(),
         "screenshot" => ::djg_l10n::t!("截屏").to_string(),
         "zoom" => ::djg_l10n::t!("放大查看屏幕的一块区域").to_string(),
@@ -245,7 +248,7 @@ impl Tool for ComputerTool {
                 "action": {
                     "type": "string",
                     "enum": [
-                        "status", "screenshot", "zoom", "snapshot", "left_click", "right_click", "middle_click", "double_click",
+                        "recover", "status", "screenshot", "zoom", "snapshot", "left_click", "right_click", "middle_click", "double_click",
                         "triple_click", "mouse_move", "left_click_drag", "scroll", "type", "key", "set_value", "menu",
                         "open_app", "list_apps","list_windows","focus_window","wait_for", "wait", "cursor_position", "batch"
                     ],
@@ -319,6 +322,13 @@ impl Tool for ComputerTool {
         if cx.unattended() || cx.depth > 0 {
             return ToolOutput::err(::djg_l10n::t!("定时任务和子任务不能操作电脑。"));
         }
+        let dir = self.config.paths().computer_dir();
+        if action_raw.eq_ignore_ascii_case("recover") {
+            return match recovery::recover(&dir, &cx.session.id, "computer") {
+                Ok(record) => ToolOutput::ok(record.to_string()),
+                Err(e) => ToolOutput::err(e),
+            };
+        }
         let full = opt_bool(&args, "full").unwrap_or(false);
         if action_raw.eq_ignore_ascii_case("batch") {
             return self.execute_batch(&args, config.computer.allow_full_screenshot, full, &cx).await;
@@ -328,7 +338,8 @@ impl Tool for ComputerTool {
         {
             return ToolOutput::err(err);
         }
-        self.execute_single(args, config.computer.allow_full_screenshot, full, &cx).await
+        let mut journal = Journal::new(&dir, &cx.session.id, "computer", std::slice::from_ref(&args));
+        journal.step(0, self.execute_single(args, config.computer.allow_full_screenshot, full, &cx)).await
     }
 }
 
@@ -498,6 +509,7 @@ impl ComputerTool {
             }
             prepared.push(step);
         }
+        let mut journal = Journal::new(&self.config.paths().computer_dir(), &cx.session.id, "computer", &prepared);
         let mut lines = Vec::new();
         let mut images = Vec::new();
         let mut failed = false;
@@ -505,7 +517,7 @@ impl ComputerTool {
             let is_last = idx + 1 == steps.len();
             let sub_action = opt_str(&step, "action").unwrap_or_default().to_ascii_lowercase();
             cx.progress(format!("[{}/{}] ", idx + 1, steps.len()));
-            let res = self.execute_single(step, allow_full_screenshot, full && is_last, cx).await;
+            let res = journal.step(idx, self.execute_single(step, allow_full_screenshot, full && is_last, cx)).await;
             images.extend(res.images);
             if res.is_error {
                 lines.push(format!("[Step {} `{sub_action}` FAILED] {}", idx + 1, res.text));

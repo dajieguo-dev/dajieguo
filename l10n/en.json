@@ -5399,5 +5399,9 @@
   "菜单项名称重复，请换用元素编号。": "Multiple menu items have that name. Use an element ID.",
   "请指定要等待的界面文字。": "Specify the text to wait for.",
   "请用 full: true 重新观察，不要重复提交之前的操作。": "Observe again with full: true. Do not repeat the previous action.",
-  "鼠标位置发生变化，已停止本次操作。请先确认当前界面。": "The pointer moved, so the action stopped. Check the screen first."
+  "鼠标位置发生变化，已停止本次操作。请先确认当前界面。": "The pointer moved, so the action stopped. Check the screen first.",
+  "\n请先用 recover 查看操作进度，核对当前结果后再继续。不要重新执行整批操作。": "\nUse recover to check progress and verify the current result before continuing. Do not replay the batch.",
+  "当前对话在此操作环境下没有恢复记录。": "No recovery record for this conversation and backend.",
+  "无法更新操作恢复记录，已停止后续步骤。请检查磁盘空间和目录权限，先核对已执行的操作。": "Could not update the recovery record. Further steps were stopped. Check disk space and folder permissions, then verify completed actions.",
+  "查看操作恢复记录": "Check automation progress"
 }
