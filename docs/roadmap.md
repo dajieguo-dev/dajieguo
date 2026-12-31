@@ -2,7 +2,7 @@
 
 **大结果是本地优先、可嵌入的 Rust Agent 运行时，配套原生桌面工作台。** 开发者把引擎嵌入自己的程序，预先设定任务的权限和预算。Agent 在范围内自主执行，工作台展示交付物、验证结果和花费。
 
-当前基线为 [v0.25.2](../packaging/release-notes/0.25.2.html)。SDK、stdio 和运行监控仍在预览阶段。下一步是 [v0.25.3 验收](../todo.md#v0253)，先确保每次验证只评价当轮交付物，再让多个入口共享这套能力。具体方案见[设计文档 3.7](design.md#unattended-verification)。后续版本取决于验收证据。
+当前基线为 [v0.25.2](../packaging/release-notes/0.25.2.html)。SDK、stdio 和运行监控仍在预览阶段。[v0.25.3 修复](../todo.md#v0253)已通过跨平台 CI 和仓库外固定提交验收。下个里程碑会让多个入口共享交付验证能力。具体方案见[设计文档 3.7](design.md#unattended-verification)。后续版本取决于验收证据。
 
 ## 首要目标是无人值守交付
 
