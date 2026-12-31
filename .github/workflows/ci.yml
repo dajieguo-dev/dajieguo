@@ -50,8 +50,10 @@ jobs:
       - name: 格式
         run: cargo fmt --all -- --check
 
-      - name: 已发布语言检查
-        run: python3 -B scripts/l10n.py check --released
+      - name: 语言检查（发布语言 + 缺译棘轮）
+        run: |
+          python3 -B scripts/l10n.py check --released
+          python3 -B scripts/l10n.py check --ratchet
 
       - name: 仓库外 Rust SDK 示例
         timeout-minutes: 15

@@ -4,6 +4,7 @@
   scripts/l10n.py rewrite [文件…]   把 crates/ 里的中文字符串改成 t!(…)；拿不准的原样留着并列出来，留给人工
   scripts/l10n.py extract           列出代码里全部 t!(…) 的原文（去重），一行一条 JSON
   scripts/l10n.py check             自检：还有哪些中文字符串没走 t!，各语言的译文缺了哪些、占位符对不对
+  scripts/l10n.py check --ratchet   棘轮检查：各语言缺译数不得超过 l10n/missing-baseline.json（只许下降）
   scripts/l10n.py merge [目录]      把 l10n/inbox/ 里的译文（<语言>-*.json，键是原文）合并成 l10n/<语言>.json
   scripts/l10n.py plist <目录> app|helper   生成 .app 里的 Resources/<语言>.lproj/InfoPlist.strings（打包脚本会调）
                                     ：系统弹窗、Dock、访达里按系统语言显示的名字和授权说明，译文在 l10n/plist/<语言>.json
@@ -524,7 +525,7 @@ def extract():
         print(json.dumps(text, ensure_ascii=False))
 
 
-def check(released=False):
+def check(released=False, ratchet=False):
     ok, have = True, set(sources())
     print(f"代码里的原文共 {len(have)} 条")
     for path in rust_files():
@@ -541,6 +542,9 @@ def check(released=False):
         if not isinstance(active, list) or len(active) != len(set(active)) or "zh-CN" not in active or not set(active) <= set(LANGUAGES):
             raise SystemExit("l10n/released.json 必须列出有效语言，并包含简体中文")
         languages = [code_ for code_ in languages if code_ in active]
+    baseline = {}
+    if ratchet and not released:
+        baseline = json.loads((L10N / "missing-baseline.json").read_text(encoding="utf-8"))
     for code_ in languages:
         table = load(code_)
         if table is None:
@@ -550,13 +554,19 @@ def check(released=False):
         missing = sorted(have - table.keys() | {key for key in have & table.keys() if not table[key].strip()})
         stale = sorted(table.keys() - have)
         wrong = sorted(s for s in table.keys() & have if placeholders(s) != placeholders(table[s]))
-        for s in missing:
+        for s in ([] if ratchet else missing):
             print(f"缺译文  {code_}  {s[:60]!r}")
         for s in stale:
             print(f"原文已不存在  {code_}  {s[:60]!r}")
         for s in wrong:
             print(f"占位符不一致  {code_}  {s[:60]!r} → {table[s][:60]!r}")
-        ok = ok and not missing and not stale and not wrong
+        if ratchet:
+            limit = baseline.get(code_, 0)
+            if len(missing) > limit:
+                print(f"{code_}: 缺译 {len(missing)} 超过棘轮基线 {limit}，请补译文（基线只许下降）")
+            ok = ok and len(missing) <= limit and not stale and not wrong
+        else:
+            ok = ok and not missing and not stale and not wrong
         print(f"{code_}: {len(table)} 条译文，{len(missing)} 缺，{len(stale)} 多余，{len(wrong)} 占位符不对")
     print("通过" if ok else "有问题")
     return ok
@@ -679,6 +689,6 @@ if __name__ == "__main__":
             raise SystemExit("用法：scripts/l10n.py plist <Resources 目录> app|helper")
         write_plist_strings(sys.argv[2], sys.argv[3])
     elif cmd == "check":
-        sys.exit(0 if check(released="--released" in sys.argv[2:]) and check_plist() else 1)
+        sys.exit(0 if check(released="--released" in sys.argv[2:], ratchet="--ratchet" in sys.argv[2:]) and check_plist() else 1)
     else:
         raise SystemExit(__doc__)
