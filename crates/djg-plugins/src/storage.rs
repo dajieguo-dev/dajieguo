@@ -150,12 +150,13 @@ pub(crate) fn mtime_ns(meta: &fs::Metadata) -> u64 {
         .unwrap_or(0)
 }
 
-/// 顶层附件条目与 checkpoints 目录的轻量签名：只看名字、大小和 mtime，不读文件内容、不递归进子目录。
+/// 顶层附件条目与 checkpoints 目录的轻量签名：普通文件看名字、大小和 mtime，目录只记名字与类型（不读文件内容、不递归进子目录）。
+/// 目录自身的 len/mtime 在部分文件系统上会延迟刷新，且其下已覆盖的 checkpoints 文件另有签名，不计入以免误判。
 fn artifacts_signature(artifacts: &Path) -> Vec<String> {
     let mut lines = Vec::new();
     let Ok(entries) = fs::read_dir(artifacts) else { return lines };
     for entry in entries.flatten() {
-        let Ok(meta) = entry.metadata() else { continue };
+        let Ok(meta) = fs::symlink_metadata(entry.path()) else { continue };
         let name = entry.file_name().to_string_lossy().into_owned();
         let kind = if meta.is_dir() {
             'd'
@@ -166,18 +167,25 @@ fn artifacts_signature(artifacts: &Path) -> Vec<String> {
         } else {
             'o'
         };
-        lines.push(format!("{kind}:{name}:{}:{}", meta.len(), mtime_ns(&meta)));
-        if name == "checkpoints" && kind == 'd' {
-            lines.push("checkpoints:".to_owned());
-            if let Ok(cps) = fs::read_dir(entry.path()) {
-                let mut cp_lines: Vec<String> = cps
-                    .flatten()
-                    .filter_map(|e| e.metadata().ok().map(|m| (e.file_name().to_string_lossy().into_owned(), m)))
-                    .map(|(n, m)| format!("{n}:{}:{}", m.len(), mtime_ns(&m)))
-                    .collect();
-                cp_lines.sort();
-                lines.extend(cp_lines);
+        if kind == 'd' {
+            lines.push(format!("{kind}:{name}"));
+            if name == "checkpoints" {
+                if let Ok(cps) = fs::read_dir(entry.path()) {
+                    let mut cp_lines: Vec<String> = cps
+                        .flatten()
+                        .filter_map(|e| {
+                            fs::symlink_metadata(e.path())
+                                .ok()
+                                .map(|m| (e.file_name().to_string_lossy().into_owned(), m))
+                        })
+                        .map(|(n, m)| format!("{n}:{}:{}", m.len(), mtime_ns(&m)))
+                        .collect();
+                    cp_lines.sort();
+                    lines.extend(cp_lines);
+                }
             }
+        } else {
+            lines.push(format!("{kind}:{name}:{}:{}", meta.len(), mtime_ns(&meta)));
         }
     }
     lines.sort();
