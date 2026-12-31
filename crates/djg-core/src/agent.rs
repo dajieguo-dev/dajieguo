@@ -1592,7 +1592,9 @@ impl Agent {
                         ts.auto_compact_cooldown = 2;
                         self.0.compact_retry_after_tokens.store(0, Ordering::Relaxed);
                     }
-                    Err(e) if e == compaction::NOTHING_TO_COMPACT => ts.auto_compact_cooldown = 2,
+                    Err(e) if ::djg_l10n::is_translation_of(compaction::NOTHING_TO_COMPACT, &e) => {
+                        ts.auto_compact_cooldown = 2
+                    }
                     Err(e) => {
                         ts.auto_compact_cooldown = 3;
                         self.0.compact_retry_after_tokens.store(context + (window / 20).max(256), Ordering::Relaxed);
@@ -1985,7 +1987,7 @@ impl Agent {
                         self.notice(NoticeLevel::Info, ::djg_l10n::t!("上下文超出模型限制，正在压缩后重试…"));
                         self.set_status(AgentStatus::Compacting);
                         if let Err(e) = compaction::compact_for_overflow(self, cancel).await
-                            && e != compaction::NOTHING_TO_COMPACT
+                            && !::djg_l10n::is_translation_of(compaction::NOTHING_TO_COMPACT, &e)
                         {
                             self.notice(NoticeLevel::Warn, ::djg_l10n::t!("上下文超出模型限制，且压缩失败：{e}"; e: e));
                         }

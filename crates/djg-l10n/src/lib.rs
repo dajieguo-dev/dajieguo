@@ -150,11 +150,12 @@ pub fn set_index(ix: usize) {
     }
 }
 
-/// 界面组件库（gpui-component）认识的语言标签：它只有中文和英文两种，其余都按英文显示。
+/// 界面组件库（gpui-component）认识的语言标签：它内置简中、繁中、日、韩、西、法、葡（巴西）、俄，
+/// 未内置的德文按英文传；各语言条目不全时组件库自己也声明了回退英文。
 pub fn component_locale() -> &'static str {
-    match current() {
-        0 | 1 => "zh-CN",
-        _ => "en",
+    match LANGUAGES[current()].code {
+        "de" => "en",
+        code => code,
     }
 }
 
@@ -358,7 +359,12 @@ mod tests {
     fn switches_language() {
         assert!(set("fr"));
         assert_eq!(code(), "fr");
+        assert_eq!(component_locale(), "fr");
+        assert!(set("zh-TW"));
+        assert_eq!(component_locale(), "zh-TW");
+        assert!(set("de"));
         assert_eq!(component_locale(), "en");
+        assert!(set("fr"));
         assert!(!set("xx"));
         assert_eq!(code(), "fr");
         set_index(0);
@@ -444,10 +450,14 @@ mod l10n_edge_tests {
         }
 
         let released = released_languages();
-        assert_eq!(released, &["zh-CN".to_string(), "en".to_string()]);
+        let expected: Vec<String> = LANGUAGES.iter().map(|l| l.code.to_string()).collect();
+        assert_eq!(released, &expected);
         assert_eq!(released_setting(Some("zh-CN")), 0);
         assert_eq!(released_setting(Some("en-US")), 2);
-        for setting in [Some("ja"), Some("fr"), None] {
+        assert_eq!(released_setting(Some("ja")), 3);
+        assert_eq!(released_setting(Some("fr-CA")), 6);
+        assert_eq!(released_setting(Some("zh-TW")), 1);
+        for setting in [Some("ko"), Some("pt-BR"), None] {
             let ix = released_setting(setting);
             assert!(released.iter().any(|code| code == LANGUAGES[ix].code));
         }

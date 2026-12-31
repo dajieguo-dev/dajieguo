@@ -180,7 +180,7 @@ pub fn evaluate_health(raw: &HealthRaw) -> Vec<HealthItem> {
             kind: HealthKind::MissingAttachments,
             level: if missing_dir { HealthLevel::Error } else { HealthLevel::Warn },
             title: ::djg_l10n::t!("附件缺失"),
-            detail: reasons.join("；"), // l10n:ignore 中文分号分隔符
+            detail: reasons.join(::djg_l10n::t!("；")),
         }
     } else {
         HealthItem {
@@ -213,7 +213,7 @@ pub fn evaluate_health(raw: &HealthRaw) -> Vec<HealthItem> {
             kind: HealthKind::PendingMessages,
             level: HealthLevel::Warn,
             title: ::djg_l10n::t!("待处理消息"),
-            detail: parts.join("；"), // l10n:ignore 中文分号分隔符
+            detail: parts.join(::djg_l10n::t!("；")),
         }
     } else {
         HealthItem {

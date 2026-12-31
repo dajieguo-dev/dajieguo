@@ -65,8 +65,8 @@ const EMPTY_RETRY_HINT: &str =
 const MAX_COMPACT_ATTEMPTS: u32 = 3;
 const TOOL_ARGS_LIMIT: usize = 400;
 
-/// 没有可压缩内容时的错误文案（自动压缩遇到它时静默跳过）。
-pub const NOTHING_TO_COMPACT: &str = "对话还很短，没有可以压缩的内容。"; // l10n:ignore
+/// 没有可压缩内容时的原文键（错误文案按当前语言取 t!；比较用 `is_translation_of` 兼容各语言版本）。
+pub const NOTHING_TO_COMPACT: &str = "对话还很短，没有可以压缩的内容。"; // l10n:ignore 作为原文键保留
 
 /// 粗略估算 token：ASCII 约 4 字符/token，其它（中日韩等）约 0.7 token/字。
 pub fn estimate_text_tokens(s: &str) -> u64 {
@@ -741,10 +741,10 @@ fn summary_input(
     } else {
         assistants.nth(keep.max(1) - 1).map(|(i, _)| i)
     }
-    .ok_or_else(|| NOTHING_TO_COMPACT.to_string())?;
+    .ok_or_else(|| ::djg_l10n::t!("对话还很短，没有可以压缩的内容。").to_string())?;
 
     if keep_tokens.is_none() && assistants.next().is_none() {
-        return Err(NOTHING_TO_COMPACT.to_string());
+        return Err(::djg_l10n::t!("对话还很短，没有可以压缩的内容。").to_string());
     }
     // 若切点紧跟在用户消息之后，把这条用户消息一并保留。
     let mut ci = cut_idx;
@@ -769,7 +769,7 @@ fn summary_input(
         e.seq >= start_seq && matches!(e.kind, EventKind::UserMessage { .. } | EventKind::AssistantMessage { .. })
     });
     if !has_content {
-        return Err(NOTHING_TO_COMPACT.to_string());
+        return Err(::djg_l10n::t!("对话还很短，没有可以压缩的内容。").to_string());
     }
 
     let protected = events

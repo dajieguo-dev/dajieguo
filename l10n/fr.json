@@ -4877,7 +4877,6 @@
  "文件内容": "Contenu du fichier",
  "文件：{}；字符 {}..{} / 共 {} 字符": "Fichier : {} ; caractères {}..{} sur {}",
  "文档里没有提取到可预览的文字": "Aucun texte pouvant être prévisualisé n'a été extrait du document",
- "新建项目": "Nouveau projet",
  "无效的单元格引用「{}」，应为如 A1、B2 的单格地址。": "Référence de cellule « {} » invalide ; attendu : une adresse de cellule unique comme A1 ou B2.",
  "无法创建统一技能目录：{e}": "Impossible de créer le répertoire unifié des compétences : {e}",
  "无法更新操作恢复记录，已停止后续步骤。请检查磁盘空间和目录权限，先核对已执行的操作。": "Impossible de mettre à jour l'enregistrement de récupération des opérations. Les étapes suivantes ont été arrêtées. Vérifiez l'espace disque et les permissions du dossier, puis vérifiez les opérations déjà exécutées.",
@@ -5138,7 +5137,6 @@
  "没有找到要替换的文字，未生成新文件。": "Aucun texte correspondant à remplacer n'a été trouvé ; aucun nouveau fichier n'a été généré.",
  "注意": "Attention",
  "浏览器操作「{action}」参数缺失或无效。": "Paramètres manquants ou invalides pour l'action de navigateur « {action} ».",
- "添加文件夹": "Ajouter un dossier",
  "清理历史": "Historique des nettoyages",
  "清理频率": "Fréquence de nettoyage",
  "清除浏览器身份": "Effacer l'identité du navigateur",
@@ -5435,5 +5433,6 @@
  "验证摘要": "Résumé de la vérification",
  "默认在通用工作文件夹开始，支持 PDF 与 Office 文档": "Démarre par défaut dans un dossier de travail générique, avec prise en charge des fichiers PDF et Office",
  "（已按上限截断：最多显示 {} 行、{} 列）": "(Tronqué à la limite : affichage d'au plus {} lignes et {} colonnes)",
- "（还有后续内容：下次调用请传 offset={} 继续读取。）": "(Contenu restant : passez offset={} au prochain appel pour poursuivre la lecture.)"
+ "（还有后续内容：下次调用请传 offset={} 继续读取。）": "(Contenu restant : passez offset={} au prochain appel pour poursuivre la lecture.)",
+ "对话还很短，没有可以压缩的内容。": "La conversation est encore trop courte pour compacter le contexte."
 }

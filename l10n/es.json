@@ -4877,7 +4877,6 @@
  "文件内容": "Contenido del archivo",
  "文件：{}；字符 {}..{} / 共 {} 字符": "Archivo: {}; caracteres {}..{} de {}",
  "文档里没有提取到可预览的文字": "No se pudo extraer texto para previsualizar del documento",
- "新建项目": "Proyecto nuevo",
  "无效的单元格引用「{}」，应为如 A1、B2 的单格地址。": "Referencia de celda «{}» no válida; debe ser una dirección de una sola celda como A1 o B2.",
  "无法创建统一技能目录：{e}": "No se pudo crear el directorio unificado de skills: {e}",
  "无法更新操作恢复记录，已停止后续步骤。请检查磁盘空间和目录权限，先核对已执行的操作。": "No se pudo actualizar el registro de recuperación de operaciones y se detuvieron los pasos siguientes. Comprueba el espacio en disco y los permisos del directorio, y verifica primero las acciones ya ejecutadas.",
@@ -5138,7 +5137,6 @@
  "没有找到要替换的文字，未生成新文件。": "No se encontró el texto que se quería reemplazar; no se generó ningún archivo nuevo.",
  "注意": "Aviso",
  "浏览器操作「{action}」参数缺失或无效。": "Parámetros ausentes o no válidos para la acción del navegador «{action}».",
- "添加文件夹": "Añadir carpeta",
  "清理历史": "Historial de limpieza",
  "清理频率": "Frecuencia de limpieza",
  "清除浏览器身份": "Borrar la identidad del navegador",
@@ -5435,5 +5433,6 @@
  "验证摘要": "Resumen de verificación",
  "默认在通用工作文件夹开始，支持 PDF 与 Office 文档": "Empieza por defecto en una carpeta de trabajo general, con compatibilidad con documentos PDF y Office",
  "（已按上限截断：最多显示 {} 行、{} 列）": "(Truncado al límite: se muestran como máximo {} filas y {} columnas)",
- "（还有后续内容：下次调用请传 offset={} 继续读取。）": "(Queda más contenido: pasa offset={} en la próxima llamada para seguir leyendo.)"
+ "（还有后续内容：下次调用请传 offset={} 继续读取。）": "(Queda más contenido: pasa offset={} en la próxima llamada para seguir leyendo.)",
+ "对话还很短，没有可以压缩的内容。": "La conversación todavía es demasiado corta para compactar."
 }
