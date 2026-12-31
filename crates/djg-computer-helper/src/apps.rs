@@ -104,7 +104,11 @@ fn find_in(apps: &[AppInfo], query: &str) -> Option<AppInfo> {
     apps.iter()
         .find(|a| a.bundle_id.as_deref().is_some_and(|b| b.eq_ignore_ascii_case(q)))
         .or_else(|| apps.iter().find(|a| a.name.to_lowercase() == lower))
-        .or_else(|| apps.iter().find(|a| a.name.to_lowercase().contains(&lower)))
+        .or_else(|| {
+            let mut matches = apps.iter().filter(|a| a.name.to_lowercase().contains(&lower));
+            let first = matches.next()?;
+            matches.next().is_none().then_some(first)
+        })
         .cloned()
 }
 
@@ -135,7 +139,7 @@ pub fn open(query: &str) -> Result<AppInfo, String> {
             return Ok(app);
         }
         if Instant::now() > deadline {
-            return find(q).ok_or_else(|| ::djg_l10n::t!("应用「{q}」没有在预期时间内启动"; q: q));
+            return Err(::djg_l10n::t!("应用「{q}」未能在预期时间内切到前台。"; q: q));
         }
         std::thread::sleep(Duration::from_millis(200));
     }
@@ -173,6 +177,7 @@ mod tests {
         assert_eq!(find_in(&apps, "  code  ").unwrap().pid, 12);
         assert_eq!(find_in(&apps, "helper").unwrap().pid, 10);
         assert_eq!(find_in(&apps, "visual studio").unwrap().pid, 13);
+        assert!(find_in(&apps, "cod").is_none());
         assert!(find_in(&apps, "").is_none());
         assert!(find_in(&apps, "   ").is_none());
         assert!(find_in(&apps, "不存在的应用").is_none());

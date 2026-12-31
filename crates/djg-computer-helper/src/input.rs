@@ -130,8 +130,9 @@ pub fn drag(from: (f64, f64), to: (f64, f64), flags: CGEventFlags) -> Result<(),
         ms(10);
     }
     ms(80);
+    post_mouse(CGEventType::LeftMouseUp, to.0, to.1, Button::Left, 1, flags)?;
     guard.released = true;
-    post_mouse(CGEventType::LeftMouseUp, to.0, to.1, Button::Left, 1, flags)
+    Ok(())
 }
 
 /// 在 (x, y) 处滚动。`dx`/`dy` 以「行」为单位，向右、向下为正。
@@ -174,16 +175,25 @@ fn flush_text(buf: &mut Vec<u16>) -> Result<(), String> {
 }
 
 /// 逐字输入一段文字。任意 Unicode 都行（不依赖键盘布局）；换行和制表符用回车、Tab 键。
-pub fn type_text(text: &str) -> Result<(), String> {
+pub fn type_text(text: &str, check: impl Fn() -> Result<(), String>) -> Result<(), String> {
+    let text = text.replace("\r\n", "\n");
+    let flush = |buf: &mut Vec<u16>| {
+        if !buf.is_empty() {
+            check()?;
+        }
+        flush_text(buf)
+    };
     let mut buf: Vec<u16> = Vec::new();
     for ch in text.chars() {
         match ch {
             '\n' | '\r' => {
-                flush_text(&mut buf)?;
+                flush(&mut buf)?;
+                check()?;
                 tap(KEY_RETURN, CGEventFlags::empty())?;
             }
             '\t' => {
-                flush_text(&mut buf)?;
+                flush(&mut buf)?;
+                check()?;
                 tap(KEY_TAB, CGEventFlags::empty())?;
             }
             c => {
@@ -191,12 +201,12 @@ pub fn type_text(text: &str) -> Result<(), String> {
                 buf.extend_from_slice(c.encode_utf16(&mut units));
                 // 一个事件最多带 20 个 UTF-16 单位；整字符压入后再判断，不会把代理对拆开
                 if buf.len() >= 16 {
-                    flush_text(&mut buf)?;
+                    flush(&mut buf)?;
                 }
             }
         }
     }
-    flush_text(&mut buf)
+    flush(&mut buf)
 }
 
 fn tap(code: CGKeyCode, flags: CGEventFlags) -> Result<(), String> {
@@ -370,11 +380,9 @@ pub fn blocked_reason(chord: &Chord) -> Option<&'static str> {
 }
 
 /// 依次按下一串组合键。
-pub fn press(chords: &[Chord]) -> Result<(), String> {
-    for c in chords {
-        tap(c.code, c.flags)?;
-        ms(40);
-    }
+pub fn press(c: &Chord) -> Result<(), String> {
+    tap(c.code, c.flags)?;
+    ms(60);
     Ok(())
 }
 

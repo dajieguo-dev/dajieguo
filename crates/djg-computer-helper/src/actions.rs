@@ -1,7 +1,7 @@
 //! 执行一个电脑操作（`run`）：解析参数 → 动手 → 按需附上截图或界面快照。
 
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use djg_computer::proto::{ImageData, RunResult, code};
@@ -140,7 +140,7 @@ fn quad(p: &Value, key: &str) -> Res<Option<[f64; 4]>> {
 
 // ---- 状态 ----------------------------------------------------------------------------------
 
-/// 最近一次整屏截图的几何信息：把模型给的截图坐标换算成屏幕上的点。
+/// 最近一次截图的几何信息：把模型给的截图坐标换算成屏幕上的点。
 struct Shot {
     display_id: u32,
     display_bounds: Rect,
@@ -167,6 +167,10 @@ impl Shot {
 
 #[derive(Default)]
 pub struct State {
+    session: String,
+    element_pid: Option<i32>,
+    shot_pid: Option<i32>,
+    front_pid: Option<i32>,
     shot: Option<Shot>,
     /// 最近一次界面快照里的元素，下标 + 1 就是对模型显示的编号。
     elements: Vec<Ax>,
@@ -177,6 +181,12 @@ pub struct State {
 unsafe impl Send for State {}
 
 impl State {
+    fn bind(&mut self, session: &str) {
+        if self.session != session {
+            *self = Self { session: session.to_owned(), ..Default::default() };
+        }
+    }
+
     fn shot_display(&self) -> Option<(&Shot, Display)> {
         let shot = self.shot.as_ref()?;
         let d = display::all().into_iter().find(|d| d.id == shot.display_id && d.bounds == shot.display_bounds)?;
@@ -186,7 +196,7 @@ impl State {
     /// 全局坐标（点）写成模型看得懂的样子：有截图就用截图坐标。
     fn show_point(&self, gx: f64, gy: f64) -> String {
         match self.shot_display() {
-            Some((shot, d)) if d.bounds.contains(gx, gy) => {
+            Some((shot, d)) if shot.region.contains(gx - d.bounds.x, gy - d.bounds.y) => {
                 let (x, y) = shot.to_image(&d, gx, gy);
                 format!("({x}, {y})")
             }
@@ -223,32 +233,47 @@ impl Observe {
 
 // ---- 入口 ----------------------------------------------------------------------------------
 
-pub fn run(state: &mut State, p: &Value) -> Res<RunResult> {
-    let action = trimmed(p, "action").ok_or_else(|| bad(::djg_l10n::t!("缺少 `action`")))?.to_lowercase();
-    let want_image = p.get("want_image").and_then(Value::as_bool).unwrap_or(false);
-    if perms::screen_locked() && !matches!(action.as_str(), "list_apps" | "wait" | "cursor_position") {
+fn check_active(cancelled: &dyn Fn() -> bool) -> Res<()> {
+    if cancelled() {
+        return Err(blocked(::djg_l10n::t!("任务已中断。")));
+    }
+    if perms::screen_locked() {
         return Err(blocked(::djg_l10n::t!("屏幕现在是锁定状态，不会在锁屏时操作")));
     }
-    let full_allowed = p.get("allow_full_screenshot").and_then(Value::as_bool).unwrap_or(true);
-    let mut mode = Observe::from(p, want_image);
-    if !full_allowed && mode.screenshot {
-        mode.screenshot = false;
-        mode.snapshot = true;
+    Ok(())
+}
+
+pub fn run(state: &mut State, p: &Value, cancelled: &dyn Fn() -> bool) -> Res<RunResult> {
+    // 设置页的本地预览不应替换会话的截图坐标或元素编号。
+    let mut preview = State::default();
+    let state = if p.get("session_id").is_none() && p["action"] == "screenshot" { &mut preview } else { state };
+    state.bind(text_of(p, "session_id").unwrap_or_default());
+    let action = trimmed(p, "action").ok_or_else(|| bad(::djg_l10n::t!("缺少 `action`")))?.to_lowercase();
+    let want_image = p.get("want_image").and_then(Value::as_bool).unwrap_or(false);
+    check_active(cancelled)?;
+    let full_allowed = p.get("allow_full_screenshot").and_then(Value::as_bool).unwrap_or(false);
+    let mode = Observe::from(p, want_image);
+    let region = quad(p, "region")?;
+    let display = int(p, "display").map(|i| i.max(0) as usize);
+    let wants_capture = want_image
+        && (action == "screenshot"
+            || (mode.screenshot && !matches!(action.as_str(), "zoom" | "list_apps" | "cursor_position")));
+    if wants_capture {
+        if region.is_none() && !full_allowed {
+            return Err(blocked(::djg_l10n::t!("请指定屏幕区域，或在设置中允许申请整屏截图。")));
+        }
+        require_screen()?;
+        screenshot_area(state, display, region, full_allowed)?;
     }
+    let shot_request = (display, region, full_allowed);
     let mut text = String::new();
     let mut image: Option<ImageData> = None;
 
     match action.as_str() {
         "screenshot" => {
-            let display = int(p, "display").map(|i| i.max(0) as usize);
             if want_image {
-                require_screen()?;
                 guard_private()?;
-                let region = quad(p, "region")?;
-                if region.is_none() && !full_allowed {
-                    return Err(blocked(::djg_l10n::t!("请指定屏幕区域，或在设置中允许申请整屏截图。")));
-                }
-                let (img, desc) = take_screenshot(state, display, region)?;
+                let (img, desc) = take_screenshot(state, shot_request)?;
                 text = desc;
                 image = Some(img);
             } else {
@@ -270,9 +295,10 @@ pub fn run(state: &mut State, p: &Value) -> Res<RunResult> {
         }
         "snapshot" => {
             text = snapshot_text(state, p, 500)?;
-            if want_image && mode.screenshot && perms::screen_recording() {
+            if mode.screenshot {
                 guard_private()?;
-                let (img, _) = take_screenshot(state, None, None)?;
+                let (img, desc) = take_screenshot(state, shot_request)?;
+                text.push_str(&desc);
                 image = Some(img);
             }
         }
@@ -283,21 +309,56 @@ pub fn run(state: &mut State, p: &Value) -> Res<RunResult> {
         "list_apps" => text = list_apps(),
         "wait" => {
             let secs = p.get("duration").and_then(number).unwrap_or(1.0).clamp(0.1, 30.0);
-            sleep(Duration::from_secs_f64(secs));
+            let end = Instant::now() + Duration::from_secs_f64(secs);
+            while Instant::now() < end {
+                check_active(cancelled)?;
+                sleep((end.saturating_duration_since(Instant::now())).min(Duration::from_millis(100)));
+            }
             text =
                 ::djg_l10n::t!("已等待 {duration}"; duration: ::djg_l10n::units::duration_ms((secs * 1_000.) as u64));
-            image = observe(state, mode, &mut text);
+            image = observe(state, mode, &mut text, shot_request, cancelled);
         }
         _ => {
-            text = act(state, &action, p)?;
-            image = observe(state, mode, &mut text);
+            text = act(state, &action, p, cancelled)?;
+            image = observe(state, mode, &mut text, shot_request, cancelled);
         }
     }
     Ok(RunResult { text, image })
 }
 
 /// 会动鼠标键盘或切换应用的动作。
-fn act(state: &mut State, action: &str, p: &Value) -> Res<String> {
+fn act(state: &mut State, action: &str, p: &Value, cancelled: &dyn Fn() -> bool) -> Res<String> {
+    if matches!(
+        action,
+        "left_click"
+            | "right_click"
+            | "middle_click"
+            | "double_click"
+            | "triple_click"
+            | "mouse_move"
+            | "left_click_drag"
+            | "scroll"
+            | "type"
+            | "key"
+            | "set_value"
+    ) {
+        guard_private()?;
+        let front = apps::frontmost().ok_or_else(|| failed(::djg_l10n::t!("现在没有最前面的应用")))?;
+        let expected = if p.get("element").is_some() || p.get("to_element").is_some() {
+            state.element_pid
+        } else if p.get("coordinate").is_some() || p.get("start_coordinate").is_some() {
+            state.shot_pid
+        } else {
+            state.front_pid
+        };
+        if expected != Some(front.pid)
+            || ((p.get("coordinate").is_some() || p.get("start_coordinate").is_some())
+                && state.shot_pid != Some(front.pid))
+        {
+            return Err(blocked(::djg_l10n::t!("前台应用与上次观察不符，请先切换到目标应用并重新读取界面。")));
+        }
+        check_active(cancelled)?;
+    }
     match action {
         "left_click" => click(state, p, Button::Left, 1),
         "right_click" => click(state, p, Button::Right, 1),
@@ -307,8 +368,8 @@ fn act(state: &mut State, action: &str, p: &Value) -> Res<String> {
         "mouse_move" => mouse_move(state, p),
         "left_click_drag" => drag(state, p),
         "scroll" => scroll(state, p),
-        "type" => type_text(state, p),
-        "key" => key(p),
+        "type" => type_text(state, p, cancelled),
+        "key" => key(state, p, cancelled),
         "set_value" => set_value(state, p),
         "open_app" => open_app(state, p),
         "menu" => menu(state, p),
@@ -330,11 +391,23 @@ fn guard_private() -> Res<()> {
 }
 
 /// 动作之后的观察：等界面稳定，再附上截图和（或）界面结构。
-fn observe(state: &mut State, mode: Observe, text: &mut String) -> Option<ImageData> {
+type ShotRequest = (Option<usize>, Option<[f64; 4]>, bool);
+
+fn observe(
+    state: &mut State,
+    mode: Observe,
+    text: &mut String,
+    request: ShotRequest,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<ImageData> {
     if !mode.screenshot && !mode.snapshot {
         return None;
     }
     sleep(SETTLE);
+    if let Err(e) = check_active(cancelled) {
+        text.push_str(&format!("\n{}", e.message));
+        return None;
+    }
     let front = apps::frontmost();
     if let Some(app) = front.as_ref().filter(|a| is_private(a)) {
         text.push_str("\n\n");
@@ -343,7 +416,7 @@ fn observe(state: &mut State, mode: Observe, text: &mut String) -> Option<ImageD
     }
     let mut image = None;
     if mode.screenshot {
-        match require_screen().and_then(|_| take_screenshot(state, None, None)) {
+        match require_screen().and_then(|_| take_screenshot(state, request)) {
             Ok((img, desc)) => {
                 text.push_str("\n\n");
                 text.push_str(&desc);
@@ -358,6 +431,8 @@ fn observe(state: &mut State, mode: Observe, text: &mut String) -> Option<ImageD
         match (require_ax(), front) {
             (Ok(()), Some(app)) => {
                 let snap = ax::snapshot(&app, 200, Duration::from_secs(3));
+                state.element_pid = Some(app.pid);
+                state.front_pid = Some(app.pid);
                 state.elements = snap.elements;
                 text.push_str(::djg_l10n::t!("\n\n操作之后的界面：\n"));
                 text.push_str(&snap.text);
@@ -385,11 +460,12 @@ fn encode_quality(frame: &capture::Frame, quality: u8) -> Res<ImageData> {
     })
 }
 
-fn take_screenshot(
-    state: &mut State,
+fn screenshot_area(
+    state: &State,
     display_index: Option<usize>,
     points: Option<[f64; 4]>,
-) -> Res<(ImageData, String)> {
+    full_allowed: bool,
+) -> Res<(Vec<Display>, Display, Rect)> {
     let displays = display::all();
     let display = match display_index {
         Some(i) => displays
@@ -421,9 +497,19 @@ fn take_screenshot(
     } else {
         Rect { x: 0.0, y: 0.0, w: display.bounds.w, h: display.bounds.h }
     };
+    if !full_allowed && region.w >= display.bounds.w && region.h >= display.bounds.h {
+        return Err(blocked(::djg_l10n::t!("请指定屏幕区域，或在设置中允许申请整屏截图。")));
+    }
+    Ok((displays, display, region))
+}
+
+fn take_screenshot(state: &mut State, (display_index, points, full_allowed): ShotRequest) -> Res<(ImageData, String)> {
+    let (displays, display, region) = screenshot_area(state, display_index, points, full_allowed)?;
     let (w, h) = capture::fit_size(region.w, region.h, display.scale);
     let frame = capture::capture(&display, points.map(|_| region), w, h).map_err(map_capture)?;
     let image = encode(&frame)?;
+    state.shot_pid = apps::frontmost().map(|a| a.pid);
+    state.front_pid = state.shot_pid;
     state.shot = Some(Shot { display_id: display.id, display_bounds: display.bounds, region, out_w: w, out_h: h });
 
     let index = displays.iter().position(|d| d.id == display.id).map_or(1, |i| i + 1);
@@ -451,7 +537,7 @@ fn take_screenshot(
     Ok((image, desc))
 }
 
-/// 放大查看一块区域：区域用最近一次整屏截图的坐标；其他动作的坐标仍然以整屏截图为准。
+/// 放大查看一块区域：区域用最近一次截图的坐标；其他动作的坐标仍然以上一次截图为准。
 fn zoom(state: &mut State, p: &Value) -> Res<(ImageData, String)> {
     let [x1, y1, x2, y2] =
         quad(p, "region")?.ok_or_else(|| bad(::djg_l10n::t!("zoom 需要 `region`：[x1, y1, x2, y2]")))?;
@@ -465,13 +551,21 @@ fn zoom(state: &mut State, p: &Value) -> Res<(ImageData, String)> {
     if lx < 0.0 || ty < 0.0 || rx > f64::from(shot.out_w) || by > f64::from(shot.out_h) {
         return Err(bad(::djg_l10n::t!("区域超出截图范围（截图是 {}×{}）", shot.out_w, shot.out_h)));
     }
+    if p.get("allow_full_screenshot").and_then(Value::as_bool) != Some(true)
+        && shot.region.w >= display.bounds.w
+        && shot.region.h >= display.bounds.h
+        && rx - lx >= f64::from(shot.out_w)
+        && by - ty >= f64::from(shot.out_h)
+    {
+        return Err(blocked(::djg_l10n::t!("请指定屏幕区域，或在设置中允许申请整屏截图。")));
+    }
     let sx = shot.region.w / f64::from(shot.out_w);
     let sy = shot.region.h / f64::from(shot.out_h);
     let region = Rect { x: shot.region.x + lx * sx, y: shot.region.y + ty * sy, w: (rx - lx) * sx, h: (by - ty) * sy };
     let (w, h) = capture::fit_size(region.w, region.h, display.scale);
     let frame = capture::capture(&display, Some(region), w, h).map_err(map_capture)?;
     let image = encode_quality(&frame, 95)?;
-    let desc = ::djg_l10n::t!("放大 [{}, {}, {}, {}] 这块区域，得到 {w}×{h} 的图。注意：点击等动作的坐标仍然按整屏截图算，不是这张放大图。",
+    let desc = ::djg_l10n::t!("放大 [{}, {}, {}, {}] 这块区域，得到 {w}×{h} 的图。注意：点击等动作的坐标仍然按上一次 screenshot 算，不是这张放大图。",
         lx.round() as i64,
         ty.round() as i64,
         rx.round() as i64,
@@ -496,6 +590,8 @@ fn snapshot_text(state: &mut State, p: &Value, max: usize) -> Res<String> {
         return Err(blocked(private_note(&app)));
     }
     let snap = ax::snapshot(&app, max, Duration::from_secs(5));
+    state.element_pid = Some(app.pid);
+    state.front_pid = Some(app.pid);
     state.elements = snap.elements;
     Ok(snap.text)
 }
@@ -557,7 +653,7 @@ fn target(state: &State, p: &Value, coord_key: &str, elem_key: &str) -> Res<Opti
     let (shot, d) = state.shot_display().ok_or_else(|| {
         bad(::djg_l10n::t!("用坐标之前要先 screenshot 一次，坐标以最近一张截图为准（或者用元素编号）"))
     })?;
-    if x < 0.0 || y < 0.0 || x > f64::from(shot.out_w) || y > f64::from(shot.out_h) {
+    if x < 0.0 || y < 0.0 || x >= f64::from(shot.out_w) || y >= f64::from(shot.out_h) {
         return Err(bad(::djg_l10n::t!(
             "坐标 ({}, {}) 超出截图范围（截图是 {}×{}）",
             x as i64,
@@ -597,7 +693,6 @@ const MAX_KEY_CHORDS: usize = 32;
 fn click(state: &mut State, p: &Value, button: Button, count: u32) -> Res<String> {
     require_ax()?;
     guard_private()?;
-    let t = required_target(state, p)?;
     let flags = modifiers(p)?;
     let verb = match (button, count) {
         (Button::Left, 1) => ::djg_l10n::t!("点击"),
@@ -607,22 +702,26 @@ fn click(state: &mut State, p: &Value, button: Button, count: u32) -> Res<String
         _ => ::djg_l10n::t!("三击"),
     };
     // 元素能直接「按下」的就不用鼠标：不动用户的光标，也不怕点偏
-    if let Some((n, el)) = &t.element
-        && count == 1
-        && flags.is_empty()
-    {
+    if let Some(n) = int(p, "element") {
+        let (n, el) = element_at(state, n)?;
+        if el.flag("AXEnabled") == Some(false) {
+            return Err(blocked(::djg_l10n::t!("目标控件已禁用。")));
+        }
         let wanted = match button {
             Button::Left => Some("AXPress"),
             Button::Right => Some("AXShowMenu"),
             Button::Middle => None,
         };
-        if let Some(action) = wanted
+        if count == 1
+            && flags.is_empty()
+            && let Some(action) = wanted
             && el.actions().iter().any(|a| a == action)
-            && el.perform(action).is_ok()
         {
-            return Ok(::djg_l10n::t!("{verb}了元素 [{n}] {}", ax::short(el); verb: verb, n: n));
+            el.perform(action).map_err(|_| failed(::djg_l10n::t!("无法确认点击结果，请先重新读取界面。")))?;
+            return Ok(::djg_l10n::t!("{verb}了元素 [{n}] {}", ax::short(&el); verb: verb, n: n));
         }
     }
+    let t = required_target(state, p)?;
     input::click(t.x, t.y, button, count, flags).map_err(failed)?;
     Ok(::djg_l10n::t!("{verb}了 {}", describe(&t, state); verb: verb))
 }
@@ -680,16 +779,22 @@ fn scroll(state: &mut State, p: &Value) -> Res<String> {
     ; amount: amount))
 }
 
-fn guard_secure_focus() -> Res<()> {
-    if let Some(app) = apps::frontmost()
-        && ax::focused_is_secure(&app)
-    {
+fn guard_focus(expected_pid: Option<i32>, expected_element: Option<&Ax>, cancelled: &dyn Fn() -> bool) -> Res<()> {
+    check_active(cancelled)?;
+    guard_private()?;
+    let lost = || blocked(::djg_l10n::t!("无法确认键盘焦点，请重新读取界面并选中目标。"));
+    let app = apps::frontmost().filter(|app| Some(app.pid) == expected_pid).ok_or_else(lost)?;
+    let focus = ax::focused(&app).ok_or_else(lost)?;
+    if focus.subrole() == "AXSecureTextField" {
         return Err(blocked(::djg_l10n::t!("键盘焦点在密码输入框里，不会代为输入。请让用户自己输入密码")));
+    }
+    if focus.role().is_empty() || expected_element.is_some_and(|el| el != &focus) {
+        return Err(lost());
     }
     Ok(())
 }
 
-fn type_text(state: &mut State, p: &Value) -> Res<String> {
+fn type_text(state: &mut State, p: &Value, cancelled: &dyn Fn() -> bool) -> Res<String> {
     require_ax()?;
     guard_private()?;
     let text = text_of(p, "text").filter(|t| !t.is_empty()).ok_or_else(|| bad(::djg_l10n::t!("type 需要 `text`")))?;
@@ -699,26 +804,40 @@ fn type_text(state: &mut State, p: &Value) -> Res<String> {
             ::djg_l10n::t!("单次输入不能超过 {max} 个字符（当前 {n} 个），请分段输入"; max: MAX_TYPE_CHARS, n: char_count),
         ));
     }
-    if let Some((n, el)) = int(p, "element").map(|n| element_at(state, n)).transpose()? {
+    let target = int(p, "element").map(|n| element_at(state, n)).transpose()?;
+    if let Some((n, el)) = &target {
+        if el.flag("AXEnabled") == Some(false) {
+            return Err(blocked(::djg_l10n::t!("目标控件已禁用。")));
+        }
         if el.subrole() == "AXSecureTextField" {
             return Err(blocked(::djg_l10n::t!("这是密码输入框，不会代为输入。请让用户自己输入密码")));
         }
         // 先让它拿到键盘焦点；设置不了就点一下
         if el.focus().is_err() {
-            let (x, y) = center_of(&el, n)?;
+            let (x, y) = center_of(el, *n)?;
             input::click(x, y, Button::Left, 1, core_graphics::event::CGEventFlags::empty()).map_err(failed)?;
         }
         sleep(Duration::from_millis(120));
     }
-    guard_secure_focus()?;
-    input::type_text(text).map_err(failed)?;
+    let pid = if target.is_some() { state.element_pid } else { state.front_pid };
+    let initial_focus = if target.is_none() {
+        Some(
+            apps::frontmost()
+                .filter(|app| Some(app.pid) == pid)
+                .and_then(|app| ax::focused(&app))
+                .ok_or_else(|| blocked(::djg_l10n::t!("无法确认键盘焦点，请重新读取界面并选中目标。")))?,
+        )
+    } else {
+        None
+    };
+    let expected = target.as_ref().map(|(_, el)| el).or(initial_focus.as_ref());
+    input::type_text(text, || guard_focus(pid, expected, cancelled).map_err(|e| e.message)).map_err(failed)?;
     Ok(::djg_l10n::t!("输入了 {} 个字符", text.chars().count()))
 }
 
-fn key(p: &Value) -> Res<String> {
+fn key(state: &State, p: &Value, cancelled: &dyn Fn() -> bool) -> Res<String> {
     require_ax()?;
     guard_private()?;
-    guard_secure_focus()?;
     let spec = trimmed(p, "text")
         .ok_or_else(|| bad(::djg_l10n::t!("key 需要 `text`，例如 \"cmd+s\"、\"Return\"、\"cmd+a Delete\"")))?;
     let chords = input::parse_keys(spec).map_err(bad)?;
@@ -730,7 +849,10 @@ fn key(p: &Value) -> Res<String> {
     if let Some((c, why)) = chords.iter().find_map(|c| input::blocked_reason(c).map(|w| (c, w))) {
         return Err(blocked(::djg_l10n::t!("「{}」：{why}", c.label; why: why)));
     }
-    input::press(&chords).map_err(failed)?;
+    for chord in &chords {
+        guard_focus(state.front_pid, None, cancelled)?;
+        input::press(chord).map_err(failed)?;
+    }
     Ok(::djg_l10n::t!("按下了 {spec}"; spec: spec))
 }
 
@@ -740,6 +862,9 @@ fn set_value(state: &mut State, p: &Value) -> Res<String> {
     let n = int(p, "element").ok_or_else(|| bad(::djg_l10n::t!("set_value 需要 `element`（snapshot 里的编号）")))?;
     let text = text_of(p, "text").ok_or_else(|| bad(::djg_l10n::t!("set_value 需要 `text`")))?;
     let (idx, el) = element_at(state, n)?;
+    if el.flag("AXEnabled") == Some(false) {
+        return Err(blocked(::djg_l10n::t!("目标控件已禁用。")));
+    }
     if el.subrole() == "AXSecureTextField" {
         return Err(blocked(::djg_l10n::t!("这是密码输入框，不会代为输入。请让用户自己输入密码")));
     }
@@ -755,6 +880,8 @@ fn open_app(state: &mut State, p: &Value) -> Res<String> {
         .ok_or_else(|| bad(::djg_l10n::t!("open_app 需要 `app`（应用名或 Bundle ID）")))?;
     let app = apps::open(name).map_err(failed)?;
     state.elements.clear();
+    state.shot = None;
+    state.front_pid = Some(app.pid);
     Ok(::djg_l10n::t!("已打开并切到 {}", app.label()))
 }
 
@@ -891,7 +1018,7 @@ mod tests {
         // State::show_point：截图范围内用截图坐标，范围外用屏幕点坐标
         let mut state = State {
             shot: Some(Shot { display_id: d.id, display_bounds: d.bounds, region: d.bounds, out_w: 1000, out_h: 1000 }),
-            elements: Vec::new(),
+            ..Default::default()
         };
         if let Some((shot_ref, d_now)) = state.shot_display() {
             let gx = d_now.bounds.x + 0.5 * d_now.bounds.w;
@@ -978,12 +1105,12 @@ mod tests {
         let expected_gy = d.bounds.y + region.y + region.h * 0.5;
         assert!((t.x - expected_gx).abs() < 1e-6 && (t.y - expected_gy).abs() < 1e-6);
 
-        for coord in [json!([-1, 0]), json!([0, -0.5]), json!([1001, 0]), json!([0, 801])] {
+        for coord in [json!([-1, 0]), json!([0, -0.5]), json!([1000, 0]), json!([0, 800])] {
             let e = err_of(target(&state, &json!({"coordinate": coord}), "coordinate", "element"));
             assert_eq!(e.code, code::BAD_REQUEST);
             assert!(e.message.contains("超出截图范围"), "越界提示：{}", e.message);
         }
-        // 边界上的坐标（0 与 out_w/out_h）按当前规则允许
+        // 左上角像素有效，右边和下边不包含在图像内
         assert!(ok(target(&state, &json!({"coordinate": [0, 0]}), "coordinate", "element")).is_some());
 
         // 没给 element 也没给 coordinate 时返回 Ok(None)，required_target 转为 BAD_REQUEST
@@ -1010,19 +1137,43 @@ mod tests {
     #[test]
     fn run_与_act_参数错误在动作前返回() {
         let mut state = State::default();
-        assert_eq!(err_of(run(&mut state, &json!({}))).code, code::BAD_REQUEST);
-        assert_eq!(err_of(run(&mut state, &json!({"action": "   "}))).code, code::BAD_REQUEST);
-        let e = err_of(act(&mut state, "not_a_real_action", &json!({})));
+        assert_eq!(err_of(run(&mut state, &json!({}), &|| false)).code, code::BAD_REQUEST);
+        assert_eq!(err_of(run(&mut state, &json!({"action": "   "}), &|| false)).code, code::BAD_REQUEST);
+        let e = err_of(act(&mut state, "not_a_real_action", &json!({}), &|| false));
         assert_eq!(e.code, code::BAD_REQUEST);
         assert!(e.message.contains("not_a_real_action"));
         assert!(state.shot.is_none() && state.elements.is_empty());
     }
 
     #[test]
+    fn 切换会话清除旧目标与截图() {
+        let mut state = State::default();
+        state.bind("a");
+        state.front_pid = Some(55);
+        state.shot = Some(real_shot().0);
+        state.bind("a");
+        assert!(state.shot.is_some());
+        // 模拟在本地预览开始前就取消，不向系统申请权限或截屏。
+        assert!(run(&mut state, &json!({"action":"screenshot"}), &|| true).is_err());
+        assert!(state.shot.is_some());
+        state.bind("b");
+        assert!(state.front_pid.is_none() && state.shot.is_none());
+    }
+
+    #[test]
+    fn 拒绝等同整屏的区域且不实际截屏() {
+        let state = State::default();
+        let d = display::main();
+        let region = Some([0., 0., d.bounds.w, d.bounds.h]);
+        assert_eq!(err_of(screenshot_area(&state, Some(1), region, false)).code, code::BLOCKED);
+        assert!(screenshot_area(&state, Some(1), region, true).is_ok());
+    }
+
+    #[test]
     fn take_screenshot_非法显示器与非法区域在截屏前拒绝() {
         let mut state = State::default();
         for idx in [Some(0), Some(999), Some(usize::MAX)] {
-            let e = err_of(take_screenshot(&mut state, idx, None));
+            let e = err_of(take_screenshot(&mut state, (idx, None, false)));
             assert_eq!(e.code, code::BAD_REQUEST);
         }
 
@@ -1036,7 +1187,7 @@ mod tests {
             [0.0, 0.0, 100.0, d.bounds.h + 1.0],
             [0.0, 0.0, f64::NAN, 100.0],
         ] {
-            let e = err_of(take_screenshot(&mut state, None, Some(region)));
+            let e = err_of(take_screenshot(&mut state, (None, Some(region), false)));
             assert_eq!(e.code, code::BAD_REQUEST);
         }
         assert!(state.shot.is_none(), "参数校验失败绝不应生成截图或修改 State.shot");
@@ -1059,6 +1210,7 @@ mod tests {
         assert!(err_of(zoom(&mut state, &json!({"region": [-1, 0, 50, 50]}))).message.contains("超出截图范围"));
         assert!(err_of(zoom(&mut state, &json!({"region": [0, 0, 1001, 50]}))).message.contains("超出截图范围"));
         assert!(err_of(zoom(&mut state, &json!({"region": [0, 0, 50, 801]}))).message.contains("超出截图范围"));
+        assert!(err_of(zoom(&mut state, &json!({"region":[0,0,1000,800]}))).message.contains("整屏"));
         assert_eq!(state.shot.as_ref().map(|s| (s.out_w, s.out_h)), Some((1000, 800)), "失败不改变原截图信息");
     }
 }

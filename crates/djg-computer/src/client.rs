@@ -493,7 +493,11 @@ impl ComputerHost {
         loop {
             match self.hello().await {
                 Ok(h) if h.protocol == PROTOCOL_VERSION && h.version == self.version => return Ok(h),
-                Ok(_) => {}
+                Ok(_) => {
+                    return Err(HostError::Protocol(
+                        ::djg_l10n::t!("辅助程序与主程序版本不匹配，请更新辅助程序后重试。").into(),
+                    ));
+                }
                 Err(HostError::NotRunning) => {}
                 Err(e) => return Err(e),
             }
@@ -540,7 +544,8 @@ impl ComputerHost {
     /// 截一张屏存到 `path`（设置页的「测试截屏」）。返回图片的宽、高，以及辅助程序对这张图的说明。
     pub async fn preview_screenshot(&self, path: &Path) -> Result<(u32, u32, String), HostError> {
         use base64::Engine;
-        let result = self.run(json!({ "action": "screenshot", "want_image": true })).await?;
+        let result =
+            self.run(json!({ "action": "screenshot", "want_image": true, "allow_full_screenshot":true })).await?;
         let image =
             result.image.ok_or_else(|| HostError::Protocol(::djg_l10n::t!("辅助程序没有返回截图").to_string()))?;
         let bytes = base64::engine::general_purpose::STANDARD
@@ -779,7 +784,7 @@ mod socket_edge_tests {
 
     fn valid_status_json() -> Value {
         json!({
-            "protocol": 1, "version": "1.0.0", "pid": 42, "screen_recording": true,
+            "protocol": PROTOCOL_VERSION, "version": "1.0.0", "pid": 42, "screen_recording": true,
             "accessibility": false, "os_version": "15.1", "displays": [{"id": 1, "width": 100, "height": 50, "scale": 2.0, "main": true}],
             "frontmost_app": "Finder"
         })

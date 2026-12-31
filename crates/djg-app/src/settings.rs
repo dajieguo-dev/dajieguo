@@ -172,6 +172,12 @@ struct TestShot {
     text: String,
 }
 
+impl Drop for TestShot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 pub struct SettingsView {
     model: Entity<Model>,
     tab: SettingsTab,
@@ -1735,6 +1741,7 @@ impl SettingsView {
                     let visible = this.tab == SettingsTab::Computer
                         && this.panel.seen.is_some_and(|t| t.elapsed() < Duration::from_secs(8));
                     if !visible {
+                        this.panel.test = None;
                         this.panel.polling = false;
                         return None;
                     }
@@ -1744,7 +1751,11 @@ impl SettingsView {
                     Some((this.computer_host(cx), active, restart, enabled, this.panel.busy, this.panel.op_gen))
                 });
                 let Ok(Some((host, active, restart, enabled, busy, poll_gen))) = step else { break };
-                was_active = active;
+                if !busy {
+                    was_active = active;
+                } else if !active {
+                    was_active = false;
+                }
                 if !busy {
                     let result = runtime
                         .spawn(async move {
@@ -1826,11 +1837,9 @@ impl SettingsView {
         cx.notify();
         let host = self.computer_host(cx);
         let dir = self.model.read(cx).core.paths.computer_dir();
-        let old = self.panel.test.take().map(|t| t.path);
+        self.panel.op_gen += 1;
+        self.panel.test = None;
         let handle = self.model.read(cx).core.harness.runtime().spawn(async move {
-            if let Some(old) = old {
-                let _ = std::fs::remove_file(old);
-            }
             // 每次换一个文件名：同一路径的图片界面会当成没变
             let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
             let path = dir.join(format!("preview-{stamp}.jpg"));
@@ -2036,7 +2045,7 @@ impl SettingsView {
                 card(cx)
                     .child(setting_row(
                         ::djg_l10n::t!("测试"),
-                        ::djg_l10n::t!("截一张屏，确认辅助程序和屏幕录制授权都正常"),
+                        ::djg_l10n::t!("本地预览整屏，检查录屏授权。不会将预览发给模型。"),
                         Button::new("computer-test")
                             .small()
                             .outline()
@@ -2056,7 +2065,7 @@ impl SettingsView {
                 card(cx)
                     .child(div().text_sm().font_semibold().child(::djg_l10n::t!("用起来是什么样")))
                     .child(note(::djg_l10n::t!("· 看得了图的模型会收到截图；其他模型改用界面的文字结构（在「模型服务」里点模型旁的眼睛图标标记它能不能看图）。"), cx))
-                    .child(note(::djg_l10n::t!("· 每一步操作都会出现在对话里，点开卡片能看到当时的截图。第一次使用前会先问你。"), cx))
+                    .child(note(::djg_l10n::t!("· 操作结果默认显示界面文字。请求截图时，除全自动模式外，每次都需批准。"), cx))
                     .child(note(::djg_l10n::t!("· 锁屏时不会操作；不会往密码框里输入，不会读取密码管理器，也不会替你退出登录或强制退出。"), cx))
                     .child(note(::djg_l10n::t!("· 规划模式和子任务里不能用。想彻底禁止，在「权限与沙箱」里添加拒绝规则 computer:use。"), cx))
                     .when(enabled && !both_granted && status.is_some(), |card| {

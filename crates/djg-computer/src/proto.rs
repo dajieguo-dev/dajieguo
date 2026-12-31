@@ -6,8 +6,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// 协议版本；不兼容的改动才加一。
-pub const PROTOCOL_VERSION: u32 = 1;
+/// v2 强制会话隔离和截图范围。v1 辅助程序会忽略这两个参数，不能继续复用。
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// 辅助进程的 App 包名与 Bundle ID（包名是文件名；系统弹窗里显示的名字走各语言的 InfoPlist.strings）。系统设置里的授权记录挂在它身上，所以名字和签名都要稳定。
 pub const HELPER_APP_NAME: &str = "大结果 Computer.app";
@@ -150,7 +150,7 @@ mod wire_edge_tests {
 
     #[test]
     fn 常量与路径名保持稳定且互不冲突() {
-        assert_eq!(PROTOCOL_VERSION, 1);
+        assert_eq!(PROTOCOL_VERSION, 2);
         assert_eq!(HELPER_APP_NAME, "大结果 Computer.app");
         assert!(HELPER_APP_NAME.ends_with(".app"));
         assert_eq!(HELPER_BUNDLE_ID, "com.xwzy.dajieguo.computer");

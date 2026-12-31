@@ -19,7 +19,7 @@ use crate::display::Rect;
 use crate::sys;
 
 /// 一个界面元素（持有系统对象的一份引用）。
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Ax(CFType);
 
 impl Ax {
@@ -27,10 +27,6 @@ impl Ax {
         // SAFETY: Create 规则：返回的是 +1 引用，先判空再交给 CFType 管理。
         let raw = unsafe { sys::AXUIElementCreateApplication(pid) };
         (!raw.is_null()).then(|| Ax(unsafe { CFType::wrap_under_create_rule(raw) }))
-    }
-
-    pub fn application(pid: i32) -> Ax {
-        Self::try_application(pid).expect("AXUIElementCreateApplication returned null")
     }
 
     fn raw(&self) -> sys::AXUIElementRef {
@@ -516,11 +512,11 @@ pub fn snapshot(app: &AppInfo, max_elements: usize, budget: Duration) -> Snapsho
     let start = Instant::now();
     let first = walk(app, &root, max_elements, budget);
     // 第一轮已经拿够元素或已经耗尽预算时不再休眠并重跑第二轮，避免超时翻倍。
-    if first.elements.len() >= 8 || start.elapsed() >= budget {
+    if first.elements.len() >= 8 || start.elapsed() + Duration::from_millis(600) >= budget {
         return first;
     }
     std::thread::sleep(Duration::from_millis(600));
-    let second = walk(app, &root, max_elements, budget);
+    let second = walk(app, &root, max_elements, budget.saturating_sub(start.elapsed()));
     if second.elements.len() > first.elements.len() { second } else { first }
 }
 
@@ -549,6 +545,8 @@ fn walk(app: &AppInfo, root: &Ax, max_elements: usize, budget: Duration) -> Snap
     let others: Vec<String> = windows
         .iter()
         .filter(|win| focused.as_ref().is_none_or(|f| f.0 != win.0))
+        .take(20)
+        .take_while(|_| Instant::now() < w.deadline)
         .map(|win| win.string("AXTitle").unwrap_or_default())
         .filter(|t| !t.is_empty())
         .collect();
@@ -559,8 +557,10 @@ fn walk(app: &AppInfo, root: &Ax, max_elements: usize, budget: Duration) -> Snap
             others.iter().map(|t| format!("\"{}\"", clip(t, 60))).collect::<Vec<_>>().join(", ")
         );
     }
-    if let Some(bar) = root.element("AXMenuBar") {
-        w.cut = false;
+    if !w.cut
+        && Instant::now() < w.deadline
+        && let Some(bar) = root.element("AXMenuBar")
+    {
         let _ = writeln!(w.out, "Menu bar (use the `menu` action for menu commands):");
         w.visit(&bar, 0, 1, "", "");
     }
@@ -628,11 +628,11 @@ pub fn short(el: &Ax) -> String {
     if label.is_empty() { name } else { format!("{name} \"{}\"", clip(&label, 60)) }
 }
 
-/// 焦点所在的是不是密码输入框。
-pub fn focused_is_secure(app: &AppInfo) -> bool {
-    let root = Ax::application(app.pid);
+/// 返回实际键盘焦点，无法确认时由调用方停止输入。
+pub fn focused(app: &AppInfo) -> Option<Ax> {
+    let root = Ax::try_application(app.pid)?;
     root.set_timeout(1.0);
-    root.element("AXFocusedUIElement").is_some_and(|f| f.subrole() == "AXSecureTextField")
+    root.element("AXFocusedUIElement")
 }
 
 #[cfg(test)]

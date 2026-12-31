@@ -192,7 +192,7 @@ fn handle(mut stream: UnixStream, state: &Mutex<State>, dir: &Path, team: Option
     }
 
     let shutdown = req.method == method::SHUTDOWN;
-    let resp = dispatch(state, &req);
+    let resp = dispatch_inner(state, &req, &|| disconnected(&stream));
     let result = reply(&mut stream, &resp);
     if shutdown {
         SHUTTING_DOWN.store(true, Ordering::SeqCst);
@@ -205,7 +205,28 @@ fn handle(mut stream: UnixStream, state: &Mutex<State>, dir: &Path, team: Option
     result
 }
 
+/// 客户端取消等待会关闭连接；排队期间、长等待和输入序列中都要检查。
+fn disconnected(stream: &UnixStream) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut byte = 0u8;
+    // SAFETY: 描述符由 stream 保活；只窥视一个字节，既不阻塞也不消费数据。
+    let n = unsafe {
+        libc::recv(stream.as_raw_fd(), std::ptr::from_mut(&mut byte).cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT)
+    };
+    n == 0
+        || (n < 0
+            && !matches!(
+                std::io::Error::last_os_error().kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+            ))
+}
+
+#[cfg(test)]
 fn dispatch(state: &Mutex<State>, req: &Request) -> Response {
+    dispatch_inner(state, req, &|| false)
+}
+
+fn dispatch_inner(state: &Mutex<State>, req: &Request, cancelled: &dyn Fn() -> bool) -> Response {
     let id = req.id;
     match req.method.as_str() {
         method::HELLO => Response::success(
@@ -239,7 +260,8 @@ fn dispatch(state: &Mutex<State>, req: &Request) -> Response {
             }
             Response::success(id, json!(status()))
         }
-        method::RUN => match actions::run(&mut state.lock().unwrap_or_else(|e| e.into_inner()), &req.params) {
+        method::RUN => match actions::run(&mut state.lock().unwrap_or_else(|e| e.into_inner()), &req.params, cancelled)
+        {
             Ok(result) => Response::success(id, json!(result)),
             Err(e) => Response::failure(id, e.code, e.message),
         },
@@ -296,6 +318,14 @@ mod tests {
         let mut line = String::new();
         let n = BufReader::new(&mut client).read_line(&mut line).unwrap();
         if n == 0 { None } else { Some(serde_json::from_str(line.trim()).unwrap()) }
+    }
+
+    #[test]
+    fn 调用方取消后连接可检测() {
+        let (client, server) = UnixStream::pair().unwrap();
+        assert!(!disconnected(&server));
+        drop(client);
+        assert!(disconnected(&server));
     }
 
     #[test]

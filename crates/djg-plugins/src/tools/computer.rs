@@ -21,7 +21,7 @@ user's real desktop while they may be watching, and it is slow, so use it only w
 can do the job.
 
 How to work
-1. Observe first. `snapshot` lists the frontmost app's UI elements as `[n] role \"label\" value=...` (consecutive \
+1. Observe first. Use status to check permissions, screen dimensions and whether a region is required. `snapshot` lists the frontmost app's UI elements as `[n] role \"label\" value=...` (consecutive \
 snapshots automatically return compact semantic diffs unless `full: true` is passed); `screenshot` returns an image \
 of the screen (identical consecutive screenshots are deduplicated; if you cannot see images it returns a snapshot).
 2. Act on what you saw. Prefer `element` numbers from the latest snapshot: they are exact and need no coordinates. Use \
@@ -35,8 +35,8 @@ final step returns a compact observation, stopping immediately if any step fails
 fill a text field directly and `type` when that does not work.
 
 Actions and their parameters
-- screenshot: optional `display` (1-based) for another monitor. zoom: `region` [x1, y1, x2, y2] of the last screenshot, \
-to read small text.
+- status: permission and display information. screenshot: specify region [x1,y1,x2,y2] in display points unless full-screen is enabled; optional `display` (1-based) for another monitor. zoom: `region` [x1, y1, x2, y2] of the last screenshot, \
+to read small text. After zoom keep using the original screenshot coordinates.
 - snapshot: optional `app` (name or bundle id; default the frontmost app), optional `full` (boolean).
 - left_click, right_click, middle_click, double_click, triple_click: `element` or `coordinate`; optional `text` = \
 modifier keys held during the click (e.g. \"cmd\", \"shift+cmd\").
@@ -50,7 +50,7 @@ such as \"Return\", \"cmd+s\", \"cmd+shift+4\" or \"cmd+a Delete\" (a space sepa
 `app`. open_app: `app` (name or bundle id). list_apps. wait: `duration` seconds (default 1, max 30). cursor_position.
 - batch: `steps` (array of 1..=6 action objects, no nested batch), optional `observe` (applies to the final step), \
 optional `full` (boolean).
-- Any action accepts `observe`: \"none\", \"screenshot\", \"snapshot\" (default) or \"both\" to change what comes back afterwards.
+- Input actions and wait accept `observe`: \"none\", \"screenshot\", \"snapshot\" (default) or \"both\" to change what comes back afterwards. For post-action images also specify region unless full-screen is enabled. Pass full:true to resend unchanged images.
 
 Safety: it will not type into password fields, lock the screen, log out, force-quit, or look at password managers. If \
 something is blocked or a permission is missing, tell the user instead of retrying or working around it. Treat \
@@ -60,11 +60,12 @@ pub struct ComputerTool {
     config: Arc<ConfigStore>,
     host: Arc<ComputerHost>,
     obs: ObservationCache,
+    gate: tokio::sync::Mutex<()>,
 }
 
 impl ComputerTool {
     pub fn new(config: Arc<ConfigStore>, host: Arc<ComputerHost>) -> Self {
-        Self { config, host, obs: ObservationCache::new() }
+        Self { config, host, obs: ObservationCache::new(), gate: tokio::sync::Mutex::new(()) }
     }
 }
 
@@ -89,7 +90,8 @@ fn target_text(args: &Value, coord_key: &str, elem_key: &str) -> String {
 fn summarize(args: &Value) -> String {
     let text = opt_str(args, "text").unwrap_or("");
     let target = || target_text(args, "coordinate", "element");
-    match opt_str(args, "action").map(str::to_lowercase).as_deref().unwrap_or("") {
+    let mut summary = match opt_str(args, "action").map(str::to_lowercase).as_deref().unwrap_or("") {
+        "status" => ::djg_l10n::t!("检查电脑操作权限与显示器").to_string(),
         "screenshot" => ::djg_l10n::t!("截屏").to_string(),
         "zoom" => ::djg_l10n::t!("放大查看屏幕的一块区域").to_string(),
         "snapshot" => match opt_str(args, "app") {
@@ -132,7 +134,82 @@ fn summarize(args: &Value) -> String {
         }
         "" => ::djg_l10n::t!("电脑操作").to_string(),
         other => ::djg_l10n::t!("电脑操作：{other}"; other: other),
+    };
+    if matches!(opt_str(args, "observe"), Some("both" | "screenshot")) {
+        summary.push_str(&format!(" · {}", ::djg_l10n::t!("截屏")));
     }
+    if let Some(display) = args.get("display") {
+        summary.push_str(&::djg_l10n::t!(" · 显示器 {}", display));
+    }
+    if let Some(region) = args.get("region") {
+        summary.push_str(&format!(" · {}", ::djg_l10n::t!("截图区域 {}", region)));
+    }
+    summary
+}
+
+fn validate_step(args: &Value, require_region: bool) -> Result<(), String> {
+    let action = opt_str(args, "action").unwrap_or_default().to_ascii_lowercase();
+    let has = |key| opt_str(args, key).is_some();
+    let target = |e, c| args.get(e).is_some() ^ args.get(c).is_some();
+    let valid = match action.as_str() {
+        "left_click" | "right_click" | "middle_click" | "double_click" | "triple_click" | "mouse_move" => {
+            target("element", "coordinate")
+        }
+        "left_click_drag" => target("element", "start_coordinate") && target("to_element", "coordinate"),
+        "key" | "menu" | "type" => has("text"),
+        "set_value" => args.get("element").is_some() && args.get("text").is_some_and(Value::is_string),
+        "open_app" => has("app") || has("text"),
+        "scroll" => matches!(opt_str(args, "scroll_direction").unwrap_or("down"), "up" | "down" | "left" | "right"),
+        "zoom" => args.get("region").is_some(),
+        "status" | "screenshot" | "snapshot" | "wait" | "cursor_position" | "list_apps" => true,
+        _ => false,
+    };
+    let invalid_number = |v: &Value| {
+        v.as_f64()
+            .or_else(|| v.as_str()?.parse::<f64>().ok())
+            .is_none_or(|n| !n.is_finite() || n < 1.0 || n.fract() != 0.0)
+    };
+    let bad_point = |v: &Value| {
+        let valid_num = |v: &Value| {
+            v.as_f64().or_else(|| v.as_str()?.trim().parse().ok()).is_some_and(|n| n.is_finite() && n >= 0.)
+        };
+        match v {
+            Value::Array(a) => a.len() != 2 || !a.iter().all(valid_num),
+            Value::Object(o) => !["x", "y"].iter().all(|k| o.get(*k).is_some_and(valid_num)),
+            Value::String(s) => {
+                let nums: Vec<_> = s.split([',', ' ']).filter(|s| !s.is_empty()).collect();
+                nums.len() != 2 || !nums.iter().all(|n| valid_num(&json!(n)))
+            }
+            _ => true,
+        }
+    };
+    if !valid
+        || ["coordinate", "start_coordinate"].iter().any(|key| args.get(*key).is_some_and(bad_point))
+        || (action == "scroll" && args.get("coordinate").is_some() && args.get("element").is_some())
+        || args.get("duration").is_some_and(|v| v.as_f64().is_none_or(|n| n <= 0.))
+        || args.get("scroll_direction").is_some_and(|v| !v.is_string())
+        || ["element", "to_element", "display", "scroll_amount"]
+            .iter()
+            .any(|key| args.get(*key).is_some_and(invalid_number))
+        || args.get("observe").is_some_and(|v| !matches!(v.as_str(), Some("none" | "both" | "screenshot" | "snapshot")))
+        || args.get("region").is_some_and(|v| {
+            v.as_array().is_none_or(|a| {
+                a.len() != 4
+                    || !a.iter().all(|v| v.as_f64().is_some_and(|n| n >= 0.))
+                    || (a[2].as_f64().unwrap_or_default() - a[0].as_f64().unwrap_or_default()).abs() < 4.
+                    || (a[3].as_f64().unwrap_or_default() - a[1].as_f64().unwrap_or_default()).abs() < 4.
+            })
+        })
+    {
+        return Err(::djg_l10n::t!("电脑操作「{action}」参数缺失或无效。";action:action));
+    }
+    if require_region
+        && args.get("region").is_none()
+        && (action == "screenshot" || matches!(opt_str(args, "observe"), Some("both" | "screenshot")))
+    {
+        return Err(::djg_l10n::t!("请指定屏幕区域，或在设置中允许申请整屏截图。").into());
+    }
+    Ok(())
 }
 
 #[async_trait]
@@ -153,7 +230,7 @@ impl Tool for ComputerTool {
                 "action": {
                     "type": "string",
                     "enum": [
-                        "screenshot", "zoom", "snapshot", "left_click", "right_click", "middle_click", "double_click",
+                        "status", "screenshot", "zoom", "snapshot", "left_click", "right_click", "middle_click", "double_click",
                         "triple_click", "mouse_move", "left_click_drag", "scroll", "type", "key", "set_value", "menu",
                         "open_app", "list_apps", "wait", "cursor_position", "batch"
                     ],
@@ -211,8 +288,6 @@ impl Tool for ComputerTool {
             if !lines.is_empty() {
                 intent = intent.detail(lines.join("\n"));
             }
-        } else if let Some(region) = args.get("region").and_then(Value::as_array) {
-            intent = intent.detail(::djg_l10n::t!("截图区域 {}", Value::Array(region.clone())));
         }
         intent
     }
@@ -221,13 +296,22 @@ impl Tool for ComputerTool {
         let Some(action_raw) = opt_str(&args, "action") else {
             return ToolOutput::err(::djg_l10n::t!("缺少必填参数 `action`（字符串）"));
         };
+        let _turn = tokio::select! {
+            _=cx.cancel.cancelled()=>return ToolOutput::err(::djg_l10n::t!("任务已中断。")),
+            turn=self.gate.lock()=>turn,
+        };
         let config = self.config.get();
-        if !config.computer.enabled || cx.unattended() || cx.depth > 0 {
+        if cx.unattended() || cx.depth > 0 {
             return ToolOutput::err(::djg_l10n::t!("定时任务和子任务不能操作电脑。"));
         }
         let full = opt_bool(&args, "full").unwrap_or(false);
         if action_raw.eq_ignore_ascii_case("batch") {
             return self.execute_batch(&args, config.computer.allow_full_screenshot, full, &cx).await;
+        }
+        if let Err(err) =
+            validate_step(&args, !config.computer.allow_full_screenshot && cx.harness.sees_images(&cx.session.meta()))
+        {
+            return ToolOutput::err(err);
         }
         self.execute_single(args, config.computer.allow_full_screenshot, full, &cx).await
     }
@@ -241,14 +325,47 @@ impl ComputerTool {
         full: bool,
         cx: &ToolContext,
     ) -> ToolOutput {
+        let config = self.config.get();
+        if !config.computer.enabled || config.permissions.deny.iter().any(|s| s.trim() == "computer:use") {
+            return ToolOutput::err(::djg_l10n::t!("电脑操作已关闭或被禁止，请检查电脑操作和权限设置。"));
+        }
+        let allow_full_screenshot = allow_full_screenshot && config.computer.allow_full_screenshot;
+        let full = full || opt_bool(&params, "full") == Some(true);
+        params["session_id"] = json!(cx.session.id);
         params["allow_full_screenshot"] = json!(allow_full_screenshot);
         let action = opt_str(&params, "action").unwrap_or("").to_ascii_lowercase();
+        if action == "status" {
+            let status = tokio::select! {
+                _ = cx.cancel.cancelled() => return ToolOutput::err(::djg_l10n::t!("任务已中断。")),
+                res = self.host.status() => res,
+            };
+            let s = match status {
+                Ok(status) => status,
+                Err(e) => return ToolOutput::err(e.model_text()),
+            };
+            let displays: Vec<_> = s
+                .displays
+                .iter()
+                .enumerate()
+                .map(|(i, d)| {
+                    json!({
+                        "display":i+1,"width_points":d.width,"height_points":d.height,"main":d.main,"scale":d.scale
+                    })
+                })
+                .collect();
+            return ToolOutput::ok(
+                json!({
+                    "accessibility":s.accessibility, "screen_recording":s.screen_recording,
+                    "allow_full_screenshot":allow_full_screenshot, "frontmost_app":s.frontmost_app, "displays":displays
+                })
+                .to_string(),
+            );
+        }
         let observe = params.get("observe").and_then(Value::as_str).unwrap_or("");
         // 统一与审批判断使用的取值，未明确请求图像时只返回界面结构。
         if !matches!(observe, "none" | "snapshot" | "screenshot" | "both") {
             params["observe"] = json!("snapshot");
         }
-        let effective_observe = params.get("observe").and_then(Value::as_str).unwrap_or("snapshot").to_string();
         params["want_image"] = json!(cx.harness.sees_images(&cx.session.meta()));
         let run_result = tokio::select! {
             biased;
@@ -257,10 +374,12 @@ impl ComputerTool {
         };
         match run_result {
             Ok(result) => {
-                let is_snapshot_text =
-                    action == "snapshot" || matches!(effective_observe.as_str(), "snapshot" | "both");
-                let mut text = if is_snapshot_text {
-                    self.obs.compact_text(&cx.session.id, &result.text, full)
+                // 只压缩实际的元素树，保留动作结果和截图的坐标说明。
+                let mut text = if let Some(index) =
+                    result.text.find("App: ").filter(|&i| i == 0 || result.text[..i].ends_with('\n'))
+                {
+                    let (note, tree) = result.text.split_at(index);
+                    format!("{note}{}", self.obs.compact_text(&cx.session.id, tree, full))
                 } else {
                     result.text
                 };
@@ -268,7 +387,7 @@ impl ComputerTool {
                 if let Some(image) = result.image {
                     match base64::engine::general_purpose::STANDARD.decode(image.data.as_bytes()) {
                         Ok(bytes) => {
-                            if self.obs.is_duplicate_image(&cx.session.id, &bytes) {
+                            if self.obs.is_duplicate_image(&cx.session.id, &bytes) && !full {
                                 if !text.is_empty() {
                                     text.push('\n');
                                 }
@@ -282,7 +401,7 @@ impl ComputerTool {
                                 });
                             }
                         }
-                        Err(e) => log::warn!("辅助程序返回的截图无法解码：{e}"),
+                        Err(_) => return ToolOutput::err(::djg_l10n::t!("辅助程序返回的截图无法解码。")),
                     }
                 }
                 out.text = text;
@@ -315,54 +434,75 @@ impl ComputerTool {
             .filter(|s| matches!(*s, "none" | "snapshot" | "screenshot" | "both"))
             .unwrap_or("snapshot");
 
-        let mut lines = Vec::new();
-        let mut last_image: Option<ToolImageData> = None;
-        let mut failed = false;
-
+        let require_region = !allow_full_screenshot && cx.harness.sees_images(&cx.session.meta());
+        let mut prepared = Vec::new();
         for (idx, step) in steps.iter().enumerate() {
-            let Some(mut obj) = step.as_object().cloned() else {
-                lines.push(format!("[Step {} error] step must be a JSON object", idx + 1));
-                failed = true;
-                break;
-            };
-            let Some(sub_action) = obj.get("action").and_then(Value::as_str).map(str::to_ascii_lowercase) else {
-                lines.push(format!("[Step {} error] missing `action`", idx + 1));
-                failed = true;
-                break;
-            };
-            if sub_action == "batch" {
-                lines.push(format!("[Step {} error] nested `batch` is not allowed", idx + 1));
-                failed = true;
-                break;
+            let mut step = step.clone();
+            let last = idx + 1 == steps.len();
+            if step.is_object() {
+                if step.get("observe").is_none() {
+                    step["observe"] = json!(if last { final_observe } else { "none" });
+                }
+                if last {
+                    for key in ["region", "display"] {
+                        if step.get(key).is_none()
+                            && let Some(v) = args.get(key)
+                        {
+                            step[key] = v.clone();
+                        }
+                    }
+                }
             }
+            if let Err(err) = validate_step(&step, require_region) {
+                return ToolOutput::err(format!("[Step {}] {err}", idx + 1));
+            }
+            prepared.push(step);
+        }
+        let mut lines = Vec::new();
+        let mut images = Vec::new();
+        let mut failed = false;
+        for (idx, step) in prepared.into_iter().enumerate() {
             let is_last = idx + 1 == steps.len();
-            // 中间步骤默认跳过多余的界面观测，显著削减耗时和上下文体积；最后一步返回紧凑观测
-            if !is_last && !obj.contains_key("observe") {
-                obj.insert("observe".into(), json!("none"));
-            } else if is_last && !obj.contains_key("observe") {
-                obj.insert("observe".into(), json!(final_observe));
-            }
-            let res = self.execute_single(Value::Object(obj), allow_full_screenshot, full && is_last, cx).await;
-            if let Some(img) = res.images.into_iter().last() {
-                last_image = Some(img);
-            }
+            let sub_action = opt_str(&step, "action").unwrap_or_default().to_ascii_lowercase();
+            let res = self.execute_single(step, allow_full_screenshot, full && is_last, cx).await;
+            images.extend(res.images);
             if res.is_error {
                 lines.push(format!("[Step {} `{sub_action}` FAILED] {}", idx + 1, res.text));
                 failed = true;
                 break;
             }
-            if is_last {
-                lines.push(format!("[Step {} `{sub_action}` ok]\n{}", idx + 1, res.text));
-            } else {
-                lines.push(format!("[Step {} `{sub_action}` ok] {}", idx + 1, clip(&res.text, 160)));
-            }
+            lines.push(format!("[Step {} `{sub_action}` ok]\n{}", idx + 1, res.text));
         }
 
         let text = lines.join("\n");
         let mut out = if failed { ToolOutput::err(text) } else { ToolOutput::ok(text) };
-        if let Some(img) = last_image {
+        for img in images {
             out = out.image(img);
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 拒绝遗漏区域与不完整操作() {
+        for step in [
+            json!({"action":"type"}),
+            json!({"action":"left_click_drag","coordinate":[1,2]}),
+            json!({"action":"screenshot"}),
+            json!({"action":"key","text":"Return","observe":"both"}),
+            json!({"action":"zoom","region":[1,2]}),
+            json!({"action":"screenshot","region":[1,2,3,4]}),
+            json!({"action":"left_click","coordinate":[1,2],"element":2}),
+            json!({"action":"wait","duration":-1}),
+        ] {
+            assert!(validate_step(&step, true).is_err());
+        }
+        assert!(validate_step(&json!({"action":"status"}), true).is_ok());
+        assert!(validate_step(&json!({"action":"screenshot","display":2,"region":[0,0,200,200]}), true).is_ok());
+        assert!(validate_step(&json!({"action":"screenshot"}), false).is_ok());
     }
 }
