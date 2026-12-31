@@ -1,5 +1,11 @@
 # Changes · 更新记录
 
+## 0.25.1
+
+- Includes all 0.25.0 changes (model-agnostic presets with no default provider/model, Harness Monitor, portable `djg-protocol`, configurable main-loop strategies). 包含 0.25.0 全部内容（模型无关预设、无默认服务商或模型、Harness Monitor、可移植 `djg-protocol`、可配置主循环策略）。
+- Make cancelled `complete_request` calls return `Cancelled` before issuing a model request by checking cancellation upfront and using biased `select!`. 修复已取消请求与模型流随机竞争偶发不返回 `Cancelled` 的问题，前置取消时不再发出模型请求。
+- Fix `/usr/bin` trusted-directory detection on Windows Git Bash and cross-platform locale/path test assertions. 修复 Windows Git Bash 下 `/usr/bin` 可信目录误判及多平台语言/路径测试断言。
+
 ## 0.25.0
 
 - Be a model-agnostic framework with no default provider or model: presets only describe protocol, base URL, key env and compatibility flags (no hardcoded model lists), Add Provider opens on a blank custom OpenAI-compatible form, and model lists are fetched uniformly after adding or importing. 成为模型无关的通用框架：不预置默认服务商或模型，预设不再硬编码模型列表，添加服务商默认打开自定义空白表单，模型列表在添加或导入后统一拉取。
