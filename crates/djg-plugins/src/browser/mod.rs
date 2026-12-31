@@ -101,7 +101,7 @@ impl BrowserHost {
 /// 或明确 `error` 字段，统一判为失败并返回可读错误信息，避免外层误包装成成功继续执行后续批处理。
 pub fn check_action_payload(action: &str, raw: &str) -> Result<(), String> {
     let structured =
-        matches!(action, "click" | "type" | "select" | "scroll" | "press_key" | "console_logs" | "snapshot");
+        matches!(action, "hover" | "click" | "type" | "select" | "scroll" | "press_key" | "console_logs" | "snapshot");
     if !structured {
         return Ok(());
     }
@@ -194,6 +194,34 @@ pub fn normalize_url(raw: &str) -> Result<String, String> {
     Ok(normalized)
 }
 
+/// 标签状态和错误信息不应把登录回调中的授权码、令牌等直接回传。
+pub fn display_url(raw: &str) -> String {
+    let Ok(mut url) = reqwest::Url::parse(raw) else { return String::new() };
+    if url.scheme() != "http" && url.scheme() != "https" {
+        return format!("{}:", url.scheme());
+    }
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    let pairs: Vec<_> = url.query_pairs().into_owned().collect();
+    if !pairs.is_empty() {
+        let mut out = url.query_pairs_mut();
+        out.clear();
+        for (name, value) in &pairs {
+            let key = name.to_ascii_lowercase();
+            let sensitive =
+                ["token", "secret", "signature", "password", "api_key", "apikey", "api-key", "session", "credential"]
+                    .iter()
+                    .any(|s| key.contains(s))
+                    || matches!(key.as_str(), "code" | "auth" | "key");
+            out.append_pair(name, if sensitive { "REDACTED" } else { value });
+        }
+    }
+    if url.fragment().is_some_and(|f| f.contains('=')) {
+        url.set_fragment(None);
+    }
+    url.into()
+}
+
 /// 规则检查与实际加载使用同一个网址解析器，包括页面跳转和新窗口。
 pub fn denied_host(raw: &str, deny: &[String]) -> Option<String> {
     let normalized = normalize_url(raw).ok()?;
@@ -204,6 +232,14 @@ pub fn denied_host(raw: &str, deny: &[String]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::normalize_url;
+
+    #[test]
+    fn 标签与错误信息隐藏敏感地址参数() {
+        let raw = "https://example.test/cb?access_token=TEST1&code=TEST2&page=2#auth=TEST3";
+        let out = super::display_url(raw);
+        assert!(!out.contains("TEST") && out.contains("page=2"));
+        assert_eq!(super::display_url("data:text/plain,test"), "data:");
+    }
 
     #[test]
     fn 识别嵌套结果并拒绝空结果和异常响应() {

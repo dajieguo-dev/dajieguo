@@ -750,7 +750,11 @@ impl Harness {
         let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel();
         let this = self.clone();
         self.spawn(async move {
+            if matches!(cancel_rx.try_recv(), Ok(())) {
+                return;
+            }
             let started = tokio::select! {
+                biased;
                 _ = &mut cancel_rx => return,
                 res = this.stream_side_question(
                     &model,
@@ -771,6 +775,7 @@ impl Harness {
             };
             loop {
                 let next = tokio::select! {
+                    biased;
                     _ = &mut cancel_rx => break,
                     item = stream.next() => item,
                 };

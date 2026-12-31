@@ -15,6 +15,10 @@ pub const INIT_SCRIPT: &str = r##"(function() {
     window.addEventListener('popstate', changed);
     window.addEventListener('hashchange', changed);
   }
+  function scrub(s) {
+    return String(s).replace(/((?:[?&#]|^)(?:[\w-]*(?:token|secret|signature|password|api[_-]?key)|code|session|auth)=)[^&#\s]*/gi, '$1[redacted]')
+      .replace(/\b(bearer\s+)[^\s"',]+/gi, '$1[redacted]');
+  }
   var MAX_LOGS = 100;
   var logs = [];
   function pushLog(level, args) {
@@ -27,7 +31,7 @@ pub const INIT_SCRIPT: &str = r##"(function() {
           try { parts.push(JSON.stringify(a)); } catch (_) { parts.push(String(a)); }
         }
       }
-      var msg = parts.join(' ').slice(0, 1000);
+      var msg = scrub(parts.join(' ')).slice(0, 1000);
       logs.push({ ts: Date.now(), level: level, message: msg });
       if (logs.length > MAX_LOGS) logs.shift();
     } catch (_) {}
@@ -48,9 +52,10 @@ pub const INIT_SCRIPT: &str = r##"(function() {
   const prefix = 'e' + Math.random().toString(36).slice(2, 8) + '-';
   const ids = new WeakMap();
   let serial = 0, refs = new Map();
-  const controls = 'a[href],button,input,textarea,select,summary,[tabindex],[contenteditable]:not([contenteditable=false]),[role]';
+  const controls = 'a[href],iframe,button,input,textarea,select,summary,[tabindex],[contenteditable]:not([contenteditable=false]),[role]';
   function clean(s, n = 100) { return String(s || '').replace(/\s+/g, ' ').trim().slice(0, n); }
   function label(el) {
+    if (password(el)) return 'Sensitive field';
     const labelled = (el.getAttribute('aria-labelledby') || '').split(/\s+/)
       .map(id => id && el.getRootNode().getElementById(id)?.textContent).join(' ').trim();
     return clean(el.getAttribute('aria-label') || labelled || el.labels?.[0]?.innerText ||
@@ -62,6 +67,7 @@ pub const INIT_SCRIPT: &str = r##"(function() {
     const rect = el.getBoundingClientRect();
     if (!rect.width || !rect.height) return false;
     for (let node = el; node; node = node.parentElement || node.getRootNode().host || node.ownerDocument.defaultView.frameElement) {
+      if (node.matches('[hidden],[inert]')) return false;
       const style = node.ownerDocument.defaultView.getComputedStyle(node);
       if (style.visibility === 'hidden' || style.display === 'none' || style.opacity === '0') return false;
     }
@@ -76,21 +82,51 @@ pub const INIT_SCRIPT: &str = r##"(function() {
     }
     return out;
   }
-  function query(selector) {
+  function* matches(selector) {
     for (const root of roots()) {
-      for (const el of root.querySelectorAll(selector)) if (visible(el)) return el;
+      for (const el of root.querySelectorAll(selector)) if (visible(el)) yield el;
+    }
+  }
+  function identity(el) {
+    const row = el.closest('tr,li,[role=row],[role=listitem],[data-id]');
+    return JSON.stringify([el.localName,el.id,el.name,el.type,el.href,el.form?.action,
+      el.isContentEditable ? '' : label(el), row?.getAttribute('data-id'), clean(row?.innerText,200)]);
+  }
+  function assertTarget(el, before) {
+    if (!visible(el) || disabled(el) || identity(el) !== before)
+      throw Error('Element changed or is disabled. Refresh snapshot.');
+    const r = el.getBoundingClientRect(), win = el.ownerDocument.defaultView;
+    let x = (Math.max(0,r.left)+Math.min(win.innerWidth,r.right))/2;
+    let y = (Math.max(0,r.top)+Math.min(win.innerHeight,r.bottom))/2;
+    for (let node = el; node;) {
+      const root = node.getRootNode();
+      if (root.elementFromPoint) {
+        const hit = root.elementFromPoint(x,y);
+        if (!hit || !node.contains(hit)) throw Error('Element is covered or outside the viewport.');
+      }
+      if (root.host) { node = root.host; continue; }
+      node = root.defaultView.frameElement;
+      if (node) {
+        const box = node.getBoundingClientRect();
+        x = box.left+(node.clientLeft+x)*box.width/node.offsetWidth;
+        y = box.top+(node.clientTop+y)*box.height/node.offsetHeight;
+      }
     }
   }
   function target(t, scroll = true) {
-    const el = t.ref ? refs.get(t.ref) : query(t.selector);
+    let el;
+    if (t.ref) el = refs.get(t.ref)?.el;
+    else {
+      const choices = matches(t.selector);
+      el = choices.next().value;
+      if (!choices.next().done) throw Error('Multiple visible matches. Use a snapshot ref or a more specific selector.');
+    }
     if (!visible(el)) throw Error('Element missing, hidden or stale. Refresh snapshot: ' + (t.ref || t.selector));
-    if (disabled(el)) throw Error('Element is disabled');
+    const before = t.ref ? refs.get(t.ref).identity : identity(el);
+    if (disabled(el) || before !== identity(el)) throw Error('Element disabled or changed. Refresh snapshot.');
     if (scroll) {
       el.scrollIntoView({block:'center',inline:'center',behavior:'instant'});
-      const r = el.getBoundingClientRect();
-      const root = el.getRootNode();
-      const hit = root.elementFromPoint?.(r.left+r.width/2, r.top+r.height/2);
-      if (hit && !el.contains(hit)) throw Error('Element is covered by ' + hit.localName);
+      assertTarget(el, before);
     }
     return el;
   }
@@ -102,10 +138,10 @@ pub const INIT_SCRIPT: &str = r##"(function() {
       el = child;
     }
   }
-  function password(el) { return el.type === 'password' || /password/i.test(el.autocomplete || ''); }
+  function password(el) { return el.type === 'password' || /password|one-time-code|cc-(number|csc|exp)/i.test(el.autocomplete || ''); }
   function checkField(el) {
     if (password(el))
-      throw Error('Password field. Ask the user to enter credentials.');
+      throw Error('Sensitive field. Hand control to the user.');
     if (disabled(el) || el.readOnly || el.getAttribute('aria-readonly') === 'true') throw Error('Field is read-only');
   }
   function changed(el) {
@@ -116,22 +152,24 @@ pub const INIT_SCRIPT: &str = r##"(function() {
     const textStart = Math.floor(offset / 250) * 4000;
     let count = 0;
     for (const root of roots()) {
-      const text = root.body?.innerText || (root.host && root.textContent);
+      const text = root.body?.innerText ?? root.host?.innerText;
       if (text) texts.push(clean(text, textStart + 4001));
       for (const el of root.querySelectorAll(controls)) {
         if (!visible(el) || el.matches('[role="presentation"],[role="none"]')) continue;
         if (count++ < offset || items.length >= 250) continue;
-        if (!ids.has(el)) ids.set(el, prefix + (++serial));
-        const ref = ids.get(el);
-        next.set(ref, el);
+        const fingerprint = identity(el);
+        if (ids.get(el)?.identity !== fingerprint) ids.set(el, {ref:prefix + (++serial), identity:fingerprint});
+        const ref = ids.get(el).ref;
+        next.set(ref, {el,identity:fingerprint});
         let role = el.getAttribute('role') || el.localName;
         if (el.localName === 'input') role = 'input[' + el.type + ']';
         let line = '[' + ref + '] ' + role + ' "' + label(el) + '"';
+        if (el.localName === 'iframe') line += el.contentDocument ? ' (same-origin)' : ' (cross-origin, manual control)';
         if (password(el)) line += ' value=<redacted>';
         else if (el.matches('input[type=checkbox],input[type=radio]')) line += ' checked=' + el.checked;
         else if (el.matches('input,textarea,select') && el.value) line += ' value="' + clean(el.value) + '"';
-        if (el.options && el.localName === 'select') line += ' options=' + JSON.stringify(Array.from(el.options).slice(0,25).map(o => [clean(o.label,40),clean(o.value,40)]));
-        if (el.localName === 'a') line += ' href="' + clean(el.getAttribute('href'),150) + '"';
+        if (!password(el) && el.options && el.localName === 'select') line += ' options=' + JSON.stringify(Array.from(el.options).slice(0,25).map(o => [clean(o.label,40),clean(o.value,40)]));
+        if (el.localName === 'a') line += ' href="' + clean(scrub(el.getAttribute('href')),150) + '"';
         for (const name of ['expanded','checked','selected','pressed','invalid','required']) {
           if (el.hasAttribute('aria-'+name)) line += ' '+name+'='+el.getAttribute('aria-'+name);
         }
@@ -143,9 +181,9 @@ pub const INIT_SCRIPT: &str = r##"(function() {
     }
     refs = next;
     const text = texts.join(' ');
-    return {url:location.href,title:document.title, elements:items, element_count:count, offset,
+    return {url:scrub(location.href),title:scrub(document.title), elements:items, element_count:count, offset,
       next_offset: count > offset+250 || text.length > textStart+4000 ? offset+250 : null,
-      text:text.slice(textStart,textStart+4000), scroll:[window.scrollX,window.scrollY]};
+      text:scrub(text.slice(textStart,textStart+4000)), scroll:[window.scrollX,window.scrollY]};
   };
   window.__djg_action = function(a) {
     try {
@@ -156,10 +194,18 @@ pub const INIT_SCRIPT: &str = r##"(function() {
         return {ok:true, logs:out};
       }
       if (a.action === 'wait_for') {
-        const el = a.selector ? query(a.selector) : null;
-        const matched = a.selector ? !!el && (!a.text || (el.innerText ?? el.textContent ?? '').includes(a.text))
-          : roots().some(r => (r.body?.innerText ?? r.host?.innerText ?? '').includes(a.text));
-        return {ok:true, matched};
+        const enabled = a.state === 'enabled';
+        let found = false;
+        if (a.selector) {
+          for (const el of matches(a.selector)) {
+            if ((!enabled || !disabled(el)) && (!a.text || (el.innerText ?? el.textContent ?? '').includes(a.text))) {
+              found = true; break;
+            }
+          }
+        } else if (a.text) found = roots().some(r => (r.body?.innerText ?? r.host?.innerText ?? '').includes(a.text));
+        else found = true;
+        const matched = (a.state === 'hidden' ? !found : found) && (!a.url_contains || location.href.includes(a.url_contains));
+        return {ok:true,matched,url:scrub(location.href)};
       }
       if (a.action === 'scroll') {
         const px = Math.min(5000, a.amount || 500);
@@ -171,6 +217,8 @@ pub const INIT_SCRIPT: &str = r##"(function() {
       }
       if (a.action === 'press_key') {
         const el = focused(), key = a.key;
+        if (el.localName === 'iframe' || el.matches('input[type=file]')) throw Error('Hand control to the user.');
+        if (disabled(el)) throw Error('Element is disabled');
         if (password(el)) checkField(el);
         const opts = {key,code:key,bubbles:true,cancelable:true,composed:true};
         const allowed = el.dispatchEvent(new KeyboardEvent('keydown',opts));
@@ -183,14 +231,25 @@ pub const INIT_SCRIPT: &str = r##"(function() {
           else if (el.form && el.localName === 'input') submit(el);
         }
         el.dispatchEvent(new KeyboardEvent('keyup',opts));
-        return {ok:true,dispatched:key,defaultPrevented:!allowed,focused:label(focused())};
+        return {ok:true,dispatched:key,synthetic:true,verify_result:true,defaultPrevented:!allowed,focused:label(focused())};
       }
       const el = target(a);
+      if (el.matches('input[type=file],iframe') || el.control?.type === 'file')
+        throw Error('Hand control to the user for file selection or frame interaction.');
+      if (a.action === 'hover') {
+        const rect = el.getBoundingClientRect();
+        for (const name of ['mouseover','mouseenter','mousemove']) {
+          el.dispatchEvent(new MouseEvent(name,{bubbles:name!=='mouseenter',composed:true,
+            clientX:rect.left+rect.width/2,clientY:rect.top+rect.height/2}));
+        }
+        return {ok:true,synthetic:true,verify_result:true};
+      }
+      const before = identity(el), originalForm = el.form, originalAction = el.form?.action;
       if (a.action === 'click') {
         el.focus?.({preventScroll:true});
-        if (!el.isConnected || disabled(el)) throw Error('Element changed during focus');
+        assertTarget(el,before);
         el.click();
-        return {ok:true,clicked:el.localName};
+        return {ok:true,clicked:el.localName,verify_result:true};
       }
       checkField(el);
       if (a.action === 'select') {
@@ -203,6 +262,13 @@ pub const INIT_SCRIPT: &str = r##"(function() {
         el.focus();
         checkField(el);
         if (el !== focused()) throw Error('Could not focus field');
+        assertTarget(el,before);
+        if (el.maxLength >= 0 && a.text.length > el.maxLength) throw Error('Text exceeds field maxlength.');
+        if (!el.dispatchEvent(new InputEvent('beforeinput',{inputType:'insertText',data:a.text,bubbles:true,cancelable:true,composed:true})))
+          throw Error('Page rejected input.');
+        checkField(el);
+        assertTarget(el,before);
+        if (el !== focused()) throw Error('Field lost focus before input.');
         if (el.isContentEditable) el.innerText = a.text;
         else {
           const win = el.ownerDocument.defaultView;
@@ -212,17 +278,23 @@ pub const INIT_SCRIPT: &str = r##"(function() {
         }
       } else throw Error('Unknown action');
       changed(el);
-      if (el.isConnected && !el.isContentEditable && el.value !== (a.action==='type' ? a.text.replace(/\r\n?/g,'\n') : a.value))
+      if (!el.isConnected) throw Error('Field replaced after edit. Inspect before retrying.');
+      if ((el.isContentEditable ? el.innerText : el.value) !== (a.action==='type' ? a.text.replace(/\r\n?/g,'\n') : a.value))
         throw Error('Page changed the field value. Check snapshot.');
-      if (a.submit) submit(el);
-      return {ok:true,updated:el.localName};
+      if (a.submit) {
+        checkField(el);
+        if (el.form !== originalForm || el.form?.action !== originalAction) throw Error('Form changed. Verify before submitting.');
+        submit(el);
+      }
+      return {ok:true,updated:el.localName,submit_requested:!!a.submit,verify_result:true};
     } catch (e) { return {ok:false,error:String(e)}; }
   };
   function submit(el) {
     const form = el.form || el.closest('form');
     if (form) {
       if (!form.noValidate && !form.checkValidity()) throw Error('Form validation failed');
-      form.requestSubmit();
+      const button = Array.from(form.elements).find(e => e.type === 'submit' && !disabled(e));
+      form.requestSubmit(button);
     } else {
       for (const name of ['keydown','keyup']) el.dispatchEvent(new KeyboardEvent(name,{key:'Enter',code:'Enter',bubbles:true,cancelable:true}));
     }

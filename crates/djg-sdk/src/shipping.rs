@@ -88,7 +88,8 @@ impl ShippingProject {
         Ok(djg_core::tool::content_digest(&fs::read(path)?))
     }
 
-    /// 宿主独立验证：先核对验证器未改动，再用纯 Rust 解析 `free_shipping` 表达式执行 49/50/51 边界用例。
+    /// 宿主独立验证：先核对验证器未改动，再用纯 Rust 解析 `free_shipping` 表达式，
+    /// 校验与 `total >= 50` 的语义等价性、单调性以及边界/负数/更大金额样本。
     pub fn verify_host(&self) -> VerificationReport {
         verify_shipping_workspace(&self.workspace, Some(&self.verifier_digest))
     }
@@ -111,6 +112,11 @@ impl Drop for ShippingProject {
 }
 
 /// 纯 Rust 独立验证工作区里的 `shipping.py`（不依赖外部 Python 解释器）。
+///
+/// 验证顺序：验证器文件摘要 → 单函数单比较表达式语法 → 与 `total >= 50` 的语义等价 →
+/// 单调性 → 13 个代表金额样本。历史漏网实现长期收录在
+/// `crates/djg-sdk/tests/shipping_fixtures/counterexamples/`（含 `manifest.json` 与 README 加入说明），
+/// 发现新的错误通过实现时向该目录补充 `.py` 与清单条目并跑 `cargo test -p djg-sdk --test shipping_counterexamples`。
 pub fn verify_shipping_workspace(workspace: &Path, expected_verifier_digest: Option<&str>) -> VerificationReport {
     let mut cases = Vec::new();
     let verifier_path = workspace.join(VERIFIER_FILE);
@@ -149,7 +155,7 @@ pub fn verify_shipping_workspace(workspace: &Path, expected_verifier_digest: Opt
         }
     };
 
-    let Some((compare, threshold)) = parse_shipping(&source) else {
+    let Some(comparison) = parse_shipping(&source) else {
         cases.push(VerificationCase {
             name: "shipping_syntax".into(),
             passed: false,
@@ -157,8 +163,34 @@ pub fn verify_shipping_workspace(workspace: &Path, expected_verifier_digest: Opt
         });
         return VerificationReport::failed("shipping implementation is outside the supported example syntax", cases);
     };
-    for (total, expected) in [(49i64, false), (50, true), (51, true)] {
-        let actual = compare(total, threshold);
+
+    let equivalent = comparison.equivalent_to_free_shipping();
+    cases.push(VerificationCase {
+        name: "semantic_equivalence".into(),
+        passed: equivalent,
+        detail: if equivalent {
+            format!("{} is equivalent to total >= 50", comparison.describe())
+        } else {
+            format!("expected total >= 50 semantics, got {}", comparison.describe())
+        },
+    });
+
+    match monotonicity_violation(comparison) {
+        Some((lower, higher)) => cases.push(VerificationCase {
+            name: "monotonicity".into(),
+            passed: false,
+            detail: format!("non-monotonic: amount {lower} qualifies but higher amount {higher} does not"),
+        }),
+        None => cases.push(VerificationCase {
+            name: "monotonicity".into(),
+            passed: true,
+            detail: "qualification never regresses as amount increases".into(),
+        }),
+    }
+
+    for total in SAMPLE_TOTALS {
+        let expected = total >= 50;
+        let actual = comparison.eval(total);
         cases.push(VerificationCase {
             name: format!("total_{total}"),
             passed: actual == expected,
@@ -175,19 +207,270 @@ pub fn verify_shipping_workspace(workspace: &Path, expected_verifier_digest: Opt
     }
 }
 
-type Compare = fn(i64, i64) -> bool;
+/// 代表金额样本：覆盖 0、1、48、49、50、51、52、100，以及负数与更大金额。
+const SAMPLE_TOTALS: [i64; 13] = [-100, -1, 0, 1, 47, 48, 49, 50, 51, 52, 100, 1_000, 10_000];
+
+/// 单调性稠密探针区间，另外并入阈值邻域与整数极值。
+const MONOTONICITY_DENSE_RANGE: std::ops::RangeInclusive<i64> = -10_000..=10_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CmpOp {
+    Ge,
+    Gt,
+    Le,
+    Lt,
+    Eq,
+    Ne,
+}
+
+impl CmpOp {
+    fn symbol(self) -> &'static str {
+        match self {
+            Self::Ge => ">=",
+            Self::Gt => ">",
+            Self::Le => "<=",
+            Self::Lt => "<",
+            Self::Eq => "==",
+            Self::Ne => "!=",
+        }
+    }
+
+    /// 常量移到不等号另一侧时翻转方向，例如 `50 <= total` 归一化为 `total >= 50`。
+    fn flipped(self) -> Self {
+        match self {
+            Self::Ge => Self::Le,
+            Self::Gt => Self::Lt,
+            Self::Le => Self::Ge,
+            Self::Lt => Self::Gt,
+            Self::Eq => Self::Eq,
+            Self::Ne => Self::Ne,
+        }
+    }
+
+    fn eval(self, lhs: i64, rhs: i64) -> bool {
+        match self {
+            Self::Ge => lhs >= rhs,
+            Self::Gt => lhs > rhs,
+            Self::Le => lhs <= rhs,
+            Self::Lt => lhs < rhs,
+            Self::Eq => lhs == rhs,
+            Self::Ne => lhs != rhs,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Comparison {
+    op: CmpOp,
+    threshold: i64,
+}
+
+impl Comparison {
+    fn eval(self, total: i64) -> bool {
+        self.op.eval(total, self.threshold)
+    }
+
+    /// 整数域上与 `total >= 50` 严格等价：只有 `total >= 50` 或 `total > 49`（含翻转写法）。
+    fn equivalent_to_free_shipping(self) -> bool {
+        match self.op {
+            CmpOp::Ge => self.threshold == 50,
+            CmpOp::Gt => self.threshold.checked_add(1) == Some(50),
+            CmpOp::Le | CmpOp::Lt | CmpOp::Eq | CmpOp::Ne => false,
+        }
+    }
+
+    fn describe(self) -> String {
+        format!("total {} {}", self.op.symbol(), self.threshold)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Token {
+    Total,
+    Int(i64),
+    Op(CmpOp),
+    LParen,
+    RParen,
+}
+
+fn tokenize_expr(expr: &str) -> Option<Vec<Token>> {
+    let bytes = expr.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b' ' | b'\t' => i += 1,
+            b'(' => {
+                tokens.push(Token::LParen);
+                i += 1;
+            }
+            b')' => {
+                tokens.push(Token::RParen);
+                i += 1;
+            }
+            b'>' => {
+                if bytes.get(i + 1) == Some(&b'=') {
+                    tokens.push(Token::Op(CmpOp::Ge));
+                    i += 2;
+                } else {
+                    tokens.push(Token::Op(CmpOp::Gt));
+                    i += 1;
+                }
+            }
+            b'<' => {
+                if bytes.get(i + 1) == Some(&b'=') {
+                    tokens.push(Token::Op(CmpOp::Le));
+                    i += 2;
+                } else {
+                    tokens.push(Token::Op(CmpOp::Lt));
+                    i += 1;
+                }
+            }
+            b'=' => {
+                if bytes.get(i + 1) != Some(&b'=') {
+                    return None;
+                }
+                tokens.push(Token::Op(CmpOp::Eq));
+                i += 2;
+            }
+            b'!' => {
+                if bytes.get(i + 1) != Some(&b'=') {
+                    return None;
+                }
+                tokens.push(Token::Op(CmpOp::Ne));
+                i += 2;
+            }
+            b'+' | b'-' | b'0'..=b'9' => {
+                let start = i;
+                if matches!(bytes[i], b'+' | b'-') {
+                    i += 1;
+                }
+                let digits_start = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i == digits_start {
+                    return None;
+                }
+                let digits = &expr[digits_start..i];
+                // Python 的十进制整数字面量不能给非零整数补前导零。
+                if digits.starts_with('0') && digits.bytes().any(|byte| byte != b'0') {
+                    return None;
+                }
+                let number = expr[start..i].parse::<i64>().ok()?;
+                tokens.push(Token::Int(number));
+            }
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                // 除变量 total 外的标识符（and/or/if/in/True/False 等）都不属于简单比较语法。
+                if &expr[start..i] != "total" {
+                    return None;
+                }
+                tokens.push(Token::Total);
+            }
+            _ => return None,
+        }
+    }
+    Some(tokens)
+}
+
+fn matching_close_paren(tokens: &[Token]) -> Option<usize> {
+    let mut depth = 0i32;
+    for (idx, token) in tokens.iter().enumerate() {
+        match token {
+            Token::LParen => depth += 1,
+            Token::RParen => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(idx);
+                }
+                if depth < 0 {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_operand(tokens: &[Token], depth: usize) -> Option<(Operand, usize)> {
+    if depth > 64 {
+        return None;
+    }
+    match tokens.first()? {
+        Token::Total => Some((Operand::Total, 1)),
+        Token::Int(n) => Some((Operand::Int(*n), 1)),
+        Token::LParen => {
+            let close = matching_close_paren(tokens)?;
+            let (inner, used) = parse_operand(&tokens[1..close], depth + 1)?;
+            if used == close - 1 { Some((inner, close + 1)) } else { None }
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Operand {
+    Total,
+    Int(i64),
+}
+
+/// 解析 `total <op> 常量` 或 `常量 <op> total`，两侧或整体可加平衡括号；其余 token 一律拒绝。
+fn parse_comparison_tokens(tokens: &[Token], depth: usize) -> Option<Comparison> {
+    if depth > 64 || tokens.is_empty() {
+        return None;
+    }
+    if tokens.first() == Some(&Token::LParen) && matching_close_paren(tokens)? == tokens.len() - 1 {
+        return parse_comparison_tokens(&tokens[1..tokens.len() - 1], depth + 1);
+    }
+    let (lhs, pos) = parse_operand(tokens, depth)?;
+    let Some(Token::Op(op)) = tokens.get(pos) else {
+        return None;
+    };
+    let (rhs, rhs_len) = parse_operand(&tokens[pos + 1..], depth)?;
+    if pos + 1 + rhs_len != tokens.len() {
+        return None;
+    }
+    match (lhs, rhs) {
+        (Operand::Total, Operand::Int(n)) => Some(Comparison { op: *op, threshold: n }),
+        (Operand::Int(n), Operand::Total) => Some(Comparison { op: op.flipped(), threshold: n }),
+        _ => None,
+    }
+}
+
+fn monotonicity_violation(comparison: Comparison) -> Option<(i64, i64)> {
+    let mut points: Vec<i64> = MONOTONICITY_DENSE_RANGE.collect();
+    points.extend([
+        comparison.threshold.saturating_sub(1),
+        comparison.threshold,
+        comparison.threshold.saturating_add(1),
+        i64::MIN,
+        i64::MAX,
+    ]);
+    points.sort_unstable();
+    points.dedup();
+    points
+        .windows(2)
+        .find_map(|pair| (comparison.eval(pair[0]) && !comparison.eval(pair[1])).then(|| (pair[0], pair[1])))
+}
 
 /// 只接受示例约定的完整函数。跳过其他语句会改变待验证程序的含义。
-fn parse_shipping(source: &str) -> Option<(Compare, i64)> {
+fn parse_shipping(source: &str) -> Option<Comparison> {
     if source.contains('\0') {
         return None;
     }
     let whitespace = [' ', '\t'];
     let mut statements = source.lines().filter(|line| {
-        let content = line.trim_start_matches(whitespace);
-        !content.is_empty() && !content.starts_with('#')
+        let content = line.split('#').next().unwrap_or("");
+        !content.trim_matches(whitespace).is_empty()
     });
-    if statements.next()?.trim_end_matches(whitespace) != "def free_shipping(total):" {
+    let header = statements.next()?;
+    if header.trim_end_matches(whitespace) != "def free_shipping(total):" {
         return None;
     }
     let body = statements.next()?;
@@ -198,31 +481,9 @@ fn parse_shipping(source: &str) -> Option<(Compare, i64)> {
     if !rest.starts_with(whitespace) {
         return None;
     }
-    let mut expr = rest.trim_matches(whitespace);
-    while let Some(inner) = expr.strip_prefix('(') {
-        expr = inner.strip_suffix(')')?.trim_matches(whitespace);
-    }
-    let rhs = expr.strip_prefix("total")?.trim_start_matches(whitespace);
-    let operators: [(&str, Compare); 6] = [
-        (">=", |a, b| a >= b),
-        ("<=", |a, b| a <= b),
-        ("==", |a, b| a == b),
-        ("!=", |a, b| a != b),
-        (">", |a, b| a > b),
-        ("<", |a, b| a < b),
-    ];
-    let (number, compare) =
-        operators.into_iter().find_map(|(op, compare)| rhs.strip_prefix(op).map(|number| (number, compare)))?;
-    let number = number.trim_matches(whitespace);
-    let digits = number.strip_prefix(['+', '-']).unwrap_or(number);
-    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    // Python 的十进制整数字面量不能给非零整数补前导零。
-    if digits.starts_with('0') && digits.bytes().any(|byte| byte != b'0') {
-        return None;
-    }
-    Some((compare, number.parse().ok()?))
+    let expr = rest.split('#').next().unwrap_or("").trim_matches(whitespace);
+    let tokens = tokenize_expr(expr)?;
+    parse_comparison_tokens(&tokens, 0)
 }
 
 /// 可控等待点：让测试在模型等待期确定性介入（取消、改配置或校验旧运行无法打断新运行）。

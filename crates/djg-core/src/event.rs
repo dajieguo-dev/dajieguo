@@ -261,23 +261,75 @@ pub enum HarnessEvent {
     },
 }
 
-/// 事件广播：每个订阅者一个带「单槽唤醒 + 相邻流式增量合并」的队列。
+pub const DEFAULT_BUS_QUEUE_CAPACITY: usize = 4096;
+
+/// 慢消费者历史缺口：被淘汰的未读事件数量，以及这些持久事件对应的会话 `seq` 范围（若有）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventGap {
+    pub skipped: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_seq: Option<u64>,
+}
+
+/// 带缺口提示的总线消费项。`Event` 中 `HarnessEvent::Live` 是未落盘的瞬态事件（含旁白/正文流式 delta），
+/// `HarnessEvent::Session` 是已提交落盘的持久事件；`Gap` 表示中间有事件因慢消费被淘汰，可用 `seq` 补读。
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Debug)]
+pub enum BusStreamItem {
+    Event(HarnessEvent),
+    Gap(EventGap),
+}
+
+impl BusStreamItem {
+    pub fn is_transient(&self) -> bool {
+        matches!(self, Self::Event(e) if e.is_transient())
+    }
+}
+
+impl HarnessEvent {
+    /// 瞬态事件只在通道里推送、不写会话日志；持久事件已经先写入存储再广播。
+    pub fn is_transient(&self) -> bool {
+        matches!(self, HarnessEvent::Live { .. })
+    }
+
+    pub fn is_persisted(&self) -> bool {
+        matches!(self, HarnessEvent::Session { .. })
+    }
+}
+
+struct SubBuffer {
+    items: std::collections::VecDeque<HarnessEvent>,
+    pending_gap: Option<EventGap>,
+    skipped_total: u64,
+    lag_episodes: u64,
+}
+
+/// 事件广播：每个订阅者一个有界队列（「单槽唤醒 + 相邻流式增量合并 + 溢出显式缺口」）。
 ///
-/// - 不再为每个 token 分片分配一个队列节点：相邻的 TextDelta / ReasoningDelta / ToolArgs / ToolProgress
-///   直接追加到队尾节点已有的 String 里，Throughput 直接覆盖队尾最新值，顺序与最终内容完全不变。
-/// - 唤醒通道容量为 1，消费者只在队列空时才睡眠；慢订阅者积压的是合并后的大块文本而非海量分片。
-/// - 订阅者列表用 `RwLock` 读锁遍历（`Weak` 自动失效），生产者之间不争抢全局互斥锁。
+/// - 相邻的 TextDelta / ReasoningDelta / ToolArgs / ToolProgress 直接追加到队尾节点已有的 String 里。
+/// - 队列达到容量上限时淘汰最旧的未读事件（按运行订阅优先保留 `TurnFinished`），累计到 `pending_gap`，
+///   消费者通过 `BusReceiver::next_item` 显式收到 `BusStreamItem::Gap`；也可用 `lagged_count` / `skipped_count` 查询统计。
+/// - 旧的 `recv` / `try_recv` / `recv_blocking` 保持原返回类型，仅消费事件项，不吞掉 `pending_gap`。
 pub struct Bus {
     inner: Arc<BusInner>,
 }
 
 struct BusInner {
     subs: Mutex<Vec<std::sync::Weak<Sub>>>,
+    default_capacity: usize,
 }
 
 impl Default for Bus {
     fn default() -> Self {
-        Self { inner: Arc::new(BusInner { subs: Mutex::new(Vec::new()) }) }
+        Self::with_capacity(DEFAULT_BUS_QUEUE_CAPACITY)
+    }
+}
+
+impl Bus {
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self { inner: Arc::new(BusInner { subs: Mutex::new(Vec::new()), default_capacity: capacity.max(1) }) }
     }
 }
 
@@ -298,14 +350,16 @@ impl Drop for BusInner {
 }
 
 struct Sub {
-    queue: Mutex<std::collections::VecDeque<HarnessEvent>>,
+    buffer: Mutex<SubBuffer>,
     wake_tx: async_channel::Sender<()>,
     wake_rx: async_channel::Receiver<()>,
     skip_high_freq: bool,
     run: Option<crate::RunTarget>,
+    capacity: usize,
 }
 
-/// 订阅句柄（兼容原先 `async_channel::Receiver` 的 `recv` / `try_recv` / `recv_blocking` 用法）。
+/// 订阅句柄（兼容原先 `async_channel::Receiver` 的 `recv` / `try_recv` / `recv_blocking` 用法，
+/// 另提供 `next_item` / `try_next_item` 读取显式 `Gap`）。
 #[derive(Clone)]
 pub struct BusReceiver {
     sub: Arc<Sub>,
@@ -360,12 +414,20 @@ fn merge_live_tail(queue: &mut std::collections::VecDeque<HarnessEvent>, ev: &Ha
 
 impl Bus {
     pub fn subscribe(&self) -> BusReceiver {
-        self.subscribe_inner(false, None)
+        self.subscribe_inner(false, None, self.inner.default_capacity)
+    }
+
+    pub fn subscribe_with_capacity(&self, capacity: usize) -> BusReceiver {
+        self.subscribe_inner(false, None, capacity.max(1))
     }
 
     /// 只订阅低频与持久事件：跳过逐 token 的流式增量（给后台记账、记录器这类不关心文字片段的消费者用）。
     pub fn subscribe_low_freq(&self) -> BusReceiver {
-        self.subscribe_inner(true, None)
+        self.subscribe_inner(true, None, self.inner.default_capacity)
+    }
+
+    pub fn subscribe_low_freq_with_capacity(&self, capacity: usize) -> BusReceiver {
+        self.subscribe_inner(true, None, capacity.max(1))
     }
 
     /// 当前仍存活的订阅者数量（顺带清理已释放的弱引用）。
@@ -375,18 +437,29 @@ impl Bus {
         subs.len()
     }
 
-    pub(crate) fn subscribe_run(&self, target: &crate::RunTarget) -> BusReceiver {
-        self.subscribe_inner(true, Some(target.clone()))
+    /// 按 `RunTarget` 定向订阅：只收该根会话该运行号的持久事件及归属它的审批/提问事件。
+    pub fn subscribe_run(&self, target: &crate::RunTarget) -> BusReceiver {
+        self.subscribe_inner(true, Some(target.clone()), self.inner.default_capacity)
     }
 
-    fn subscribe_inner(&self, skip_high_freq: bool, run: Option<crate::RunTarget>) -> BusReceiver {
+    pub fn subscribe_run_with_capacity(&self, target: &crate::RunTarget, capacity: usize) -> BusReceiver {
+        self.subscribe_inner(true, Some(target.clone()), capacity.max(1))
+    }
+
+    fn subscribe_inner(&self, skip_high_freq: bool, run: Option<crate::RunTarget>, capacity: usize) -> BusReceiver {
         let (wake_tx, wake_rx) = async_channel::bounded(1);
         let sub = Arc::new(Sub {
-            queue: Mutex::new(std::collections::VecDeque::new()),
+            buffer: Mutex::new(SubBuffer {
+                items: std::collections::VecDeque::new(),
+                pending_gap: None,
+                skipped_total: 0,
+                lag_episodes: 0,
+            }),
             wake_tx,
             wake_rx,
             skip_high_freq,
             run,
+            capacity: capacity.max(1),
         });
         self.inner.subs.lock().push(Arc::downgrade(&sub));
         BusReceiver { sub }
@@ -436,13 +509,44 @@ impl Bus {
                 }
             }
             {
-                let mut q = sub.queue.lock();
-                if merge_live_tail(&mut q, &event) {
-                    drop(q);
+                let mut buf = sub.buffer.lock();
+                if merge_live_tail(&mut buf.items, &event) {
+                    drop(buf);
                     let _ = sub.wake_tx.try_send(());
                     continue;
                 }
-                q.push_back(event.clone());
+                while buf.items.len() >= sub.capacity {
+                    // 按运行订阅时优先淘汰非终态事件，避免慢消费者丢 `TurnFinished`。
+                    let remove_at = if sub.run.is_some() {
+                        buf.items
+                            .iter()
+                            .position(|item| {
+                                !matches!(
+                                    item,
+                                    HarnessEvent::Session { event, .. }
+                                        if matches!(event.kind, EventKind::TurnFinished { .. })
+                                )
+                            })
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    if let Some(removed) = buf.items.remove(remove_at) {
+                        if buf.pending_gap.is_none() {
+                            buf.lag_episodes += 1;
+                            buf.pending_gap = Some(EventGap { skipped: 0, from_seq: None, to_seq: None });
+                        }
+                        buf.skipped_total += 1;
+                        if let Some(gap) = &mut buf.pending_gap {
+                            gap.skipped += 1;
+                            if let HarnessEvent::Session { event, .. } = &removed {
+                                gap.from_seq = Some(gap.from_seq.map_or(event.seq, |s| s.min(event.seq)));
+                                gap.to_seq = Some(gap.to_seq.map_or(event.seq, |s| s.max(event.seq)));
+                            }
+                        }
+                    }
+                }
+                buf.items.push_back(event.clone());
             }
             let _ = sub.wake_tx.try_send(());
         }
@@ -451,7 +555,52 @@ impl Bus {
 
 impl BusReceiver {
     fn pop(&self) -> Option<HarnessEvent> {
-        self.sub.queue.lock().pop_front()
+        self.sub.buffer.lock().items.pop_front()
+    }
+
+    fn pop_item(&self) -> Option<BusStreamItem> {
+        let mut buf = self.sub.buffer.lock();
+        if let Some(gap) = buf.pending_gap.take() {
+            return Some(BusStreamItem::Gap(gap));
+        }
+        buf.items.pop_front().map(BusStreamItem::Event)
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.sub.capacity
+    }
+
+    /// 已丢弃（跳过）的事件总数。
+    pub fn skipped_count(&self) -> u64 {
+        self.sub.buffer.lock().skipped_total
+    }
+
+    /// 发生溢出（产生新缺口区间）的次数；与当前仍待读取的缺口无关。
+    pub fn lagged_count(&self) -> u64 {
+        self.sub.buffer.lock().lag_episodes
+    }
+
+    pub async fn next_item(&self) -> Result<BusStreamItem, async_channel::RecvError> {
+        loop {
+            if let Some(item) = self.pop_item() {
+                return Ok(item);
+            }
+            match self.sub.wake_rx.recv().await {
+                Ok(()) => {}
+                Err(_) => return self.pop_item().ok_or(async_channel::RecvError),
+            }
+        }
+    }
+
+    pub fn try_next_item(&self) -> Result<BusStreamItem, async_channel::TryRecvError> {
+        while self.sub.wake_rx.try_recv().is_ok() {}
+        if let Some(item) = self.pop_item() {
+            return Ok(item);
+        }
+        if self.sub.wake_rx.is_closed() {
+            return Err(async_channel::TryRecvError::Closed);
+        }
+        Err(async_channel::TryRecvError::Empty)
     }
 
     pub async fn recv(&self) -> Result<HarnessEvent, async_channel::RecvError> {
@@ -491,6 +640,156 @@ impl BusReceiver {
             return Err(async_channel::TryRecvError::Closed);
         }
         Err(async_channel::TryRecvError::Empty)
+    }
+}
+
+/// 一段按会话 `seq` 补读到的已提交历史，以及本次快照确定的历史/实时切换点。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PersistedPage {
+    pub events: Vec<SessionEvent>,
+    pub from_seq: u64,
+    pub to_seq: u64,
+    /// 读取瞬间存储中最大的已提交 `seq`：该序号及以前都属于已核对历史，之后的从实时流接收。
+    pub live_switch_seq: u64,
+}
+
+pub struct GapBackfill {
+    pub events: Vec<SessionEvent>,
+    pub live_switch_seq: u64,
+    pub from_seq: u64,
+    pub to_seq: u64,
+}
+
+/// 从持久化存储按 `[from_seq, to_seq]` 补读已提交事件（按 `seq` 排序去重），同时给出实时切换点。
+pub fn read_persisted_range(
+    store: &dyn crate::store::SessionStore,
+    session_id: &str,
+    from_seq: u64,
+    to_seq: u64,
+) -> std::io::Result<PersistedPage> {
+    let mut max_seq = 0u64;
+    let mut found = false;
+    let mut events = Vec::new();
+    let meta = store.scan(session_id, &mut |ev| {
+        found = true;
+        max_seq = max_seq.max(ev.seq);
+        if ev.seq >= from_seq && ev.seq <= to_seq {
+            events.push(ev);
+        }
+    })?;
+    if meta.is_none() && !found {
+        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, format!("session not found: {session_id}")));
+    }
+    events.sort_by_key(|e| e.seq);
+    events.dedup_by_key(|e| e.seq);
+    Ok(PersistedPage { events, from_seq, to_seq, live_switch_seq: max_seq })
+}
+
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Debug)]
+pub enum RunStreamItem {
+    Event(HarnessEvent),
+    Gap(EventGap),
+}
+
+impl RunStreamItem {
+    pub fn is_transient(&self) -> bool {
+        matches!(self, Self::Event(e) if e.is_transient())
+    }
+
+    pub fn seq(&self) -> Option<u64> {
+        match self {
+            Self::Event(HarnessEvent::Session { event, .. }) => Some(event.seq),
+            _ => None,
+        }
+    }
+}
+
+/// 按会话维护单调 `seq` 与去重的运行事件流：瞬态增量（未持久化）与持久事件分开标识，
+/// 缺口由 `Gap` 显式上报，调用 `backfill` 后按 `live_switch_seq` 无缝切回实时流且不重复展示。
+pub struct RunEventStream {
+    rx: BusReceiver,
+    session_id: String,
+    watermark: u64,
+    delivered_live: std::collections::BTreeSet<u64>,
+}
+
+impl RunEventStream {
+    pub fn new(rx: BusReceiver, session_id: impl Into<String>) -> Self {
+        Self { rx, session_id: session_id.into(), watermark: 0, delivered_live: std::collections::BTreeSet::new() }
+    }
+
+    pub fn receiver(&self) -> &BusReceiver {
+        &self.rx
+    }
+
+    pub fn watermark(&self) -> u64 {
+        self.watermark
+    }
+
+    pub fn lagged_count(&self) -> u64 {
+        self.rx.lagged_count()
+    }
+
+    pub async fn next(&mut self) -> Result<RunStreamItem, async_channel::RecvError> {
+        loop {
+            match self.rx.next_item().await? {
+                BusStreamItem::Gap(gap) => {
+                    // 该缺口对应的历史区间已经被 backfill 的 live_switch_seq 覆盖，不再向调用方重复抛缺口。
+                    if gap.to_seq.is_some_and(|to| to <= self.watermark) {
+                        continue;
+                    }
+                    return Ok(RunStreamItem::Gap(gap));
+                }
+                BusStreamItem::Event(ev) => {
+                    if let HarnessEvent::Session { session_id, event } = &ev
+                        && (session_id != &self.session_id
+                            || event.seq <= self.watermark
+                            || self.delivered_live.contains(&event.seq))
+                    {
+                        continue;
+                    }
+                    if let HarnessEvent::Session { event, .. } = &ev {
+                        self.delivered_live.insert(event.seq);
+                    }
+                    return Ok(RunStreamItem::Event(ev));
+                }
+            }
+        }
+    }
+
+    /// 补读当前缺口（并覆盖到补读快照的 `live_switch_seq`）：只返回尚未交付过的已提交事件，
+    /// 随后实时流中 `seq <= live_switch_seq` 的缓存事件会被自动去重。
+    pub fn backfill(&mut self, store: &dyn crate::store::SessionStore, gap: &EventGap) -> std::io::Result<GapBackfill> {
+        let from_seq =
+            gap.from_seq.unwrap_or_else(|| self.watermark.saturating_add(1)).min(self.watermark.saturating_add(1));
+        let mut max_seq = 0u64;
+        let mut found = false;
+        let mut all_after_watermark = Vec::new();
+        let meta = store.scan(&self.session_id, &mut |ev| {
+            found = true;
+            max_seq = max_seq.max(ev.seq);
+            if ev.seq > self.watermark {
+                all_after_watermark.push(ev);
+            }
+        })?;
+        if meta.is_none() && !found {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("session not found: {}", self.session_id),
+            ));
+        }
+        all_after_watermark.sort_by_key(|e| e.seq);
+        all_after_watermark.dedup_by_key(|e| e.seq);
+        let events: Vec<SessionEvent> = all_after_watermark
+            .into_iter()
+            .filter(|e| e.seq >= from_seq && e.seq <= max_seq && !self.delivered_live.contains(&e.seq))
+            .collect();
+        let start = events.first().map(|e| e.seq).unwrap_or(from_seq);
+        let to_seq = events.last().map(|e| e.seq).unwrap_or(max_seq);
+        self.watermark = max_seq;
+        self.delivered_live.retain(|seq| *seq > self.watermark);
+        Ok(GapBackfill { events, live_switch_seq: self.watermark, from_seq: start, to_seq })
     }
 }
 

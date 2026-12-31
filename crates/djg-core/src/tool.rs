@@ -618,6 +618,11 @@ impl FileObserver {
         self.record_digest(path, sha2::Sha256::digest(content).into());
     }
 
+    /// 返回该会话最近一次读取或写入记录的摘要，作为跨会话冲突检查的基准。
+    pub fn observed_digest(&self, path: &Path) -> Option<[u8; 32]> {
+        self.seen.lock().get(&normalize_path(path)).copied()
+    }
+
     /// 二进制文档修改前核对：必须本会话读过同一份字节，且磁盘内容此后未变。
     pub fn read_bytes_for_edit(&self, path: &Path) -> Result<Vec<u8>, String> {
         use sha2::Digest;

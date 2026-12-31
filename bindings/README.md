@@ -1,14 +1,41 @@
 # Dajieguo SDK 客户端
 
-Python、TypeScript／JavaScript 和 Go 客户端使用客户端协议 1.0，通过本机 `djg serve --stdio` 连接引擎。三个客户端都支持握手、会话管理、启动和取消运行，以及等待指定运行结束。修订号在各语言中都保留为十进制字符串。
+Python、TypeScript／JavaScript 和 Go 客户端使用客户端协议 1.0，通过本机 `djg serve --stdio` 连接引擎。三个客户端支持握手、会话管理与分页、启动（含幂等键）和取消运行、跨缓存淘汰的运行状态/结果查询、流式事件订阅以及终态用量/费用统计。修订号在各语言中都保留为十进制字符串。
 
-先在仓库根目录构建 CLI。把 `target/debug/djg` 放到 PATH，或在客户端选项里传入它的绝对路径。Windows 下可执行文件为 `djg.exe`。
+先在仓库根目录构建 CLI。把 `target/debug/djg` 放到 PATH，或在客户端选项里传入它的绝对路径。Windows 下可执行文件为 `djg.exe`（未带 `.exe` 时客户端会自动补全查找；`.cmd`/`.bat` 包装脚本在各客户端中也有对应启动处理）。
 
 ```sh
 cargo build --locked -p djg-cli
 ```
 
-stdio 服务为每个进程创建独立的会话，退出后结束这些会话。它会读取本机模型和账本配置，调用模型可能产生费用。当前 stdio 预览支持模型消息和运行终态。内嵌工具、独立交付验证和持久订阅由 Rust SDK 或后续协议版本提供。参见[协议范围](../docs/design.md#runtime-preview)。
+stdio 服务为每个进程创建独立的会话，退出后结束这些会话。它会读取本机模型和账本配置，调用模型可能产生费用。当前 stdio 预览支持模型消息和运行终态、运行查询与流式事件订阅。内嵌工具和独立交付验证由 Rust SDK 提供。
+
+## 协议能力（`initialize` 的 `capabilities` 广告）
+
+所有帧为 JSON-RPC 2.0 单行 JSON（`\n` 或 `\r\n` 分隔），通知帧没有 `id`，与响应帧严格分开：
+
+- `run/start`：`params` 为 `{ "session_id", "text", "idempotency_key"? }`。wire 字段名为 `idempotency_key`（Python `idempotency_key`、TS `idempotencyKey`、Go `StartRunOptions.IdempotencyKey`）。服务端在同一进程内对相同 key 去重（去重表加锁保护）：重发相同 key 且 `session_id`/`text` 一致时直接返回原 `target`，不重复执行、不重复调用模型；参数不一致返回 `client_code = "invalid_request"` 的 `-32602` 错误。
+- `run/status` 与 `run/result`：`params` 为 `{ "run_id", "session_id"? }`。返回的 `result` 与 `run/finished` 通知的 `params` 同构（含 `"event": "run_finished"`、`session_id`、`run_id`、`status` 等），运行未结束时 `status` 为 `"running"`。服务端保留权威终态记录（默认 4096 条，`--result-capacity` 可配，测试也可用环境变量 `DJG_SERVE_RESULT_CAPACITY`），远大于客户端本地缓存；只淘汰最旧终态，活跃运行不淘汰。找不到运行返回 `-32010` + `data.client_code = "run_not_found"`；服务端已淘汰终态返回 `-32010` + `client_code = "result_expired"`。
+- `session/list`：不带 `params` 或不带分页参数的老调用仍得到 `{"type":"sessions","sessions":[...]}` 全部列表，结构不变；传 `{ "limit"?, "cursor"? }` 分页时保留 `sessions` 键并追加可选的 `"next_cursor"` 字符串（偏移游标，最后一页省略该键）。
+- `event/subscribe`：`params` 为 `{ "session_id", "run_id"?, "after_seq"?, "subscription_id"? }`（`session_id` 支持 `"*"` 表示全部会话）。应答为 `{"type":"subscribed","session_id","watermark_seq","subscription_id"}`；应答之后服务端按过滤条件推送 `method = "session/event"` 的通知帧（若带 `after_seq` 还会先回放其后事件，且回放帧排在订阅应答之后）。`event/unsubscribe`（`{ "subscription_id"? , "session_id"? }`）退订。
+  - `session/event` 的 `params` 含 `category`（`delta`、`tool`、`status`、`usage`、`result`）、`kind`（如 `text_delta`、`tool_start`、`tool_progress`、`tool_end`、`run_started`、`usage`、`run_finished`）、`session_id`、`run_id`、`subscription_id` 以及对应的 `delta`、`chunk`、`status`、`input_tokens`/`output_tokens`/`total_tokens`/`cost` 等字段。文本增量与工具进度属于可丢弃瞬态事件，慢 stdout 下积压超限会被合并/丢弃；响应、`run/finished` 与 `category: "result"` 终态事件绝不丢弃。
+  - 旧客户端依赖的 `run/finished` 通知仍对所有连接广播，不订阅也会照常收到；不带 `id` 的 `session/event` 会被旧客户端忽略，互不影响。
+- 终态与用量字段（D09）：`run/finished` 终态、`run/status`/`run/result` 终态结果与订阅的 result 事件附带 `request_count`（模型回复步数）、`input_tokens`、`output_tokens`、`total_tokens`，以及有定价时的 `cost`（按 `currency` 计价，通常 `currency: "USD"`，单位为该货币主单位）和 `currency`。未定价时省略 `cost`/`currency`（客户端字段为缺省值/None）。`restrictions` 为限制原因列表（如 `budget`、`step_limit`、`length`、`loop_aborted` 等，空时省略），`failure` 为失败类别机器码。
+- 取消响应（D10）：stdout 由独立 writer 线程批量写出，请求处理循环只做有界队列内存入队；请求读取循环与事件泵解耦，批次内 `run/cancel` 优先处理，慢 stdout 消费者不会阻塞取消。
+
+## 统一错误分类（D03）
+
+| 类别（`category`） | Python | TypeScript | Go（`errors.Is` / `errors.As`） |
+| --- | --- | --- | --- |
+| 超时 | `TimeoutError`（也是 `asyncio.TimeoutError`） | `TimeoutError`（`code: "timeout"`） | `*TimeoutError`，`ErrTimeout`（同时匹配 `context.DeadlineExceeded`） |
+| 连接断开（含半帧 EOF） | `DisconnectedError`（也是内建 `ConnectionError`，别名 `ConnectionClosedError`） | `DisconnectedError`（别名 `ConnectionClosedError`） | `*DisconnectedError`，`ErrDisconnected` |
+| 协议异常（非法 JSON、超 8 MiB 行、未知响应 id 等） | `ProtocolError` | `ProtocolError`（`code: "protocol"`） | `*ProtocolError`，`ErrProtocol` |
+| 任务失败 | `TaskFailedError`（`RpcError` 子类，带 `.result`） | `TaskFailedError`（`RpcError` 子类，带 `result`） | `*TaskFailedError`，`ErrTaskFailed` |
+| 结果过期 | `ResultExpiredError`（`RpcError` 子类） | `ResultExpiredError` | `*ResultExpiredError`，`ErrResultExpired` |
+| 运行不存在 | `RunNotFoundError`（`RpcError` 子类） | `RunNotFoundError` | `*RunNotFoundError`，`ErrRunNotFound` |
+| 通用服务端 RPC 错误 | `RpcError`（`code`、`client_code`、`message`、`data`） | `RpcError`（数字 `code`、`rpcCode`、`clientCode`、`data`） | `*RPCError`（`Code`、`ClientCode`、`Message`、`Data`） |
+
+超时退休的请求 id 会被短暂记住，迟到的响应不会误触发“未知响应 id”协议错误，而是被安全忽略；真正未知的响应 id 才会判定 `ProtocolError` 并终止连接。
 
 ## Python 3.10+
 
@@ -21,13 +48,22 @@ import asyncio
 from dajieguo_sdk import Client
 
 async def main():
-    async with await Client.connect(".") as client:
+    async with await Client.connect(
+        ".", cache_capacity=128, wait_timeout=60.0
+    ) as client:
         session = await client.create_session()
-        target = await client.start_run(session["session_id"], "Summarize these requirements.")
+        target = await client.start_run(
+            session["session_id"], "Summarize these requirements.", idempotency_key="req-001"
+        )
         print(await client.wait_run(target, timeout=60))
 
 asyncio.run(main())
 ```
+
+- 结果查询与等待：`wait_run(target, timeout=..., raise_on_failure=False)` 本地缓存命中直接返回；未命中时查询 `run/status`（无该能力的老服务端退回纯事件等待），结合本地 `run/finished` 推送即时唤醒与有界轮询直到完成或超时，绝不无限挂起已结束/不存在的任务。`timeout=None` 用构造时的 `wait_timeout`（默认 60 秒）；单次 `timeout` 覆盖默认值。`raise_on_failure=True` 在 `status == "failed"` 时抛出 `TaskFailedError`。也可直接调 `run_status(...)` / `run_result(...)`。
+- 分页：`list_sessions(limit=None, cursor=None)` 返回列表；`list_sessions_page(limit=..., cursor=...)` 返回含 `next_cursor` 的分页对象；`async for s in client.iter_sessions(limit=100)` 自动遍历所有页。
+- 流式订阅：`sub = await client.subscribe_events(session_id, run_id=None)`，`async for ev in sub` 异步迭代事件字典；`await sub.close()` 或 `async with sub` 幂等退订关闭。
+- 事件循环内多协程并发 `await client.close()` 幂等安全；子进程被外部 kill 后挂起请求与 `wait_run` 立即以 `DisconnectedError` 失败。
 
 ## TypeScript／JavaScript on Node.js 22+
 
@@ -38,15 +74,32 @@ npm install ./bindings/typescript
 ```ts
 import { Client } from "@dajieguo/sdk";
 
-const client = await Client.connect({ workspace: "." });
+const client = await Client.connect({
+  workspace: ".",
+  cacheCapacity: 128,
+  waitTimeoutMs: 60_000,
+});
 try {
   const session = await client.createSession();
-  const target = await client.startRun(session.session_id, "Summarize these requirements.");
+  const target = await client.startRun(session.session_id, "Summarize these requirements.", {
+    idempotencyKey: "req-001",
+  });
   console.log(await client.waitRun(target, { timeoutMs: 60_000 }));
+
+  const sub = await client.subscribeEvents(session.session_id);
+  for await (const ev of sub) {
+    if (ev.category === "delta") process.stdout.write(String(ev.delta ?? ""));
+    if (ev.category === "result") break;
+  }
+  await sub.close();
 } finally {
   await client.close();
 }
 ```
+
+- 分页：`listSessions({ limit, cursor })` / `listSessions(limit, cursor)` 返回当前页数组；`listSessionsPage(...)` 返回 `{ sessions, next_cursor }`；`for await (const s of client.iterSessions({ limit: 100 }))` 遍历全部页。
+- 单行接收上限统一为 `8 * 1024 * 1024`（8 MiB）：按换行在原始 `Buffer` 上切分统计字节数，UTF-8 多字节跨 chunk 不会按字符数误判。超限时以 `ProtocolError` 拒绝挂起请求并关闭/终止子进程连接，不会挂死。
+- 并发 `close()` 共享同一个关闭 Promise，幂等且不抛异常。
 
 ## Go 1.22+
 
@@ -72,32 +125,51 @@ import (
 func main() {
     ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
     defer cancel()
-    client, err := dajieguo.Connect(ctx, dajieguo.Options{Workspace: "."})
+    client, err := dajieguo.Connect(ctx, dajieguo.Options{
+        Workspace: ".", CacheCapacity: 128, WaitTimeout: time.Minute,
+    })
     if err != nil {
         log.Fatal(err)
     }
     defer client.Close()
     session, err := client.CreateSession(ctx, ".")
     if err != nil {
-        fmt.Println(err)
-        return
+        log.Fatal(err)
     }
-    target, err := client.StartRun(ctx, session.ID, "Summarize these requirements.")
+    target, err := client.StartRunWithOptions(ctx, session.ID, "Summarize these requirements.", dajieguo.StartRunOptions{
+        IdempotencyKey: "req-001",
+    })
     if err != nil {
-        fmt.Println(err)
-        return
+        log.Fatal(err)
     }
     result, err := client.WaitRun(ctx, target)
-    fmt.Println(result, err)
+    fmt.Println(result.Text, err)
 }
 ```
 
-等待超时只结束本地等待。用同一个运行目标调用 `cancel_run`、`cancelRun` 或 `CancelRun` 可请求停止服务端运行。客户端保留最近 128 个终态，方便在收到快速响应后再等待结果。
+- `WaitRun(ctx, target)` 在缓存未命中时查询服务端 `run/status` 并等待事件或超时；外层 ctx 或 `Options.WaitTimeout` 限制最长等待，超时时返回的 `*TimeoutError` 同时匹配 `errors.Is(err, context.DeadlineExceeded)` 与 `ErrTimeout`。`WaitRunStrict` 在终态失败时额外返回 `*TaskFailedError`。
+- 分页：`ListSessionsPage(ctx, PageOptions{Limit, Cursor})` 返回 `SessionPage{Sessions, NextCursor}`；`IterSessions(ctx, pageSize, fn)` 遍历全部页；`ListSessions(ctx)` 不带分页参数保持原行为。
+- 订阅：`sub, err := client.SubscribeEvents(ctx, EventFilter{SessionID: sid, RunID: rid})`，通过 `for ev := range sub.Events()` 或 `sub.Next(ctx)` 消费，结束后 `sub.Close()`（可重复调用）。
 
-## 离线回归
+## 资源回收与跨平台说明
 
-下列测试通过真实子进程握手、打开两个会话并匹配各自的终态，同时校验工作区范围和进程退出。测试用临时数据目录，分别覆盖未配置模型、回环模型成功和取消活动运行。需要 Python、Node.js 和 Go。
+- 三客户端连接关闭、超时或协议失败都会清理挂起请求表；半帧 EOF（输出半行 JSON 后退出）归类为 `DisconnectedError`/`Disconnected` 类错误；协议畸形与超大行归类为 `ProtocolError`。
+- 测试避免硬编码 POSIX `kill -9`：POSIX 下验证 SIGKILL 路径，Windows 下使用 `process.kill()` / `Process.Kill()` / 子进程自退出等跨平台方式终止进程。路径测试覆盖 Windows 反斜杠路径字符串、中文目录与带空格目录（含复制到中文/空格目录的可执行文件作为 `cwd`/可执行路径启动）。
+
+## 离线回归与共享一致性样本
+
+三语言共用 `bindings/fixtures/` 下的 JSON 样本：
+
+- `sdk_protocol_samples.json`：历史 JSON 样本、未知可选字段容忍、`last_seq` 大整数十进制字符串往返、幂等参数 wire 字段名。
+- `sdk_error_cases.json`：结构化错误码 → 各语言异常/错误类型、`category` 映射用例（通过假子进程走真实 JSON-RPC 错误帧映射验证）。
+- `sdk_version_cases.json`：与 `djg_protocol::ProtocolVersion::supports` 一致的版本兼容矩阵。Rust 侧 `crates/djg-protocol/tests/sdk_fixtures.rs` 也加载同一目录文件断言。
+- `fake_stdio_server.py`：各语言测试共用的可控假 stdio 服务端，用于模拟超大行、半帧 EOF、非法 JSON、未知/迟到响应 id、无响应进程与异常退出。
+
+一条命令跑完三语言真实子进程测试（分别跑无模型配置、回环模型成功与取消活动运行两个阶段）：
 
 ```sh
+cargo build --locked -p djg-cli
 python3 -B bindings/test_sdk.py target/debug/djg
 ```
+
+不传参数时默认查找 `target/debug/djg`（Windows 自动查找 `djg.exe`）。测试全部使用临时数据目录 `DAJIEGUO_HOME`，不会读写真实 `~/.dajieguo`。CI 的 `sdk` job 在 Linux、macOS、Windows 上自动执行这套回归（macOS/Linux 与有 gcc 的环境跑 `go test -race`）。

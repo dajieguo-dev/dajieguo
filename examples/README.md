@@ -106,6 +106,6 @@ python3 -B scripts/check-standalone-sdk.py \
   --rev 4cdbcb527597b14b820d7622e9ff8b87aad48c780270133fa89f424efc54ac33
 ```
 
-Expect three runs with one write apiece, matching file digests, checkpoint restoration, a failed verification for the model's false claim, policy denials, and zero requests when the task exceeds its budget. The run uses a scripted model and requires zero approvals.
+Expect three runs with one write apiece, matching file digests, checkpoint restoration, rejection of the sneaky `total != 49` implementation by the host verifier (which checks equivalence to `total >= 50`, monotonicity, and boundary/negative/larger amounts in addition to 49/50/51), a failed verification for the model's false claim, policy denials, and zero requests when the task exceeds its budget. The run uses a scripted model and requires zero approvals.
 
-预期结果包括连续三次各写入一次且文件摘要一致、成功恢复检查点、模型虚报被独立验证识别、受限操作被拒绝，以及预算不足时零请求。示例使用脚本模型，全程零审批。
+预期结果包括连续三次各写入一次且文件摘要一致、成功恢复检查点、`total != 49` 反例被宿主验证器拒绝（宿主验证除 49/50/51 外还检查与 `total >= 50` 的语义等价、单调性以及边界/负数/更大金额样本）、模型虚报被独立验证识别、受限操作被拒绝，以及预算不足时零请求。示例使用脚本模型，全程零审批。

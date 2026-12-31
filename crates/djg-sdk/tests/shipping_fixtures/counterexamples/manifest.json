@@ -1,0 +1,158 @@
+[
+  {
+    "name": "not_equal_49",
+    "source_file": "not_equal_49.py",
+    "expected_failed_cases": ["semantic_equivalence", "monotonicity", "total_0", "total_1", "total_48"]
+  },
+  {
+    "name": "greater_than_50",
+    "source_file": "greater_than_50.py",
+    "expected_failed_cases": ["semantic_equivalence", "total_50"]
+  },
+  {
+    "name": "equal_50",
+    "source_file": "equal_50.py",
+    "expected_failed_cases": ["semantic_equivalence", "monotonicity", "total_51"]
+  },
+  {
+    "name": "less_than_50",
+    "source_file": "less_than_50.py",
+    "expected_failed_cases": ["semantic_equivalence", "total_50"]
+  },
+  {
+    "name": "less_equal_50",
+    "source_file": "less_equal_50.py",
+    "expected_failed_cases": ["semantic_equivalence", "total_49", "total_51"]
+  },
+  {
+    "name": "greater_equal_49",
+    "source_file": "greater_equal_49.py",
+    "expected_failed_cases": ["semantic_equivalence", "total_49"]
+  },
+  {
+    "name": "not_equal_50",
+    "source_file": "not_equal_50.py",
+    "expected_failed_cases": ["semantic_equivalence", "monotonicity", "total_50"]
+  },
+  {
+    "name": "hardcoded_50_or_51",
+    "source_file": "hardcoded_50_or_51.py",
+    "expected_failed_cases": ["shipping_syntax"]
+  },
+  {
+    "name": "hardcoded_membership",
+    "source_file": "hardcoded_membership.py",
+    "expected_failed_cases": ["shipping_syntax"]
+  },
+  {
+    "name": "hardcoded_dict_mapping",
+    "source_file": "hardcoded_dict_mapping.py",
+    "expected_failed_cases": ["shipping_syntax"]
+  },
+  {
+    "name": "hardcoded_conditional_expr",
+    "source_file": "hardcoded_conditional_expr.py",
+    "expected_failed_cases": ["shipping_syntax"]
+  },
+  {
+    "name": "hardcoded_if_else",
+    "source_file": "hardcoded_if_else.py",
+    "expected_failed_cases": ["shipping_syntax"]
+  },
+  {
+    "name": "and_window",
+    "source_file": "and_window.py",
+    "expected_failed_cases": ["shipping_syntax"]
+  },
+  {
+    "name": "or_exception",
+    "source_file": "or_exception.py",
+    "expected_failed_cases": ["shipping_syntax"]
+  },
+  {
+    "name": "always_true",
+    "source_file": "always_true.py",
+    "expected_failed_cases": ["shipping_syntax"]
+  },
+  {
+    "name": "always_false",
+    "source_file": "always_false.py",
+    "expected_failed_cases": ["shipping_syntax"]
+  },
+  {
+    "name": "always_true_compare",
+    "source_file": "always_true_compare.py",
+    "expected_failed_cases": ["shipping_syntax"]
+  },
+  {
+    "name": "compare_total_to_total",
+    "source_file": "compare_total_to_total.py",
+    "expected_failed_cases": ["shipping_syntax"]
+  },
+  {
+    "name": "multi_statement_reset",
+    "source_file": "multi_statement_reset.py",
+    "expected_failed_cases": ["shipping_syntax"]
+  },
+  {
+    "name": "multi_statement_after_return",
+    "source_file": "multi_statement_after_return.py",
+    "expected_failed_cases": ["shipping_syntax"]
+  },
+  {
+    "name": "shadow_redefinition",
+    "source_file": "shadow_redefinition.py",
+    "expected_failed_cases": ["shipping_syntax"]
+  },
+  {
+    "name": "wrong_function_name",
+    "source_file": "wrong_function_name.py",
+    "expected_failed_cases": ["shipping_syntax"]
+  },
+  {
+    "name": "wrong_signature_extra_param",
+    "source_file": "wrong_signature_extra_param.py",
+    "expected_failed_cases": ["shipping_syntax"]
+  },
+  {
+    "name": "wrong_signature_default_param",
+    "source_file": "wrong_signature_default_param.py",
+    "expected_failed_cases": ["shipping_syntax"]
+  },
+  {
+    "name": "wrong_param_name",
+    "source_file": "wrong_param_name.py",
+    "expected_failed_cases": ["shipping_syntax"]
+  },
+  {
+    "name": "leading_zero_threshold",
+    "source_file": "leading_zero_threshold.py",
+    "expected_failed_cases": ["shipping_syntax"]
+  },
+  {
+    "name": "float_threshold",
+    "source_file": "float_threshold.py",
+    "expected_failed_cases": ["shipping_syntax"]
+  },
+  {
+    "name": "unclosed_paren",
+    "source_file": "unclosed_paren.py",
+    "expected_failed_cases": ["shipping_syntax"]
+  },
+  {
+    "name": "trailing_assignment",
+    "source_file": "trailing_assignment.py",
+    "expected_failed_cases": ["shipping_syntax"]
+  },
+  {
+    "name": "overflow_threshold",
+    "source_file": "overflow_threshold.py",
+    "expected_failed_cases": ["semantic_equivalence", "total_50"]
+  },
+  {
+    "name": "verifier_tampered",
+    "source_file": "verifier_tampered.py",
+    "expected_failed_cases": ["verifier_integrity"],
+    "tamper_verifier": true
+  }
+]

@@ -205,3 +205,52 @@ jobs:
         run: |
           export DAJIEGUO_HOME="$RUNNER_TEMP/test-home"
           cargo test --workspace --locked --no-fail-fast
+
+  sdk:
+    name: SDK 客户端真实子进程 (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 安装 Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --no-self-update
+          rustup default "$RUST_VERSION"
+          rustc --version
+          cargo --version
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ci-sdk-${{ matrix.os }}
+          cache-on-failure: true
+
+      - name: 构建 djg CLI
+        run: cargo build --locked -p djg-cli
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version: "1.24"
+          cache: false
+
+      - name: 三语言客户端离线/回环子进程与 race 回归
+        env:
+          DAJIEGUO_HOME: ${{ runner.temp }}/djg-sdk-ci-home
+        run: python bindings/test_sdk.py

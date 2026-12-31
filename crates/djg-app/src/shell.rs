@@ -39,6 +39,7 @@ actions!(
         OpenWebsite,
         OpenPrivacy,
         OpenHelp,
+        ExportDiagnostics,
         CloseWindow,
         MinimizeWindow,
         ZoomWindow,
@@ -1022,6 +1023,10 @@ pub fn install(model: Entity<Model>, cx: &mut App) {
     cx.on_action(|_: &OpenWebsite, cx| cx.open_url(links::SITE));
     cx.on_action(|_: &OpenHelp, cx| cx.open_url(links::HELP));
     cx.on_action(|_: &OpenPrivacy, cx| cx.open_url(links::PRIVACY));
+    cx.on_action(|_: &ExportDiagnostics, cx| {
+        let model = model_of(cx);
+        in_active_window(cx, move |window, cx| crate::diagnostics::open_export(model.clone(), window, cx));
+    });
     cx.on_action(|_: &NewChat, cx| {
         let model = model_of(cx);
         model.update(cx, |m, cx| m.new_chat(cx));
@@ -1367,6 +1372,8 @@ pub fn install_menus(cx: &mut App) {
             MenuItem::action(::djg_l10n::t!("使用指南"), OpenHelp),
             MenuItem::action(::djg_l10n::t!("大结果官网"), OpenWebsite),
             MenuItem::action(::djg_l10n::t!("隐私说明"), OpenPrivacy),
+            MenuItem::separator(),
+            MenuItem::action(::djg_l10n::t!("导出诊断包…"), ExportDiagnostics),
         ]),
     ]);
 }

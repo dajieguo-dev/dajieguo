@@ -73,6 +73,21 @@ pub enum ClientRequest {
     RunStart {
         session_id: String,
         text: String,
+        /// 幂等键：同一服务进程内重复提交相同键与参数直接返回原运行，不重复执行。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idempotency_key: Option<String>,
+    },
+    #[serde(rename = "run/status", alias = "run_status")]
+    RunStatus {
+        run_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+    },
+    #[serde(rename = "run/result", alias = "run_result")]
+    RunResult {
+        run_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
     },
     #[serde(rename = "run/cancel", alias = "run_cancel")]
     RunCancel {
@@ -108,6 +123,17 @@ pub enum ClientRequest {
         session_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         after_seq: Option<WireRevision>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subscription_id: Option<String>,
+    },
+    #[serde(rename = "event/unsubscribe", alias = "event_unsubscribe")]
+    EventUnsubscribe {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subscription_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
     },
 }
 
@@ -123,6 +149,9 @@ pub enum ClientErrorCode {
     Unauthorized,
     NotSupported,
     Internal,
+    RunNotFound,
+    ResultExpired,
+    TaskFailed,
 }
 
 /// 结构化错误载荷（禁止包含凭据、完整配置或内部推理）。
@@ -152,6 +181,8 @@ pub enum ClientResponse {
     },
     Sessions {
         sessions: Vec<SessionSummary>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_cursor: Option<String>,
     },
     RunAccepted {
         session_id: String,
@@ -166,6 +197,8 @@ pub enum ClientResponse {
     Subscribed {
         session_id: String,
         watermark_seq: WireRevision,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subscription_id: Option<String>,
     },
     Ok,
     Error {
@@ -195,7 +228,12 @@ pub enum ClientNotification {
         payload: Option<Value>,
     },
     /// 瞬态流式文本增量（与已提交记录分开传递）。
-    LiveTextDelta { session_id: String, delta: String },
+    LiveTextDelta {
+        session_id: String,
+        delta: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
+    },
     /// 重试时清空当前步骤临时流式内容。
     LiveReset { session_id: String },
     /// 需要用户审批的工具调用。
@@ -209,7 +247,8 @@ pub enum ClientNotification {
     },
     /// 需要用户回答的问题。
     QuestionRequested { interaction_id: String, session_id: String, root_session_id: String, call_id: String },
-    /// 运行终态。
+    /// 运行终态。`run/status` 与 `run/result` 的查询结果也复用该结构，
+    /// 未结束时 `status` 为 `"running"` 且不附终态专属字段。
     RunFinished {
         session_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -219,6 +258,26 @@ pub enum ClientNotification {
         finish_reason: Option<FinishReason>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text: Option<String>,
+        /// 本轮模型请求（助手回复步）次数。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_count: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total_tokens: Option<u64>,
+        /// 按当前生效单价累计的费用（`currency` 指定货币单位，通常为 USD；未定价时省略）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cost: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        currency: Option<String>,
+        /// 限制/提前终止原因（如预算、步数、长度限制等机器码）。
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        restrictions: Vec<String>,
+        /// `TurnFinished` 附带的结构化失败类别。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure: Option<String>,
     },
 }
 
@@ -247,7 +306,14 @@ mod tests {
             ClientRequest::SessionCreate { workspace: "/tmp/ws".into() },
             ClientRequest::SessionList,
             ClientRequest::SessionResume { session_id: "s1".into() },
-            ClientRequest::RunStart { session_id: "s1".into(), text: "fix bug".into() },
+            ClientRequest::RunStart { session_id: "s1".into(), text: "fix bug".into(), idempotency_key: None },
+            ClientRequest::RunStart {
+                session_id: "s1".into(),
+                text: "retry".into(),
+                idempotency_key: Some("req-1".into()),
+            },
+            ClientRequest::RunStatus { run_id: "r1".into(), session_id: Some("s1".into()) },
+            ClientRequest::RunResult { run_id: "r1".into(), session_id: None },
             ClientRequest::RunCancel {
                 target: ClientRunTarget {
                     root_session_id: "s1".into(),
@@ -268,7 +334,13 @@ mod tests {
                 root_session_id: "s1".into(),
                 answers: None,
             },
-            ClientRequest::EventSubscribe { session_id: "s1".into(), after_seq: Some(big_rev) },
+            ClientRequest::EventSubscribe {
+                session_id: "s1".into(),
+                after_seq: Some(big_rev),
+                run_id: None,
+                subscription_id: Some("sub-1".into()),
+            },
+            ClientRequest::EventUnsubscribe { subscription_id: Some("sub-1".into()), session_id: None },
         ];
         for req in samples {
             let wire = serde_json::to_value(&req).unwrap();

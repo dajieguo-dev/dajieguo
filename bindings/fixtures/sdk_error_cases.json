@@ -1,0 +1,55 @@
+{
+  "cases": [
+    {
+      "name": "result_expired",
+      "error": { "code": -32010, "message": "run result expired", "data": { "client_code": "result_expired" } },
+      "expected_class": "ResultExpiredError",
+      "expected_category": "result_expired",
+      "client_code": "result_expired",
+      "rpc_code": -32010
+    },
+    {
+      "name": "run_not_found",
+      "error": { "code": -32010, "message": "run not found", "data": { "client_code": "run_not_found" } },
+      "expected_class": "RunNotFoundError",
+      "expected_category": "run_not_found",
+      "client_code": "run_not_found",
+      "rpc_code": -32010
+    },
+    {
+      "name": "task_failed",
+      "error": { "code": -32010, "message": "task failed", "data": { "client_code": "task_failed" } },
+      "expected_class": "TaskFailedError",
+      "expected_category": "task_failed",
+      "client_code": "task_failed",
+      "rpc_code": -32010
+    },
+    {
+      "name": "generic_rpc_with_data",
+      "error": {
+        "code": -32010,
+        "message": "model recipient changed",
+        "data": { "client_code": "unauthorized", "detail": "policy" }
+      },
+      "expected_class": "RpcError",
+      "expected_category": "rpc",
+      "client_code": "unauthorized",
+      "rpc_code": -32010,
+      "data_detail": "policy"
+    },
+    {
+      "name": "no_client_code",
+      "error": { "code": -32602, "message": "invalid params", "data": {} },
+      "expected_class": "RpcError",
+      "expected_category": "rpc",
+      "rpc_code": -32602
+    }
+  ],
+  "local_classes": {
+    "TimeoutError": "timeout",
+    "DisconnectedError": "disconnected",
+    "ProtocolError": "protocol",
+    "TaskFailedError": "task_failed",
+    "ResultExpiredError": "result_expired"
+  }
+}

@@ -17,6 +17,26 @@ fn rejected(call: ToolCall, out: ToolOutput, started: Instant) -> Body {
     Box::pin(std::future::ready(Completed { call, out, post: None, started }))
 }
 
+fn note_restriction(
+    session: &Session,
+    run_id: Option<uuid::Uuid>,
+    call: &ToolCall,
+    kind: crate::LimitationKind,
+    message: &str,
+) {
+    crate::restriction::record_restriction(
+        &session.id,
+        run_id,
+        crate::restriction::RestrictionDetail {
+            tool: call.name.clone(),
+            call_id: Some(call.id.clone()),
+            kind,
+            message: message.to_owned(),
+            run_id,
+        },
+    );
+}
+
 impl Agent {
     pub(super) async fn execute_calls(&self, calls: Vec<ToolCall>, cancel: &CancellationToken, ts: &mut TurnState) {
         let settings = self.0.harness.settings_for(&self.0.session.meta());
@@ -196,6 +216,10 @@ impl Agent {
             }
         }
         self.record_result(&done.call, done.out, done.started, cancel).await;
+        if let Err(e) = crate::recovery::close_write_intent(&self.0.session.artifact_dir(), &done.call.id, "completed")
+        {
+            log::warn!("关闭工具写前意图记录失败 {}: {e}", done.call.id);
+        }
     }
     pub(super) fn interrupt_remaining(&self, calls: &[ToolCall]) {
         let kinds = calls
@@ -266,15 +290,13 @@ impl Agent {
                     },
                 )
                 .await;
-            return rejected(
-                call.clone(),
-                ToolOutput::err(::djg_l10n::t!(
-                    "工具「{}」不存在，或在当前模式下不可用。可用工具：{}",
-                    call.name,
-                    names.join(", ")
-                )),
-                started,
-            );
+            let out = ToolOutput::err(::djg_l10n::t!(
+                "工具「{}」不存在，或在当前模式下不可用。可用工具：{}",
+                call.name,
+                names.join(", ")
+            ));
+            note_restriction(session, self.run_id(), &call, crate::LimitationKind::InvalidArguments, &out.text);
+            return rejected(call.clone(), out, started);
         };
         let kind = tool.kind();
 
@@ -291,7 +313,9 @@ impl Agent {
                     },
                 )
                 .await;
-            return rejected(call, ToolOutput::err(::djg_l10n::t!("工具定义已变化，请重新发起调用。")), started);
+            let out = ToolOutput::err(::djg_l10n::t!("工具定义已变化，请重新发起调用。"));
+            note_restriction(session, self.run_id(), &call, crate::LimitationKind::PermissionDenied, &out.text);
+            return rejected(call, out, started);
         }
         if call.args_invalid() {
             session
@@ -308,13 +332,11 @@ impl Agent {
                 .await;
             let raw = recorded_call.arguments.as_str().unwrap_or_default();
             let preview: String = raw.chars().take(200).collect();
-            return rejected(
-                call,
-                ToolOutput::err(
-                    ::djg_l10n::t!("工具参数不是合法的 JSON（输出可能被截断）：{preview}\n请重新生成完整且合法的 JSON 参数。"; preview: preview),
-                ),
-                started,
+            let out = ToolOutput::err(
+                ::djg_l10n::t!("工具参数不是合法的 JSON（输出可能被截断）：{preview}\n请重新生成完整且合法的 JSON 参数。"; preview: preview),
             );
+            note_restriction(session, self.run_id(), &call, crate::LimitationKind::InvalidArguments, &out.text);
+            return rejected(call, out, started);
         }
 
         // 项目上下文的排除规则：碰到被排除的路径就不执行，也不去读它的内容（连审批预览都不生成）
@@ -331,6 +353,7 @@ impl Agent {
                     },
                 )
                 .await;
+            note_restriction(session, self.run_id(), &call, crate::LimitationKind::PermissionDenied, &reason);
             return rejected(call, ToolOutput::err(reason), started);
         }
 
@@ -380,18 +403,78 @@ impl Agent {
             }
         }
 
+        let self_run_id = self.run_id();
+        let policy_revision = if kind == ToolKind::Edit || descriptor.capabilities.has(crate::ToolEffect::Write) {
+            h.policy_revision(&meta.root_id())
+        } else {
+            0
+        };
+        let conflict_entries: Vec<(std::path::PathBuf, Option<[u8; 32]>)> =
+            if kind == ToolKind::Edit || descriptor.capabilities.has(crate::ToolEffect::Write) {
+                let mut paths = pending.intent.paths.clone();
+                if paths.is_empty()
+                    && let Some(raw) = call.arguments.get("path").and_then(|v| v.as_str())
+                {
+                    paths.push(crate::tool::resolve_path(&cx.workspace, raw));
+                }
+                paths
+                    .into_iter()
+                    .map(|p| {
+                        let d = cx.observer.observed_digest(&p);
+                        (p, d)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        let ws_policy = crate::workspace_guard::WorkspaceWriteTracker::global().policy_for(&meta.root_id());
+        let conflict_root = cx.root_run_id.or(self_run_id);
+
         let cancel = cancel.clone();
         let session = session.clone();
         Box::pin(async move {
+            let conflict_check = if denied.is_none() && !cancel.is_cancelled() && !conflict_entries.is_empty() {
+                Some(crate::workspace_guard::WorkspaceWriteTracker::global().check_writes(
+                    &cx.workspace,
+                    &cx.session.id,
+                    conflict_root,
+                    ws_policy,
+                    &conflict_entries,
+                ))
+            } else {
+                None
+            };
             let out = match denied {
-                Some(reason) => ToolOutput::err(reason),
-                None if cancel.is_cancelled() => ToolOutput::err(::djg_l10n::t!("任务已中断。")),
+                Some(reason) => {
+                    let classified = crate::restriction::classify_tool_error(&call.name, &reason, false);
+                    let kind = match classified {
+                        crate::LimitationKind::BudgetExceeded | crate::LimitationKind::InvalidArguments => classified,
+                        _ => crate::LimitationKind::PermissionDenied,
+                    };
+                    note_restriction(&session, self_run_id, &call, kind, &reason);
+                    ToolOutput::err(reason)
+                }
+                None if cancel.is_cancelled() => {
+                    let msg = ::djg_l10n::t!("任务已中断。");
+                    note_restriction(&session, self_run_id, &call, crate::LimitationKind::Cancelled, msg);
+                    ToolOutput::err(msg)
+                }
+                None if conflict_check.as_ref().is_some_and(|d| !d.allowed) => {
+                    let msg = conflict_check
+                        .as_ref()
+                        .map(|d| d.conflicts.iter().map(|c| c.message.as_str()).collect::<Vec<_>>().join("; "))
+                        .unwrap_or_else(|| "workspace conflict".into());
+                    note_restriction(&session, self_run_id, &call, crate::LimitationKind::WorkspaceConflict, &msg);
+                    ToolOutput::err(msg)
+                }
                 None if cx
                     .harness
                     .resolve_tool(&call.name, &session.meta())
                     .is_none_or(|current| current.descriptor.identity != descriptor.identity) =>
                 {
-                    ToolOutput::err(::djg_l10n::t!("工具定义已变化，请重新发起调用。"))
+                    let msg = ::djg_l10n::t!("工具定义已变化，请重新发起调用。");
+                    note_restriction(&session, self_run_id, &call, crate::LimitationKind::PermissionDenied, msg);
+                    ToolOutput::err(msg)
                 }
                 None if descriptor.capabilities.has(crate::ToolEffect::Write)
                     && (pending
@@ -402,30 +485,109 @@ impl Agent {
                         .any(|(path, original)| original != path.canonicalize().ok())
                         || tool.intent(&call.arguments, &cx).detail != pending.intent.detail) =>
                 {
-                    ToolOutput::err(::djg_l10n::t!("文件在审批期间发生变化，请重新读取并申请修改。"))
+                    let msg = ::djg_l10n::t!("文件在审批期间发生变化，请重新读取并申请修改。");
+                    note_restriction(&session, self_run_id, &call, crate::LimitationKind::PermissionDenied, msg);
+                    ToolOutput::err(msg)
                 }
                 None if descriptor.capabilities.effects.iter().any(|effect| {
                     use crate::ToolEffect::*;
                     matches!(effect, Write | Execute | Computer | Browser | External)
                 }) && session.save_error().is_some() =>
                 {
-                    ToolOutput::err(::djg_l10n::t!("会话记录尚未保存，已暂停会产生改动的操作。"))
+                    let msg = ::djg_l10n::t!("会话记录尚未保存，已暂停会产生改动的操作。");
+                    note_restriction(&session, self_run_id, &call, crate::LimitationKind::ExecutionFailed, msg);
+                    ToolOutput::err(msg)
                 }
                 None => {
-                    let exec = tool.execute(call.arguments.clone(), cx.clone());
-                    tokio::pin!(exec);
-                    tokio::select! {
-                        out = &mut exec => out,
-                        _ = cancel.cancelled() => {
-                            // 给工具 3 秒做清理（杀子进程等），之后强行丢弃。
-                            match tokio::time::timeout(Duration::from_secs(3), &mut exec).await {
-                                Ok(out) => out,
-                                Err(_) => ToolOutput::err(::djg_l10n::t!("[已中断]")),
+                    if let Some(decision) = &conflict_check
+                        && !decision.conflicts.is_empty()
+                    {
+                        for c in &decision.conflicts {
+                            log::warn!("跨会话工作区写入冲突警告：{}", c.message);
+                            session
+                                .append_async_for_run(
+                                    self_run_id,
+                                    EventKind::Notice { level: crate::NoticeLevel::Warn, text: c.message.clone() },
+                                )
+                                .await;
+                        }
+                    }
+                    let needs_intent = crate::recovery::is_file_write_tool(&call.name, kind)
+                        || descriptor.capabilities.has(crate::ToolEffect::Write);
+                    let intent_error = if needs_intent {
+                        let (path, expected) = crate::recovery::expected_file_change(
+                            &call.name,
+                            &call.arguments,
+                            &cx.workspace,
+                            &pending.intent.paths,
+                        );
+                        let record = crate::recovery::WriteIntentRecord {
+                            session_id: session.id.clone(),
+                            run_id: self_run_id,
+                            call_id: call.id.clone(),
+                            tool: call.name.clone(),
+                            path,
+                            expected,
+                            policy_revision,
+                            permission_mode: session.meta().permission_mode,
+                            created_at_ms: chrono::Utc::now().timestamp_millis(),
+                            closed: false,
+                            resolution: None,
+                        };
+                        crate::recovery::begin_write_intent(&session.artifact_dir(), &record).err()
+                    } else {
+                        None
+                    };
+                    if let Some(err) = intent_error {
+                        let msg = ::djg_l10n::t!("无法记录写入前恢复意图，已拒绝执行写入：{err}"; err: err);
+                        note_restriction(&session, self_run_id, &call, crate::LimitationKind::ExecutionFailed, &msg);
+                        ToolOutput::err(msg)
+                    } else {
+                        let exec = tool.execute(call.arguments.clone(), cx.clone());
+                        tokio::pin!(exec);
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => {
+                                // 给工具 3 秒做清理（杀子进程等），之后强行丢弃。
+                                match tokio::time::timeout(Duration::from_secs(3), &mut exec).await {
+                                    Ok(out) => out,
+                                    Err(_) => ToolOutput::err(::djg_l10n::t!("[已中断]")),
+                                }
                             }
+                            out = &mut exec => out,
                         }
                     }
                 }
             };
+
+            if out.is_error {
+                // 分支内已按明确来源写入过分类；这里只给执行体自身返回的错误兜底（用通用分类）。
+                let already = crate::restriction::restrictions_for_run(&session.id, self_run_id.unwrap_or_default())
+                    .into_iter()
+                    .any(|d| d.call_id.as_deref() == Some(call.id.as_str()));
+                if !already {
+                    note_restriction(
+                        &session,
+                        self_run_id,
+                        &call,
+                        crate::restriction::classify_tool_error(&call.name, &out.text, cancel.is_cancelled()),
+                        &out.text,
+                    );
+                }
+            } else if kind == ToolKind::Edit || descriptor.capabilities.has(crate::ToolEffect::Write) {
+                // 成功写入后更新会话观察基准与进程级最近写入者（自定义写工具也能受益）。
+                for (path, _) in &conflict_entries {
+                    if let Ok(bytes) = std::fs::read(path) {
+                        cx.observer.record_content(path, &bytes);
+                        crate::workspace_guard::WorkspaceWriteTracker::global().record_write_hash(
+                            &session.id,
+                            path,
+                            &cx.workspace,
+                            crate::sha256_hex(&bytes),
+                        );
+                    }
+                }
+            }
 
             Completed { call, out, post: Some((pending, cx)), started }
         })

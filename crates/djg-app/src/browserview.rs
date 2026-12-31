@@ -12,6 +12,7 @@
 //!   `async_channel` 把工具层的异步指令转发到 GPUI 前台任务执行。
 
 mod capture;
+mod downloads;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -20,7 +21,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use djg_plugins::browser::snapshot_js::INIT_SCRIPT;
-use djg_plugins::browser::{BrowserBackend, BrowserCommand, BrowserReply, decode_result, denied_host, normalize_url};
+use djg_plugins::browser::{
+    BrowserBackend, BrowserCommand, BrowserReply, decode_result, denied_host, display_url, normalize_url,
+};
 use gpui_kit::base::{GlobalState, Root, RootPlugin};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme, Sizable, WindowExt};
@@ -209,6 +212,7 @@ fn reconcile_webviews(window: &mut Window, cx: &mut App) {
 enum ViewEvent {
     TitleChanged(String),
     SameDocument,
+    Download,
     Blocked(String),
     Popup(String),
     #[cfg(target_os = "linux")]
@@ -225,6 +229,8 @@ pub struct BrowserView {
     loading: bool,
     awaiting_history: bool,
     agent_busy: bool,
+    downloads: downloads::Downloads,
+    control_epoch: u64,
     last_error: Option<String>,
     pending_url: Option<String>,
     webview: Option<WebView>,
@@ -296,6 +302,8 @@ impl BrowserView {
             loading: true,
             awaiting_history: false,
             agent_busy: false,
+            downloads: downloads::Downloads::default(),
+            control_epoch: 0,
             last_error: None,
             pending_url: Some(start_url),
             webview: None,
@@ -323,6 +331,23 @@ impl BrowserView {
             self.agent_busy = busy;
             cx.notify();
         }
+    }
+
+    // 手工打开的页面默认不共享。接管时让仍在途的读取、等待和截图结果失效。
+    fn toggle_control(&mut self, cx: &mut Context<Self>) {
+        let shared = cx.global::<SharedWebContext>();
+        let session = shared.model.read(cx).selected().map(str::to_owned);
+        let shared = cx.global_mut::<SharedWebContext>();
+        self.control_epoch = self.control_epoch.wrapping_add(1);
+        self.downloads.revoke();
+        self.agent_busy = false;
+        if shared.owners.remove(&self.tab_id).is_some() {
+            shared.targets.retain(|_, id| *id != self.tab_id);
+        } else if let Some(session) = session {
+            shared.targets.insert(session.clone(), self.tab_id);
+            shared.owners.insert(self.tab_id, session);
+        }
+        cx.notify();
     }
 
     /// 导航到已规范化的 URL。
@@ -406,6 +431,15 @@ impl BrowserView {
                 self.page_title = title;
                 cx.global::<SharedWebContext>().model.clone().update(cx, |_, cx| cx.notify());
             }
+            ViewEvent::Download => {
+                if self.loading {
+                    self.loading = false;
+                    if let Some(url) = self.webview.as_ref().and_then(|wv| wv.url().ok()) {
+                        self.current_url = url.clone();
+                        self.url_input.update(cx, |s, cx| s.set_value(url, window, cx));
+                    }
+                }
+            }
             ViewEvent::SameDocument => {
                 // 页内历史和锚点跳转可能没有加载完成事件。地址只从原生视图取，不接受网页传值。
                 if (!self.loading || self.awaiting_history)
@@ -420,7 +454,7 @@ impl BrowserView {
             }
             ViewEvent::Blocked(url) => {
                 self.loading = false;
-                self.last_error = Some(::djg_l10n::t!("浏览器已阻止访问 {url}。";url:url));
+                self.last_error = Some(::djg_l10n::t!("浏览器已阻止访问 {url}。";url:display_url(&url)));
             }
             #[cfg(target_os = "linux")]
             ViewEvent::Close => {
@@ -438,6 +472,7 @@ impl BrowserView {
                 }
             }
             ViewEvent::LoadStarted(url) => {
+                self.downloads.revoke();
                 self.awaiting_history = false;
                 self.last_error = None;
                 self.loading = true;
@@ -490,12 +525,17 @@ impl BrowserView {
                     && denied_host(url, &config.get().permissions.deny).is_none())
         };
         if !allowed(&initial) {
-            self.last_error = Some(::djg_l10n::t!("浏览器已阻止访问 {url}。";url:initial));
+            self.last_error = Some(::djg_l10n::t!("浏览器已阻止访问 {url}。";url:display_url(&initial)));
             self.loading = false;
             cx.notify();
             return;
         }
         let allow_popup = allowed.clone();
+        let check_download = allowed.clone();
+        let allow_download = move |url: &str| {
+            let source = url.strip_prefix("blob:").unwrap_or(url);
+            source != DEFAULT_URL && check_download(source)
+        };
 
         let builder = {
             let shared = cx.global_mut::<SharedWebContext>();
@@ -520,7 +560,7 @@ impl BrowserView {
                     }
                 })
                 .with_navigation_handler(move |url| {
-                    if allowed(&url) {
+                    if allowed(&url) || url.strip_prefix("blob:").is_some_and(&allowed) {
                         return true;
                     }
                     let _ = tx_nav.try_send(ViewEvent::Blocked(url));
@@ -540,9 +580,11 @@ impl BrowserView {
         #[cfg(target_os = "linux")]
         let result = linux_view(builder, window, &mut self.popup, self.events_tx.clone());
         #[cfg(not(target_os = "linux"))]
-        let result = builder.build_as_child(window);
+        let result = self.downloads.attach(builder, self.events_tx.clone(), allow_download).build_as_child(window);
         match result {
             Ok(wv) => {
+                #[cfg(target_os = "linux")]
+                self.downloads.attach(&wv, self.events_tx.clone(), allow_download);
                 self.webview = Some(wv);
                 self.last_bounds = Some(bounds);
                 self.last_viewport = Some(viewport);
@@ -661,6 +703,10 @@ impl Render for BrowserView {
         )
         .size_full();
 
+        let shared = cx.try_global::<SharedWebContext>();
+        let controlled = shared.is_some_and(|s| s.owners.contains_key(&self.tab_id));
+        let has_session = shared.is_some_and(|s| s.model.read(cx).selected().is_some());
+        let download = self.downloads.status();
         let toolbar = h_flex()
             .w_full()
             .h(px(40.))
@@ -696,8 +742,40 @@ impl Render for BrowserView {
                     .tooltip(::djg_l10n::t!("刷新"))
                     .on_click(cx.listener(|this, _, _, cx| this.history_ui("reload", cx))),
             )
-            .when(self.agent_busy, |bar| bar.child(div().text_xs().child(::djg_l10n::t!("Agent 正在操作此页面…"))))
+            .child(
+                Button::new(("browser-control", self.tab_id))
+                    .xsmall()
+                    .outline()
+                    .disabled(!controlled && !has_session)
+                    .label(if controlled {
+                        ::djg_l10n::t!("我来接管")
+                    } else {
+                        ::djg_l10n::t!("交给当前对话")
+                    })
+                    .tooltip(if controlled {
+                        ::djg_l10n::t!("暂停此标签的自动操作，登录或选择文件后可重新交给对话。")
+                    } else {
+                        ::djg_l10n::t!("允许当前对话读取和操作此标签。请先确认登录账号。")
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_control(cx))),
+            )
             .child(div().flex_1().min_w_0().child(Input::new(&self.url_input).xsmall()))
+            .child(
+                Button::new(("browser-download", self.tab_id))
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Download)
+                    .tooltip(::djg_l10n::t!("允许此标签在一分钟内下载一次到系统下载目录，再点取消。"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.downloads.arm();
+                        cx.notify();
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor().timer(Duration::from_secs(60)).await;
+                            let _ = this.update(cx, |_, cx| cx.notify());
+                        })
+                        .detach();
+                    })),
+            )
             .child(
                 Button::new(("browser-open-ext", self.tab_id))
                     .ghost()
@@ -707,7 +785,7 @@ impl Render for BrowserView {
                     .on_click(cx.listener(|this, _, _, cx| this.open_external(cx))),
             );
 
-        let agent_bar = self.loading.then(|| {
+        let agent_bar = (self.loading || self.agent_busy).then(|| {
             h_flex()
                 .w_full()
                 .px_3()
@@ -718,7 +796,11 @@ impl Render for BrowserView {
                 .border_b_1()
                 .border_color(theme.border)
                 .child(Icon::new(IconName::Bot).size_3p5().text_color(theme.foreground))
-                .child(div().flex_1().text_xs().child(::djg_l10n::t!("正在加载…")))
+                .child(div().flex_1().text_xs().child(if self.agent_busy {
+                    ::djg_l10n::t!("Agent 正在操作此页面…")
+                } else {
+                    ::djg_l10n::t!("正在加载…")
+                }))
         });
 
         let err_bar = self.last_error.clone().map(|err| {
@@ -740,6 +822,7 @@ impl Render for BrowserView {
             .bg(theme.background)
             .child(toolbar)
             .children(agent_bar)
+            .when(!download.is_empty(), |bar| bar.child(div().px_3().py_1().text_xs().truncate().child(download)))
             .children(err_bar)
             .child(div().flex_1().min_h_0().min_w_0().w_full().child(host_canvas))
     }
@@ -791,6 +874,10 @@ fn missing_tab() -> String {
     ::djg_l10n::t!("找不到可操作的浏览器标签，请用 list_tabs 核对编号或用 open_tab 新建。").into()
 }
 
+fn manual_tab() -> String {
+    ::djg_l10n::t!("此标签由用户控制。请在页面上完成操作，再点「交给当前对话」。不要索取密码或验证码。").into()
+}
+
 fn select_tab(model: &Entity<Model>, cmd: &BrowserCommand, cx: &mut App) -> Result<(TabId, u64, bool), String> {
     let requested = cmd.args.get("tab_id").and_then(Value::as_u64);
     let shared = cx.global::<SharedWebContext>();
@@ -798,14 +885,7 @@ fn select_tab(model: &Entity<Model>, cmd: &BrowserCommand, cx: &mut App) -> Resu
     let target = if let Some(n) = requested {
         Some(tabs.find(&TabKind::Browser(n)).ok_or_else(missing_tab)?)
     } else {
-        shared.targets.get(&cmd.session_id).copied().or_else(|| {
-            if !matches!(cmd.action.as_str(), "snapshot" | "screenshot" | "console_logs" | "wait_for") {
-                return None;
-            }
-            tabs.active()
-                .filter(|t| matches!(t.kind, TabKind::Browser(_)) && !shared.owners.contains_key(&t.id))
-                .map(|t| t.id)
-        })
+        shared.targets.get(&cmd.session_id).copied()
     };
     let url = cmd.args.get("url").and_then(Value::as_str).map(str::to_owned);
     let (id, n, created) = if cmd.action == "open_tab" || (cmd.action == "navigate" && target.is_none()) {
@@ -813,6 +893,9 @@ fn select_tab(model: &Entity<Model>, cmd: &BrowserCommand, cx: &mut App) -> Resu
         (id, n, true)
     } else {
         let id = target.ok_or_else(missing_tab)?;
+        if !shared.owners.contains_key(&id) {
+            return Err(manual_tab());
+        }
         if shared.owners.get(&id).is_some_and(|owner| owner != &cmd.session_id) {
             return Err(missing_tab());
         }
@@ -835,10 +918,18 @@ fn select_tab(model: &Entity<Model>, cmd: &BrowserCommand, cx: &mut App) -> Resu
 }
 
 /// 等待原生视图完成挂载和导航。只轮询状态，绝不重发可能有副作用的指令。
-async fn ready(model: &Entity<Model>, id: TabId, cx: &mut AsyncApp) -> Result<Entity<BrowserView>, String> {
+async fn ready(
+    model: &Entity<Model>,
+    id: TabId,
+    session: &str,
+    cx: &mut AsyncApp,
+) -> Result<Entity<BrowserView>, String> {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let view = cx.update(|cx| {
+            if cx.global::<SharedWebContext>().owners.get(&id).map(String::as_str) != Some(session) {
+                return Err(manual_tab());
+            }
             if model.read(cx).tabs.get(id).is_none() {
                 return Err(missing_tab());
             }
@@ -849,7 +940,7 @@ async fn ready(model: &Entity<Model>, id: TabId, cx: &mut AsyncApp) -> Result<En
                 return Err(err.clone());
             }
             if denied_host(v.current_url(), &model.read(cx).core.config.get().permissions.deny).is_some() {
-                return Err(::djg_l10n::t!("浏览器已阻止访问 {url}。";url:v.current_url()));
+                return Err(::djg_l10n::t!("浏览器已阻止访问 {url}。";url:display_url(v.current_url())));
             }
             Ok((!v.loading && v.webview.is_some()).then_some(view))
         })?;
@@ -884,13 +975,18 @@ async fn dispatch(model: &Entity<Model>, mut cmd: BrowserCommand, cx: &mut Async
                 if shared.owners.get(&t.id).is_some_and(|owner| owner != &cmd.session_id) {
                     continue;
                 }
+                if !shared.owners.contains_key(&t.id) {
+                    rows.push(json!({"tab_id":n,"active":m.tabs.active_id()==Some(t.id),"manual":true}));
+                    continue;
+                }
                 let view = workbench::browser_entity(t.id, cx);
                 let v = view.as_ref().map(|v| v.read(cx));
                 rows.push(json!({
                     "tab_id":n,
                     "active":m.tabs.active_id()==Some(t.id),
                     "target":shared.targets.get(&cmd.session_id)==Some(&t.id),
-                    "url":v.map(|v|v.current_url()),
+                    "url":v.map(|v|display_url(v.current_url())),
+                    "manual":false,
                     "title":v.map(|v|v.page_title()),
                     "loading":v.is_none_or(|v|v.loading),
                     "error":v.and_then(|v|v.last_error.as_deref())
@@ -932,11 +1028,39 @@ async fn dispatch(model: &Entity<Model>, mut cmd: BrowserCommand, cx: &mut Async
             })
         })?;
     }
-    let view = ready(model, id, cx).await?;
+    if matches!(cmd.action.as_str(), "handoff" | "download_status") {
+        return cx.update(|cx| {
+            let view = workbench::browser_entity(id, cx).ok_or_else(unavailable)?;
+            if cmd.action == "handoff" {
+                view.update(cx, |v, cx| v.toggle_control(cx));
+                return Ok(BrowserReply::text(manual_tab()));
+            }
+            Ok(BrowserReply::text(json!({"tab_id":n,"download":view.read(cx).downloads.status()}).to_string()))
+        });
+    }
+    let view = ready(model, id, &cmd.session_id, cx).await?;
+    let epoch = cx.update(|cx| view.read(cx).control_epoch);
+    let verify = |cx: &App| -> Result<(), String> {
+        if model.read(cx).tabs.get(id).is_none() {
+            return Err(missing_tab());
+        }
+        let v = view.read(cx);
+        if v.control_epoch != epoch || cx.global::<SharedWebContext>().owners.get(&id) != Some(&cmd.session_id) {
+            return Err(manual_tab());
+        }
+        if denied_host(v.current_url(), &model.read(cx).core.config.get().permissions.deny).is_some() {
+            return Err(::djg_l10n::t!("浏览器已阻止访问 {url}。";url:display_url(v.current_url())));
+        }
+        if let Some(err) = &v.last_error {
+            return Err(err.clone());
+        }
+        Ok(())
+    };
     if matches!(cmd.action.as_str(), "navigate" | "open_tab" | "switch_tab" | "back" | "forward" | "reload") {
         return Ok(cx.update(|cx| {
             BrowserReply::text(
-                json!({"tab_id":n,"url":view.read(cx).current_url(),"title":view.read(cx).page_title()}).to_string(),
+                json!({"tab_id":n,"url":display_url(view.read(cx).current_url()),"title":view.read(cx).page_title()})
+                    .to_string(),
             )
         }));
     }
@@ -948,6 +1072,7 @@ async fn dispatch(model: &Entity<Model>, mut cmd: BrowserCommand, cx: &mut Async
             _ = cx.background_executor().timer(Duration::from_secs(10)) => return Err(unavailable()),
         };
         let image = cx.background_executor().spawn(async move { capture::encode(data) }).await?;
+        cx.update(|cx| verify(cx))?;
         return Ok(BrowserReply::with_image(format!("Tab #{n}, {}×{} px", image.width, image.height), image));
     }
     if cmd.action == "screenshot" {
@@ -960,7 +1085,20 @@ async fn dispatch(model: &Entity<Model>, mut cmd: BrowserCommand, cx: &mut Async
         cmd.args["script"].as_str().ok_or_else(unavailable)?.to_owned()
     } else {
         let mut args = json!({"action":cmd.action});
-        for key in ["ref", "selector", "key", "text", "submit", "value", "direction", "amount", "clear", "offset"] {
+        for key in [
+            "ref",
+            "selector",
+            "key",
+            "text",
+            "submit",
+            "value",
+            "direction",
+            "amount",
+            "clear",
+            "offset",
+            "url_contains",
+            "state",
+        ] {
             if let Some(value) = cmd.args.get(key) {
                 args[key] = value.clone();
             }
@@ -981,9 +1119,7 @@ async fn dispatch(model: &Entity<Model>, mut cmd: BrowserCommand, cx: &mut Async
         }
         let (tx, rx) = oneshot::channel();
         cx.update(|cx| {
-            if model.read(cx).tabs.get(id).is_none() {
-                return Err(missing_tab());
-            }
+            verify(cx)?;
             view.read(cx).eval_js(&script, tx);
             Ok::<(), String>(())
         })?;
@@ -991,6 +1127,7 @@ async fn dispatch(model: &Entity<Model>, mut cmd: BrowserCommand, cx: &mut Async
             r=rx=>r.map_err(|_|unavailable())??,
             _=cx.background_executor().timer(remaining)=>return Err(timeout_error()),
         };
+        cx.update(|cx| verify(cx))?;
         if cmd.action == "eval_js" {
             if raw.trim().is_empty() {
                 return Err(::djg_l10n::t!("脚本未返回结果，请检查控制台日志。").into());
@@ -1011,10 +1148,14 @@ async fn dispatch(model: &Entity<Model>, mut cmd: BrowserCommand, cx: &mut Async
                 Some(true) => {}
             }
         }
-        if matches!(cmd.action.as_str(), "click" | "type" | "select" | "press_key") {
+        if matches!(cmd.action.as_str(), "hover" | "click" | "type" | "select" | "press_key") {
             cx.background_executor().timer(Duration::from_millis(120)).await;
-            if let Some(err) = cx.update(|cx| view.read(cx).last_error.clone()) {
-                return Err(err);
+            cx.update(|cx| verify(cx))?;
+            if cx.update(|cx| view.read(cx).loading) {
+                ready(model, id, &cmd.session_id, cx)
+                    .await
+                    .map_err(|e| ::djg_l10n::t!("动作已发出，页面状态尚未确认。请先检查结果，避免重复提交。{}", e))?;
+                cx.update(|cx| verify(cx))?;
             }
         }
         if let Some(obj) = data.as_object_mut() {

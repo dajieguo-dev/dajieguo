@@ -74,9 +74,24 @@ fn client_request_canonical_methods_and_aliases() {
             Some("session_resume"),
         ),
         (
-            ClientRequest::RunStart { session_id: "s1".into(), text: "hi".into() },
+            ClientRequest::RunStart { session_id: "s1".into(), text: "hi".into(), idempotency_key: None },
             json!({"method": "run/start", "params": {"session_id": "s1", "text": "hi"}}),
             Some("run_start"),
+        ),
+        (
+            ClientRequest::RunStart { session_id: "s1".into(), text: "hi".into(), idempotency_key: Some("k-1".into()) },
+            json!({"method": "run/start", "params": {"session_id": "s1", "text": "hi", "idempotency_key": "k-1"}}),
+            None,
+        ),
+        (
+            ClientRequest::RunStatus { run_id: "r1".into(), session_id: Some("s1".into()) },
+            json!({"method": "run/status", "params": {"run_id": "r1", "session_id": "s1"}}),
+            Some("run_status"),
+        ),
+        (
+            ClientRequest::RunResult { run_id: "r1".into(), session_id: None },
+            json!({"method": "run/result", "params": {"run_id": "r1"}}),
+            Some("run_result"),
         ),
         (
             ClientRequest::RunCancel { target: target() },
@@ -125,11 +140,33 @@ fn client_request_canonical_methods_and_aliases() {
             Some("question_resolve"),
         ),
         (
-            ClientRequest::EventSubscribe { session_id: "s".into(), after_seq: Some(WireRevision(u64::MAX)) },
+            ClientRequest::EventSubscribe {
+                session_id: "s".into(),
+                after_seq: Some(WireRevision(u64::MAX)),
+                run_id: None,
+                subscription_id: None,
+            },
             json!({"method": "event/subscribe", "params": {
                 "session_id": "s", "after_seq": u64::MAX.to_string()
             }}),
             Some("event_subscribe"),
+        ),
+        (
+            ClientRequest::EventSubscribe {
+                session_id: "s".into(),
+                after_seq: None,
+                run_id: Some("r1".into()),
+                subscription_id: Some("sub-9".into()),
+            },
+            json!({"method": "event/subscribe", "params": {
+                "session_id": "s", "run_id": "r1", "subscription_id": "sub-9"
+            }}),
+            None,
+        ),
+        (
+            ClientRequest::EventUnsubscribe { subscription_id: Some("sub-9".into()), session_id: None },
+            json!({"method": "event/unsubscribe", "params": {"subscription_id": "sub-9"}}),
+            Some("event_unsubscribe"),
         ),
     ];
 
@@ -220,6 +257,9 @@ fn client_error_codes_and_responses_wire_shapes() {
         (ClientErrorCode::Unauthorized, "unauthorized"),
         (ClientErrorCode::NotSupported, "not_supported"),
         (ClientErrorCode::Internal, "internal"),
+        (ClientErrorCode::RunNotFound, "run_not_found"),
+        (ClientErrorCode::ResultExpired, "result_expired"),
+        (ClientErrorCode::TaskFailed, "task_failed"),
     ];
     for (code, wire) in codes {
         assert_eq!(serde_json::to_value(code).unwrap(), json!(wire));
@@ -251,6 +291,7 @@ fn client_error_codes_and_responses_wire_shapes() {
         (
             ClientResponse::Sessions {
                 sessions: vec![SessionSummary { session_id: "s".into(), title: "t".into(), last_seq: WireRevision(0) }],
+                next_cursor: None,
             },
             json!({"type": "sessions", "sessions": [{"session_id": "s", "title": "t", "last_seq": "0"}]}),
         ),
@@ -266,7 +307,11 @@ fn client_error_codes_and_responses_wire_shapes() {
         ),
         (ClientResponse::Control { result: "paused".into() }, json!({"type": "control", "result": "paused"})),
         (
-            ClientResponse::Subscribed { session_id: "s".into(), watermark_seq: WireRevision(123) },
+            ClientResponse::Subscribed {
+                session_id: "s".into(),
+                watermark_seq: WireRevision(123),
+                subscription_id: None,
+            },
             json!({"type": "subscribed", "session_id": "s", "watermark_seq": "123"}),
         ),
         (ClientResponse::Ok, json!({"type": "ok"})),
@@ -301,7 +346,8 @@ fn client_notifications_roundtrip_and_payload_null_semantics() {
             kind: "tool".into(),
             payload: None,
         },
-        ClientNotification::LiveTextDelta { session_id: "s".into(), delta: "片段\n".into() },
+        ClientNotification::LiveTextDelta { session_id: "s".into(), delta: "片段\n".into(), run_id: None },
+        ClientNotification::LiveTextDelta { session_id: "s".into(), delta: "片段".into(), run_id: Some("r".into()) },
         ClientNotification::LiveReset { session_id: "s".into() },
         ClientNotification::ApprovalRequested {
             interaction_id: "i".into(),
@@ -323,6 +369,14 @@ fn client_notifications_roundtrip_and_payload_null_semantics() {
             status: "failed".into(),
             finish_reason: Some(FinishReason::LoopAborted),
             text: Some("部分输出".into()),
+            request_count: Some(2),
+            input_tokens: Some(100),
+            output_tokens: Some(20),
+            total_tokens: Some(120),
+            cost: Some(0.0012),
+            currency: Some("USD".into()),
+            restrictions: vec!["loop".into()],
+            failure: Some("loop".into()),
         },
         ClientNotification::RunFinished {
             session_id: "s".into(),
@@ -330,6 +384,14 @@ fn client_notifications_roundtrip_and_payload_null_semantics() {
             status: "interrupted".into(),
             finish_reason: None,
             text: None,
+            request_count: None,
+            input_tokens: None,
+            output_tokens: None,
+            total_tokens: None,
+            cost: None,
+            currency: None,
+            restrictions: Vec::new(),
+            failure: None,
         },
     ];
     for notification in &cases {

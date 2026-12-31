@@ -1382,7 +1382,11 @@ async fn make_candidate(
                 Ok(())
             };
             attempt += 1;
+            if cancel.is_cancelled() {
+                return Err(::djg_l10n::t!("已取消").into());
+            }
             let outcome = tokio::select! {
+                biased;
                 _ = cancel.cancelled() => return Err(::djg_l10n::t!("已取消").into()),
                 stream = harness.llm_stream(&session, &model, crate::billing::RequestPurpose::Compact, attempt, req, true, &guard) => stream,
             };
@@ -1391,6 +1395,7 @@ async fn make_candidate(
                 let mut done = false;
                 loop {
                     let chunk = tokio::select! {
+                        biased;
                         _ = cancel.cancelled() => return Err(::djg_l10n::t!("已取消").into()),
                         chunk = tokio::time::timeout(Duration::from_secs(settings.idle_timeout_secs.max(10)), stream.next()) => chunk,
                     };
@@ -1593,6 +1598,7 @@ async fn make_candidate(
                     Err(error) if !background && attempt < max_attempts => {
                         if let Some(delay) = error.retry_after() {
                             tokio::select! {
+                                biased;
                                 _ = cancel.cancelled() => return Err(::djg_l10n::t!("已取消").into()),
                                 _ = tokio::time::sleep(delay) => {}
                             }
@@ -1694,6 +1700,7 @@ async fn make_candidate(
                 );
                 if attempt < max_attempts {
                     tokio::select! {
+                        biased;
                         _ = cancel.cancelled() => return Err(::djg_l10n::t!("已取消").into()),
                         _ = tokio::time::sleep(Duration::from_secs(2)) => {}
                     }
@@ -1718,6 +1725,7 @@ async fn make_candidate(
                     delay.as_millis()
                 );
                 tokio::select! {
+                    biased;
                     _ = cancel.cancelled() => return Err(::djg_l10n::t!("已取消").into()),
                     _ = tokio::time::sleep(delay) => {}
                 }

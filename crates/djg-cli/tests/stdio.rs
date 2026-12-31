@@ -57,13 +57,13 @@ fn stdio_uses_public_protocol_and_exits_without_eof() {
     let ClientResponse::Session { session_id, .. } = parse(next()) else { panic!("missing session") };
     send(ClientRequest::SessionList);
     assert!(
-        matches!(parse(next()),ClientResponse::Sessions{sessions} if sessions.len()==1 && sessions[0].session_id==session_id)
+        matches!(parse(next()),ClientResponse::Sessions{sessions,..} if sessions.len()==1 && sessions[0].session_id==session_id)
     );
     send(ClientRequest::SessionResume { session_id: "unknown".into() });
     assert_eq!(next()["error"]["data"]["client_code"], "not_found");
     send(ClientRequest::SessionResume { session_id: session_id.clone() });
     assert!(matches!(parse(next()),ClientResponse::Session{session_id:s,..} if s==session_id));
-    send(ClientRequest::RunStart { session_id: session_id.clone(), text: "test".into() });
+    send(ClientRequest::RunStart { session_id: session_id.clone(), text: "test".into(), idempotency_key: None });
     let ClientResponse::RunAccepted { target: Some(target), .. } = parse(next()) else { panic!("missing run target") };
     let done = next();
     assert_eq!(done["method"], "run/finished");

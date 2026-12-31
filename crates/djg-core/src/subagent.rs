@@ -607,11 +607,17 @@ impl SubagentBackend for InProcessSubagents {
         agent.send(Inbound::User(vec![Part::text(req.prompt)]));
         let idle = agent.wait_idle();
         tokio::pin!(idle);
-        tokio::select! {
-            _ = &mut idle => {}
-            _ = cx.cancel.cancelled() => {
-                agent.interrupt();
-                (&mut idle).await;
+        if cx.cancel.is_cancelled() {
+            agent.interrupt();
+            (&mut idle).await;
+        } else {
+            tokio::select! {
+                biased;
+                _ = cx.cancel.cancelled() => {
+                    agent.interrupt();
+                    (&mut idle).await;
+                }
+                _ = &mut idle => {}
             }
         }
         run_guard.agent = None;

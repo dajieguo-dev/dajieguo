@@ -31,6 +31,8 @@ mod history;
 mod tracked;
 
 use tracked::{FinishNotice, StartNotice};
+
+static VERIFICATION_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 pub use tracked::{TrackedRun, VerificationGuard, VerificationOffer};
 
 /// 发给 Agent 的输入。
@@ -723,10 +725,14 @@ impl Agent {
                 let target = self.started_target(control);
                 let events = self.0.harness.bus().subscribe_run(&target);
                 let (finished, rx) = oneshot::channel();
-                started
-                    .send(TrackedRun { target, events, finished: rx })
-                    .ok()
-                    .map(|()| FinishNotice { finished, workspace: verify.then(|| meta.workspace.clone()) })
+                let run_id = target.run_id;
+                let generation = VERIFICATION_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                started.send(TrackedRun { target, events, finished: rx }).ok().map(|()| FinishNotice {
+                    finished,
+                    workspace: verify.then(|| meta.workspace.clone()),
+                    run_id,
+                    generation,
+                })
             }
             _ => None,
         };
@@ -899,7 +905,11 @@ impl Agent {
                     RunControl::Paused => {}
                 }
             }
+            if cancel.is_cancelled() {
+                return false;
+            }
             tokio::select! {
+                biased;
                 _ = cancel.cancelled() => return false,
                 _ = state.changed() => {}
             }
@@ -1006,6 +1016,7 @@ impl Agent {
                     run.await;
                 } else {
                     tokio::select! {
+                        biased;
                         _=&mut run=>{},
                         _=tokio::time::sleep(Duration::from_secs(timeout))=>{
                             cancel.cancel();
@@ -1069,7 +1080,11 @@ impl Agent {
             }
             let rem = (active.wake_at - now).to_std().unwrap_or(Duration::ZERO);
             let step = rem.min(Duration::from_secs(1));
+            if cancel.is_cancelled() {
+                break SleepOutcome::Cancelled;
+            }
             tokio::select! {
+                biased;
                 _ = cancel.cancelled() => break SleepOutcome::Cancelled,
                 _ = skip.cancelled() => break SleepOutcome::Skipped,
                 _ = tokio::time::sleep(step) => {}
@@ -1343,6 +1358,21 @@ impl Agent {
         let run_id = self.0.control.lock().run_id;
         let failure =
             (status == crate::schedule::RunStatus::Failed).then(|| failure.unwrap_or(crate::FailureKind::Unknown));
+        if failure == Some(crate::FailureKind::Budget)
+            && let Some(rid) = run_id
+        {
+            crate::restriction::record_restriction(
+                &self.0.session.id,
+                Some(rid),
+                crate::restriction::RestrictionDetail {
+                    tool: "model".into(),
+                    call_id: None,
+                    kind: crate::LimitationKind::BudgetExceeded,
+                    message: message.clone(),
+                    run_id: Some(rid),
+                },
+            );
+        }
         self.0.session.append_for_run(EventKind::TurnFinished { status, message, failure }, run_id);
         self.after_turn();
     }
@@ -1974,9 +2004,8 @@ impl Agent {
                             delay_ms,
                         }));
                         self.live(LiveEvent::Retrying { attempt, delay_ms, message: err.to_string() });
-                        tokio::select! {
-                            _ = cancel.cancelled() => return StepOutcome::Interrupted,
-                            _ = tokio::time::sleep(delay) => {}
+                        if !wait_backoff_or_cancel(cancel, delay).await {
+                            return StepOutcome::Interrupted;
                         }
                         continue;
                     }
@@ -2765,6 +2794,18 @@ fn detect_repetition_loop(s: &str) -> Option<usize> {
     }
 
     None
+}
+
+/// 可取消的退避等待：`true` 表示退避完成，`false` 表示已取消（同时就绪时取消优先）。
+pub async fn wait_backoff_or_cancel(cancel: &CancellationToken, delay: Duration) -> bool {
+    if cancel.is_cancelled() {
+        return false;
+    }
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => false,
+        _ = tokio::time::sleep(delay) => !cancel.is_cancelled(),
+    }
 }
 
 #[cfg(test)]

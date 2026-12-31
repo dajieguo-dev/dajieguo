@@ -184,8 +184,9 @@ impl Interactions {
         }
         let _guard = PendingGuard { interactions: self, id, session_id };
         tokio::select! {
-            d = rx => d.unwrap_or(ApprovalDecision::Deny { feedback: None }),
+            biased;
             _ = cancel.cancelled() => ApprovalDecision::Deny { feedback: Some(::djg_l10n::t!("用户中断了任务").into()) },
+            d = rx => d.unwrap_or(ApprovalDecision::Deny { feedback: None }),
         }
     }
 
@@ -227,8 +228,9 @@ impl Interactions {
         }
         let _guard = PendingGuard { interactions: self, id, session_id };
         tokio::select! {
-            a = rx => a.unwrap_or(None),
+            biased;
             _ = cancel.cancelled() => None,
+            a = rx => a.unwrap_or(None),
         }
     }
 

@@ -68,6 +68,16 @@ struct Row {
     failure: Option<FailureKind>,
     message: String,
     missing_dir: bool,
+    grade_query: Option<crate::verification::GradeQuery>,
+}
+
+fn row_run_status(state: RunState) -> RunStatus {
+    match state {
+        RunState::Done => RunStatus::Done,
+        RunState::Failed => RunStatus::Failed,
+        RunState::Interrupted | RunState::Unverified => RunStatus::Interrupted,
+        _ => RunStatus::Running,
+    }
 }
 
 impl Row {
@@ -669,6 +679,10 @@ impl TaskCenter {
             failure: latest.and_then(|r| r.failure),
             message: latest.map(|r| r.message.clone()).unwrap_or_default(),
             missing_dir: !meta.workspace.as_os_str().is_empty() && !meta.workspace.is_dir(),
+            grade_query: Some(crate::verification::GradeQuery::Evidence {
+                session_id: meta.id.clone(),
+                run_id: latest.map(|r| r.id),
+            }),
         })
     }
 
@@ -697,6 +711,7 @@ impl TaskCenter {
             failure: None,
             message,
             missing_dir: !workspace.is_dir(),
+            grade_query: None,
         };
         for skip in &task.recent_skips {
             out.push(base(format!("skip:{}:{}", task.id, skip.at), RunState::Skipped, skip.at, skip.reason.clone()));
@@ -713,7 +728,9 @@ impl TaskCenter {
             if out.iter().any(|r| r.key == key) {
                 continue;
             }
-            out.push(base(key, state, run.finished_at.unwrap_or(run.at), run.message.clone()));
+            let mut row = base(key, state, run.finished_at.unwrap_or(run.at), run.message.clone());
+            row.grade_query = Some(crate::verification::GradeQuery::TaskRun(Box::new(run.clone())));
+            out.push(row);
             paths.push(workspace.clone());
         }
     }
@@ -916,6 +933,17 @@ impl TaskCenter {
                         }
                     }))
                     .child(div().flex_1())
+                    .child(
+                        Button::new("run-compare-open")
+                            .small()
+                            .outline()
+                            .icon(IconName::GitCompare)
+                            .label(::djg_l10n::t!("运行对比"))
+                            .on_click({
+                                let model = model.clone();
+                                move |_, window, cx| crate::run_compare::open(model.clone(), window, cx)
+                            }),
+                    )
                     .child(
                         Button::new("deliverables-library")
                             .small()
@@ -1269,6 +1297,43 @@ impl TaskCenter {
                 run: Rc::new(move |_, cx| rebind(&model, &workspace, cx)),
             });
         }
+        if row.run_id.is_some() || row.root.is_some() || row.task_id.is_some() {
+            if !entries.is_empty() {
+                entries.push(Entry::Separator);
+            }
+            let model = model.clone();
+            let seed = crate::result_card::ResultCardSeed {
+                session_id: row.root.clone().unwrap_or_default(),
+                run_id: row.run_id,
+                task_id: row.task_id.clone(),
+                at_ms: row.when.timestamp_millis(),
+                status: row_run_status(row.state),
+                title: row.title.clone(),
+            };
+            entries.push(Entry::Item {
+                label: ::djg_l10n::t!("结果卡片").to_owned(),
+                icon: IconName::ClipboardList,
+                run: Rc::new(move |window, cx| {
+                    crate::result_card::open(model.clone(), seed.clone(), window, cx);
+                }),
+            });
+            if matches!(row.state, RunState::Failed | RunState::Interrupted) {
+                let model = self.model.clone();
+                let (sid, rid, tid, at) = (
+                    row.root.clone().unwrap_or_default(),
+                    row.run_id,
+                    row.task_id.clone(),
+                    row.when.timestamp_millis(),
+                );
+                entries.push(Entry::Item {
+                    label: ::djg_l10n::t!("重试（先看副作用）…").to_owned(),
+                    icon: IconName::RotateCcw,
+                    run: Rc::new(move |window, cx| {
+                        crate::result_card::request_retry(model.clone(), sid.clone(), rid, tid.clone(), at, window, cx);
+                    }),
+                });
+            }
+        }
 
         h_flex()
             .gap_1()
@@ -1311,6 +1376,7 @@ impl TaskCenter {
             .when(row.overlay == Overlay::ReadOnly, |t| t.child(tag(Tone::Quiet, ::djg_l10n::t!("只读"), cx)))
             .when(row.overlay == Overlay::Unsaved, |t| t.child(tag(Tone::Bad, ::djg_l10n::t!("未保存"), cx)))
             .when(row.missing_dir, |t| t.child(tag(Tone::Warn, ::djg_l10n::t!("目录失联"), cx)))
+            .when_some(row.grade_query.clone(), |t, q| t.child(crate::verification::grade_element(q, &self.model, cx)))
             .when(row.scheduled, |t| t.child(Icon::new(IconName::Clock).size_3().text_color(theme.muted_foreground)));
         let actions = self.row_actions(row, narrow, false, cx);
         let frame = h_flex()
@@ -1382,7 +1448,7 @@ impl TaskCenter {
                         })
                         .child(row.project.clone()),
                 )
-                .child(div().w(px(150.)).flex_shrink_0().child(tags))
+                .child(div().w(px(215.)).flex_shrink_0().child(tags))
                 .child(
                     v_flex()
                         .flex_1()
@@ -1478,6 +1544,26 @@ impl TaskCenter {
                 })
         });
 
+        let rc_seed = crate::result_card::ResultCardSeed {
+            session_id: row.root.clone().unwrap_or_default(),
+            run_id: row.run_id,
+            task_id: row.task_id.clone(),
+            at_ms: row.when.timestamp_millis(),
+            status: row_run_status(row.state),
+            title: row.title.clone(),
+        };
+        let result_card_btn = (row.run_id.is_some() || row.root.is_some()).then(|| {
+            let model = model.clone();
+            Button::new("task-drawer-result-card")
+                .xsmall()
+                .outline()
+                .icon(IconName::ClipboardList)
+                .label(::djg_l10n::t!("结果卡片"))
+                .on_click(move |_, window, cx| {
+                    crate::result_card::open(model.clone(), rc_seed.clone(), window, cx);
+                })
+        });
+
         let head = h_flex()
             .gap_2()
             .items_start()
@@ -1487,15 +1573,23 @@ impl TaskCenter {
                     .min_w_0()
                     .gap_1()
                     .child(
-                        h_flex().gap_2().items_center().child(tag(tone(row.state), row.state.label(), cx)).child(note(
-                            if row.scheduled { ::djg_l10n::t!("定时") } else { ::djg_l10n::t!("手动") },
-                            cx,
-                        )),
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .flex_wrap()
+                            .child(tag(tone(row.state), row.state.label(), cx))
+                            .when_some(row.grade_query.clone(), |h, q| {
+                                h.child(crate::verification::grade_element(q, &model, cx))
+                            })
+                            .child(note(
+                                if row.scheduled { ::djg_l10n::t!("定时") } else { ::djg_l10n::t!("手动") },
+                                cx,
+                            )),
                     )
                     .child(div().text_base().font_semibold().child(row.title.clone()))
                     .child(note(project_line(&row.project, &row.workspace), cx)),
             )
-            .children(monitor_btn)
+            .child(h_flex().gap_1p5().items_center().children(result_card_btn).children(monitor_btn))
             .child(kit::icon_button("task-drawer-close", IconName::X, ::djg_l10n::t!("关闭"), close));
 
         // 这一次运行现在允许的控制（暂停、继续、停止……）：窄窗里抽屉盖住了列表，不然得先关掉抽屉才能停
@@ -2461,6 +2555,7 @@ mod tests {
             failure: None,
             message: String::new(),
             missing_dir: false,
+            grade_query: None,
         }
     }
 

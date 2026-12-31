@@ -76,6 +76,47 @@ impl Render for SessionPanel {
                 })
         };
 
+        let health_tools = {
+            let id_health = meta.id.clone();
+            let id_details = meta.id.clone();
+            let m_health = self.model.clone();
+            let m_details = self.model.clone();
+            h_flex()
+                .gap_2()
+                .child(
+                    Button::new("session-health-check")
+                        .small()
+                        .outline()
+                        .icon(IconName::HeartPulse)
+                        .label(::djg_l10n::t!("健康检查"))
+                        .on_click(move |_, window, cx| {
+                            crate::session_health::open(
+                                m_health.clone(),
+                                id_health.clone(),
+                                crate::session_health::HealthTab::Health,
+                                window,
+                                cx,
+                            );
+                        }),
+                )
+                .child(
+                    Button::new("session-details-open")
+                        .small()
+                        .outline()
+                        .icon(IconName::ClipboardList)
+                        .label(::djg_l10n::t!("会话详情"))
+                        .on_click(move |_, window, cx| {
+                            crate::session_health::open(
+                                m_details.clone(),
+                                id_details.clone(),
+                                crate::session_health::HealthTab::Details,
+                                window,
+                                cx,
+                            );
+                        }),
+                )
+        };
+
         let review_turn = if is_work {
             let model = self.model.clone();
             Button::new("session-deliverables")
@@ -425,6 +466,7 @@ impl Render for SessionPanel {
                         .child(usage_block)
                         .child(review_turn)
                         .child(open_monitor)
+                        .child(health_tools)
                         .children(todos)
                         .children(jobs_block)
                         .children(subs_block)

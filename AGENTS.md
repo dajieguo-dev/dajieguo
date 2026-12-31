@@ -37,6 +37,8 @@ rustfmt --edition 2024 <改过的文件>   # 行宽 120（rustfmt.toml），只�
 cargo test --workspace               # 单元测试（发布脚本会先跑）
 scripts/cargo-test.sh --workspace    # 跑测试并自动按上限清理 target/（保留活跃与近期可复用缓存）
 python3 -B scripts/smoke-scheduler.py target/debug/dajieguo --seconds 38   # 定时任务冒烟（先 cargo build -p djg-app，约 1.5 分钟）
+python3 -B scripts/release_smoke.py [--no-build]   # 发布前四合一冒烟（离线模型、存储清理、无人值守示例、stdio SDK），全程临时目录
+cargo run -p djg-plugins --example storage_bench -- --sessions 10000 --files 100000   # 大规模存储扫描基准（默认自清理临时数据）
 ```
 
 约定：

@@ -9,6 +9,69 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_CHECKPOINT_FILE_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_SESSION_CHECKPOINTS: u64 = 64 * 1024 * 1024;
+/// 恢复「新建文件」的前一状态时，文件被移到会话附件目录并以此前缀命名。
+/// 这些文件属于用户数据，独立于普通附件和恢复版本的生命周期，自动清理绝不删除。
+pub const RECOVERED_PREFIX: &str = "recovered-";
+
+pub fn is_recovered_name(name: &str) -> bool {
+    name.starts_with(RECOVERED_PREFIX)
+}
+
+/// 列出附件目录下所有 `recovered-*` 顶层项（文件或目录），按路径排序。
+pub fn recovered_paths(artifact_dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    match std::fs::read_dir(artifact_dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry?;
+                if entry.file_name().to_str().is_some_and(is_recovered_name) {
+                    out.push(entry.path());
+                }
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(out),
+        Err(e) => return Err(e),
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// 统计附件目录下恢复文件的个数与总字节数（目录递归计算大小）。目录不存在时返回 `(0, 0)`。
+pub fn recovered_stats(artifact_dir: &Path) -> io::Result<(usize, u64)> {
+    let mut count = 0;
+    let mut bytes = 0;
+    for path in recovered_paths(artifact_dir)? {
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            count += 1;
+            bytes += path_size(&path, &meta);
+        }
+    }
+    Ok((count, bytes))
+}
+
+fn path_size(path: &Path, meta: &std::fs::Metadata) -> u64 {
+    if meta.is_file() || meta.file_type().is_symlink() {
+        meta.len()
+    } else if meta.is_dir() {
+        dir_bytes(path)
+    } else {
+        0
+    }
+}
+
+fn dir_bytes(dir: &Path) -> u64 {
+    std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter_map(|e| {
+                    let m = e.metadata().ok()?;
+                    Some(if m.is_dir() { dir_bytes(&e.path()) } else { m.len() })
+                })
+                .sum()
+        })
+        .unwrap_or(0)
+}
 
 #[derive(Serialize, Deserialize)]
 pub struct FileCheckpoint {
@@ -238,17 +301,68 @@ pub(crate) fn capture_in(
     Ok(Capture::Saved)
 }
 
-/// 清理一个会话的恢复版本：`before` 之前写下的检查点全部删除（`None` 就是全部）。
-/// 大文件共用的基准文件只在没有任何检查点还引用它时才删；读不懂的检查点说不清它要哪个基准，那就一个基准都不动。
-/// 返回释放的字节数。
-pub fn prune(artifact_dir: &Path, before: Option<std::time::SystemTime>) -> io::Result<u64> {
+/// 一个待清理的恢复版本或基准文件，附带分析时的大小与修改时间。
+#[derive(Clone, Debug)]
+pub struct PruneFile {
+    pub path: PathBuf,
+    pub size: u64,
+    pub modified: std::time::SystemTime,
+    pub is_base: bool,
+}
+
+/// 恢复版本清理计划：预览与执行共用这份基准引用分析。
+#[derive(Clone, Debug, Default)]
+pub struct PrunePlan {
+    pub files: Vec<PruneFile>,
+    pub bytes: u64,
+}
+
+/// 读 `checkpoints` 目录里仍然保留的 `.delta.json` 引用了哪些基准；`unreadable` 为真表示有读不懂的版本。
+/// 返回 `(引用的基准路径集合, 是否有读不懂的版本)`。
+pub(crate) fn base_references(checkpoints_dir: &Path) -> io::Result<(std::collections::HashSet<PathBuf>, bool)> {
+    let mut referenced = std::collections::HashSet::new();
+    let mut unreadable = false;
+    let entries = match std::fs::read_dir(checkpoints_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((referenced, false)),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.ends_with(".delta.json") || !entry.metadata()?.is_file() {
+            continue;
+        }
+        match std::fs::read(entry.path()).ok().and_then(|bytes| serde_json::from_slice::<DeltaCheckpoint>(&bytes).ok())
+        {
+            Some(saved) => {
+                referenced.insert(base_path(checkpoints_dir, &saved.path));
+            }
+            None => unreadable = true,
+        }
+    }
+    Ok((referenced, unreadable))
+}
+
+/// 分析 `artifact_dir` 下可清理的恢复版本：`before` 之前的检查点全部删除（`None` 为全部）。
+/// 基准文件只在没有剩余检查点引用、没有读不懂的版本且写入已超过 60 秒时才列入。
+/// 预览释放空间和实际执行都必须走这一份分析，避免把仍被引用的基准算进可释放空间。
+pub fn plan_prune(artifact_dir: &Path, before: Option<std::time::SystemTime>) -> io::Result<PrunePlan> {
+    plan_prune_at(artifact_dir, before, std::time::SystemTime::now())
+}
+
+fn plan_prune_at(
+    artifact_dir: &Path,
+    before: Option<std::time::SystemTime>,
+    now: std::time::SystemTime,
+) -> io::Result<PrunePlan> {
     let dir = artifact_dir.join("checkpoints");
     let entries = match std::fs::read_dir(&dir) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(PrunePlan::default()),
         Err(e) => return Err(e),
     };
-    let mut freed = 0;
+    let mut targets = Vec::new();
     let mut bases = Vec::new();
     let mut referenced = std::collections::HashSet::new();
     let mut unreadable = false;
@@ -264,11 +378,7 @@ pub fn prune(artifact_dir: &Path, before: Option<std::time::SystemTime>) -> io::
             bases.push((path, meta.len(), modified));
         } else if name.ends_with(".json") {
             if before.is_none_or(|cutoff| modified < cutoff) {
-                match std::fs::remove_file(&path) {
-                    Ok(()) => freed += meta.len(),
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e),
-                }
+                targets.push(PruneFile { path, size: meta.len(), modified, is_base: false });
             } else if name.ends_with(".delta.json") {
                 match std::fs::read(&path).ok().and_then(|bytes| serde_json::from_slice::<DeltaCheckpoint>(&bytes).ok())
                 {
@@ -282,19 +392,33 @@ pub fn prune(artifact_dir: &Path, before: Option<std::time::SystemTime>) -> io::
     }
     if !unreadable {
         // 刚写下的基准，它的检查点可能还在写，先不动
-        let settled = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
-        for (path, len, modified) in bases {
+        let settled = now - std::time::Duration::from_secs(60);
+        for (path, size, modified) in bases {
             if !referenced.contains(&path) && modified < settled {
-                match std::fs::remove_file(&path) {
-                    Ok(()) => freed += len,
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e),
-                }
+                targets.push(PruneFile { path, size, modified, is_base: true });
             }
         }
     }
+    targets.sort_by(|a, b| a.path.cmp(&b.path));
+    let bytes = targets.iter().map(|f| f.size).sum();
+    Ok(PrunePlan { files: targets, bytes })
+}
+
+/// 清理一个会话的恢复版本：`before` 之前写下的检查点全部删除（`None` 就是全部）。
+/// 大文件共用的基准文件只在没有任何检查点还引用它时才删；读不懂的检查点说不清它要哪个基准，那就一个基准都不动。
+/// 返回释放的字节数。
+pub fn prune(artifact_dir: &Path, before: Option<std::time::SystemTime>) -> io::Result<u64> {
+    let plan = plan_prune_at(artifact_dir, before, std::time::SystemTime::now())?;
+    let mut freed = 0;
+    for item in plan.files {
+        match std::fs::remove_file(&item.path) {
+            Ok(()) => freed += item.size,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
     // 空了就把目录也收掉；还有内容时这一步会失败，忽略即可
-    let _ = std::fs::remove_dir(&dir);
+    let _ = std::fs::remove_dir(artifact_dir.join("checkpoints"));
     Ok(freed)
 }
 
@@ -466,8 +590,11 @@ fn restore_file_in(session: &Session, roots: &[PathBuf], checkpoint: &FileCheckp
         return djg_core::tool::save_file(&checkpoint.path, Some(checkpoint.after.as_bytes()), before.as_bytes())
             .map_err(|e| e.to_string());
     }
-    // 新建文件移到会话附件目录，便于手动找回。
-    let recovery = session.artifact_dir().join(format!("recovered-{}", djg_core::new_id()));
+    // 新建文件移到会话附件目录，便于手动找回。目录可能已被清理掉，移动前先确保存在。
+    let recovery = session.artifact_dir().join(format!("{RECOVERED_PREFIX}{}", djg_core::new_id()));
+    if let Some(parent) = recovery.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
     match std::fs::rename(&checkpoint.path, &recovery) {
         // 工作区在另一块磁盘上（外接盘、网络盘）时不能直接改名：先复制到会话目录，确认写好了再删原文件。
         Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => std::fs::copy(&checkpoint.path, &recovery)

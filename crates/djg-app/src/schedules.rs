@@ -336,6 +336,10 @@ fn task_card(model: &Entity<Model>, ix: usize, task: &Task, view: &ScheduleView,
         text
     });
 
+    let grade_badge = task.last_run.as_ref().filter(|run| !running && run.status != RunStatus::Running).map(|run| {
+        crate::verification::grade_element(crate::verification::GradeQuery::TaskRun(Box::new(run.clone())), model, cx)
+    });
+
     let (id, sid) = (task.id.clone(), task.last_run.as_ref().map(|r| r.session_id.clone()).unwrap_or_default());
     let actions = h_flex()
         .gap_2()
@@ -365,6 +369,18 @@ fn task_card(model: &Entity<Model>, ix: usize, task: &Task, view: &ScheduleView,
                     window.close_dialog(cx);
                     let sid = sid.clone();
                     model.update(cx, |m, cx| m.select(Some(sid), cx));
+                })
+        })
+        .child({
+            let model = model.clone();
+            let task_id = task.id.clone();
+            Button::new(("task-history", ix))
+                .small()
+                .outline()
+                .icon(IconName::Clock)
+                .label(::djg_l10n::t!("历史与占用"))
+                .on_click(move |_, window, cx| {
+                    crate::schedule_history::open(model.clone(), task_id.clone(), window, cx)
                 })
         })
         .child({
@@ -420,7 +436,8 @@ fn task_card(model: &Entity<Model>, ix: usize, task: &Task, view: &ScheduleView,
                         .gap_2()
                         .items_center()
                         .child(div().min_w_0().truncate().text_sm().font_semibold().child(task.name.clone()))
-                        .children(status),
+                        .children(status)
+                        .when_some(grade_badge, |row, badge| row.child(badge)),
                 )
                 .child(Switch::new(("task-enabled", ix)).checked(task.enabled).on_change({
                     let (model, id) = (model.clone(), id.clone());

@@ -11,6 +11,7 @@ use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMen
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
 
+use crate::batch_sessions::{self, BatchSelection};
 use crate::kit::{self, note};
 use crate::model::{Model, SidebarSort};
 use crate::prelude::*;
@@ -84,6 +85,8 @@ pub struct Sidebar {
     model: Entity<Model>,
     workspaces_open: bool,
     projects_open: bool,
+    batch_active: bool,
+    batch_selection: BatchSelection,
     _observe: Subscription,
 }
 
@@ -104,6 +107,8 @@ impl Sidebar {
             model,
             workspaces_open: true,
             projects_open: true,
+            batch_active: false,
+            batch_selection: BatchSelection::default(),
             _observe: observe,
             scroll: UniformListScrollHandle::new(),
             workspace_groups: Vec::new(),
@@ -113,8 +118,17 @@ impl Sidebar {
         }
     }
 
-    fn session_row(&self, meta: &SessionMeta, index: usize, selected: bool, cx: &App) -> AnyElement {
+    fn session_row(
+        &self,
+        view: &Entity<Sidebar>,
+        meta: &SessionMeta,
+        index: usize,
+        selected: bool,
+        cx: &App,
+    ) -> AnyElement {
         let theme = cx.theme();
+        let batch_active = self.batch_active;
+        let batch_checked = self.batch_selection.contains(&meta.id);
         let m = self.model.read(cx);
         let archived = meta.is_archived();
         let waiting = m.waiting_user(&meta.id);
@@ -260,6 +274,7 @@ impl Sidebar {
         let row_ws = home.clone();
         let row_id = meta.id.clone();
         let row_pinned = meta.pinned;
+        let view_for_click = view.clone();
 
         let mut row = h_flex()
             .id(SharedString::from(format!("session-{}", meta.id)))
@@ -272,11 +287,31 @@ impl Sidebar {
             .items_center()
             .rounded(px(8.))
             .cursor_pointer()
-            .when(selected, |this| this.bg(theme.sidebar_accent).text_color(theme.sidebar_accent_foreground))
-            .when(!selected, |this| this.hover(|style| style.bg(theme.muted.opacity(0.7))))
+            .when(selected && !batch_active, |this| {
+                this.bg(theme.sidebar_accent).text_color(theme.sidebar_accent_foreground)
+            })
+            .when(batch_checked, |this| this.bg(theme.muted.opacity(0.85)))
+            .when(!selected && !batch_checked, |this| this.hover(|style| style.bg(theme.muted.opacity(0.7))))
             .on_click(move |_, _, cx| {
-                let id = id.clone();
-                model.update(cx, |m, cx| m.select(Some(id), cx))
+                if batch_active {
+                    let id = id.clone();
+                    view_for_click.update(cx, |this, cx| {
+                        this.batch_selection.toggle(&id);
+                        cx.notify();
+                    });
+                } else {
+                    let id = id.clone();
+                    model.update(cx, |m, cx| m.select(Some(id), cx))
+                }
+            })
+            .when(batch_active, |r| {
+                r.child(
+                    div().w(px(16.)).flex_shrink_0().flex().justify_center().child(
+                        Icon::new(if batch_checked { IconName::CircleCheck } else { IconName::Circle })
+                            .size_4()
+                            .text_color(if batch_checked { theme.primary } else { theme.muted_foreground }),
+                    ),
+                )
             })
             .child(
                 div()
@@ -306,12 +341,12 @@ impl Sidebar {
                     .child(meta.title.clone()),
             )
             .children(worktree_badge)
-            .when(!time_text.is_empty(), |this| {
+            .when(!time_text.is_empty() && !batch_active, |this| {
                 this.child(div().flex_shrink_0().text_xs().text_color(theme.muted_foreground).child(time_text))
             })
-            .child(actions);
+            .when(!batch_active, |this| this.child(actions));
 
-        if !archived {
+        if !archived && !batch_active {
             let drag = DraggedSession {
                 id: meta.id.clone(),
                 workspace: home,
@@ -345,6 +380,9 @@ impl Sidebar {
                 });
         }
 
+        if batch_active {
+            return row.into_any_element();
+        }
         let (ctx_model, info) = (self.model.clone(), menu_info);
         row.context_menu(move |menu, window, cx| build_session_menu(menu, &ctx_model, &info, window, cx))
             .into_any_element()
@@ -939,6 +977,26 @@ impl Sidebar {
                 })
         };
 
+        let batch_btn = {
+            let view = cx.entity();
+            Button::new("projects-batch")
+                .ghost()
+                .xsmall()
+                .icon(IconName::SquareCheck)
+                .cursor_pointer()
+                .tooltip(::djg_l10n::t!("批量管理会话"))
+                .when(self.batch_active, |b| b.bg(theme.muted))
+                .on_click(move |_, _, cx| {
+                    view.update(cx, |this, cx| {
+                        this.batch_active = !this.batch_active;
+                        if !this.batch_active {
+                            this.batch_selection.clear();
+                        }
+                        cx.notify();
+                    });
+                })
+        };
+
         let is_work = self.model.read(cx).is_work_mode();
         let add_btn = Button::new("projects-add")
             .ghost()
@@ -992,7 +1050,96 @@ impl Sidebar {
                         )
                     }),
             )
-            .child(h_flex().gap_0p5().items_center().child(filter_btn).child(add_btn))
+            .child(h_flex().gap_0p5().items_center().child(batch_btn).child(filter_btn).child(add_btn))
+            .into_any_element()
+    }
+
+    fn batch_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let view = cx.entity();
+        let model = self.model.clone();
+        let count = self.batch_selection.len();
+
+        let clear_btn = Button::new("batch-clear-sel").xsmall().ghost().label(::djg_l10n::t!("清空")).on_click({
+            let view = view.clone();
+            move |_, _, cx| {
+                view.update(cx, |this, cx| {
+                    this.batch_selection.clear();
+                    cx.notify();
+                })
+            }
+        });
+
+        let batch_action = |id: &'static str, label: &'static str, kind: BatchKind| {
+            let model = model.clone();
+            let view = view.clone();
+            Button::new(id).xsmall().outline().label(label).disabled(count == 0).on_click(move |_, window, cx| {
+                run_batch_kind(&model, &view, kind, window, cx);
+            })
+        };
+
+        v_flex()
+            .flex_shrink_0()
+            .gap_1p5()
+            .p_2()
+            .border_t_1()
+            .border_color(theme.border)
+            .bg(theme.sidebar)
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .items_center()
+                    .child(div().flex_1().text_xs().font_medium().child(::djg_l10n::t!("已选 {n} 个会话"; n: count)))
+                    .child(Button::new("batch-select-all").xsmall().ghost().label(::djg_l10n::t!("全选")).on_click({
+                        let view = view.clone();
+                        let model = model.clone();
+                        move |_, _, cx| {
+                            let ids: Vec<String> = model.read(cx).sessions().iter().map(|s| s.id.clone()).collect();
+                            view.update(cx, |this, cx| {
+                                this.batch_selection.clear();
+                                this.batch_selection.select_all(ids.iter().map(String::as_str));
+                                cx.notify();
+                            });
+                        }
+                    }))
+                    .child(clear_btn)
+                    .child(Button::new("batch-done").xsmall().primary().label(::djg_l10n::t!("完成")).on_click({
+                        let view = view.clone();
+                        move |_, _, cx| {
+                            view.update(cx, |this, cx| {
+                                this.batch_active = false;
+                                this.batch_selection.clear();
+                                cx.notify();
+                            })
+                        }
+                    })),
+            )
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .flex_wrap()
+                    .child(batch_action("batch-archive", ::djg_l10n::t!("归档"), BatchKind::Archive))
+                    .child(batch_action("batch-unarchive", ::djg_l10n::t!("取消归档"), BatchKind::Unarchive))
+                    .child(batch_action("batch-export", ::djg_l10n::t!("导出…"), BatchKind::Export)),
+            )
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .flex_wrap()
+                    .child(batch_action("batch-clean", ::djg_l10n::t!("清理附件…"), BatchKind::CleanAttachments))
+                    .child({
+                        let make_pick = |enabled: bool| -> crate::kit::Pick {
+                            let model = model.clone();
+                            let view = view.clone();
+                            std::rc::Rc::new(move |window, cx| run_batch_keep(&model, &view, enabled, window, cx))
+                        };
+                        let keep_items = vec![
+                            (::djg_l10n::t!("开启永不自动清理").to_string(), false, make_pick(true)),
+                            (::djg_l10n::t!("关闭永不自动清理").to_string(), false, make_pick(false)),
+                        ];
+                        crate::kit::dropdown("batch-keep", ::djg_l10n::t!("保留策略"), keep_items)
+                    }),
+            )
             .into_any_element()
     }
 
@@ -1268,9 +1415,10 @@ impl Sidebar {
             return frame.child(self.projects_header(workspaces, cx));
         }
         let m = self.model.read(cx);
+        let view = cx.entity();
         let session = |ix: usize, index| {
             let meta = &m.sessions()[ix];
-            self.session_row(meta, index, m.selected() == Some(meta.id.as_str()), cx)
+            self.session_row(&view, meta, index, m.selected() == Some(meta.id.as_str()), cx)
         };
         let (gi, content) = match self.rows[row] {
             SidebarRow::Workspace(wi) => return frame.child(self.workspace_header(wi, cx)),
@@ -1380,6 +1528,7 @@ impl Sidebar {
             .child(self.workspaces_header(cx))
             .children(empty)
             .child(div().relative().flex_1().min_h_0().child(list).vertical_scrollbar(&self.scroll))
+            .when(self.batch_active, |col| col.child(self.batch_bar(cx)))
             .into_any_element()
     }
 }
@@ -1412,6 +1561,224 @@ struct MenuSession {
     unread: bool,
 }
 
+fn never_clean_menu_item(model: &Entity<Model>, id: &str, cx: &App) -> PopupMenuItem {
+    let paths = model.read(cx).core.paths.clone();
+    let id = id.to_owned();
+    let current = djg_plugins::storage::get_session_never_auto_clean(&paths, &id).unwrap_or(false);
+    PopupMenuItem::new(if current {
+        ::djg_l10n::t!("取消永不自动清理")
+    } else {
+        ::djg_l10n::t!("永不自动清理")
+    })
+    .icon(IconName::Lock)
+    .checked(current)
+    .on_click(move |_, window, cx| {
+        let p = paths.clone();
+        let sid = id.clone();
+        let handle = window.window_handle();
+        cx.spawn(async move |cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { djg_plugins::storage::set_session_never_auto_clean(&p, &sid, !current) })
+                .await;
+            let _ = handle.update(cx, |_, window, cx| match res {
+                Ok(()) => kit::ok(
+                    window,
+                    cx,
+                    if !current {
+                        ::djg_l10n::t!("已设为「永不自动清理」")
+                    } else {
+                        ::djg_l10n::t!("已取消「永不自动清理」")
+                    },
+                ),
+                Err(e) => kit::fail(window, cx, e.to_string()),
+            });
+        })
+        .detach();
+    })
+}
+
+#[derive(Clone, Copy)]
+enum BatchKind {
+    Archive,
+    Unarchive,
+    Export,
+    CleanAttachments,
+}
+
+fn run_batch_kind(model: &Entity<Model>, view: &Entity<Sidebar>, kind: BatchKind, window: &mut Window, cx: &mut App) {
+    let ids = view.read(cx).batch_selection.to_vec();
+    if ids.is_empty() {
+        return;
+    }
+    match kind {
+        BatchKind::Export => {
+            crate::export_dialog::open(model.clone(), crate::export_dialog::Start::Sessions(ids), window, cx);
+        }
+        BatchKind::Archive | BatchKind::Unarchive => {
+            let is_archive = matches!(kind, BatchKind::Archive);
+            let (title, msg, ok_label) = if is_archive {
+                (
+                    ::djg_l10n::t!("批量归档会话？"),
+                    ::djg_l10n::t!("把选中的 {n} 个会话移入已归档，记录仍保留在磁盘上。"; n: ids.len()),
+                    ::djg_l10n::t!("归档"),
+                )
+            } else {
+                (
+                    ::djg_l10n::t!("批量取消归档？"),
+                    ::djg_l10n::t!("把选中的 {n} 个已归档会话恢复到会话列表。"; n: ids.len()),
+                    ::djg_l10n::t!("取消归档"),
+                )
+            };
+            let model = model.clone();
+            let view = view.clone();
+            kit::confirm(window, cx, title, msg, ok_label, false, move |window, cx| {
+                let results: Vec<Result<(), String>> = model.update(cx, |m, cx| {
+                    ids.iter()
+                        .map(|id| if is_archive { m.archive_session(id, cx) } else { m.unarchive_session(id, cx) })
+                        .collect()
+                });
+                let outcome = batch_sessions::summarize_results(results);
+                view.update(cx, |this, _| this.batch_selection.clear());
+                if outcome.failed > 0 {
+                    kit::warn(
+                        window,
+                        cx,
+                        ::djg_l10n::t!("已完成 {ok} 个，失败 {fail} 个"; ok: outcome.ok, fail: outcome.failed),
+                    );
+                } else {
+                    kit::ok(window, cx, ::djg_l10n::t!("已完成 {n} 个会话操作"; n: outcome.ok));
+                }
+            });
+        }
+        BatchKind::CleanAttachments => {
+            let core = model.read(cx).core.clone();
+            let protected = model.read(cx).storage_protected();
+            let view = view.clone();
+            let model = model.clone();
+            let handle = window.window_handle();
+            kit::info(window, cx, ::djg_l10n::t!("正在生成附件清理预览…"));
+            cx.spawn(async move |cx| {
+                let (plans, summary) = cx
+                    .background_executor()
+                    .spawn({
+                        let core = core.clone();
+                        async move {
+                            let overview = djg_plugins::storage::scan(&core.paths);
+                            let map: std::collections::HashMap<String, djg_plugins::storage::SessionUsage> =
+                                overview.sessions.into_iter().map(|u| (u.id.clone(), u)).collect();
+                            let usages: Vec<djg_plugins::storage::SessionUsage> =
+                                ids.iter().filter_map(|id| map.get(id).cloned()).collect();
+                            let plans = batch_sessions::attachment_plans_for(&usages);
+                            let summary = batch_sessions::summarize_attachment_cleanup(&usages, &plans);
+                            (plans, summary)
+                        }
+                    })
+                    .await;
+                let _ = handle.update(cx, move |_, window, cx| {
+                    if summary.session_count == 0 {
+                        kit::info(window, cx, ::djg_l10n::t!("选中的会话没有可统计的附件。"));
+                        return;
+                    }
+                    let msg = ::djg_l10n::t!("涉及 {sessions} 个会话，候选附件 {files} 个，预计可释放 {bytes}。另有受保护的恢复文件 {rec} 个会保留。执行时会再次精确复核候选文件，正在使用或受保护的会话自动跳过。"; sessions: summary.session_count,
+                        files: summary.candidate_files,
+                        bytes: kit::file_size(summary.reclaimable_bytes),
+                        rec: summary.protected_recovered_files
+                    );
+                    kit::confirm(
+                        window,
+                        cx,
+                        ::djg_l10n::t!("批量清理选中会话的附件？"),
+                        msg,
+                        ::djg_l10n::t!("清理附件"),
+                        true,
+                        move |window, cx| {
+                            let plans = plans.clone();
+                            let protected = protected.clone();
+                            let handle = window.window_handle();
+                            let model = model.clone();
+                            let view = view.clone();
+                            let core = core.clone();
+                            cx.spawn(async move |cx| {
+                                let totals = cx
+                                    .background_executor()
+                                    .spawn(async move { batch_sessions::execute_attachment_plans(&core, plans, &protected)})
+                                    .await;
+                                let _ = handle.update(cx, |_, window, cx| {
+                                    view.update(cx, |this, _| this.batch_selection.clear());
+                                    model.update(cx, |m, cx| {
+                                        m.storage_cleanup_rev += 1;
+                                        cx.notify();
+                                    });
+                                    if totals.failed_plans > 0 || totals.failed_files > 0 {
+                                        kit::warn(
+                                            window,
+                                            cx,
+                                            ::djg_l10n::t!(
+                                                "已清理 {files} 个文件、释放 {size}；部分失败（{fail} 项）"
+                                                ; files: totals.deleted_files, size: kit::file_size(totals.freed_bytes), fail: totals.failed_plans + totals.failed_files
+                                            ),
+                                        );
+                                    } else {
+                                        kit::ok(
+                                            window,
+                                            cx,
+                                            ::djg_l10n::t!(
+                                                "已清理 {files} 个附件，释放 {size}，保留恢复文件 {rec} 个"
+                                                ; files: totals.deleted_files, size: kit::file_size(totals.freed_bytes), rec: totals.kept_recovered_files
+                                            ),
+                                        );
+                                    }
+                                });
+                            })
+                            .detach();
+                        },
+                    );
+                });
+            })
+            .detach();
+        }
+    }
+}
+
+fn run_batch_keep(model: &Entity<Model>, view: &Entity<Sidebar>, enabled: bool, window: &mut Window, cx: &mut App) {
+    let ids = view.read(cx).batch_selection.to_vec();
+    if ids.is_empty() {
+        return;
+    }
+    let paths = model.read(cx).core.paths.clone();
+    let view = view.clone();
+    let handle = window.window_handle();
+    cx.spawn(async move |cx| {
+        let outcome = cx
+            .background_executor()
+            .spawn(async move {
+                let results = ids
+                    .into_iter()
+                    .map(|id| {
+                        djg_plugins::storage::set_session_never_auto_clean(&paths, &id, enabled)
+                            .map_err(|e| e.to_string())
+                    })
+                    .collect();
+                batch_sessions::summarize_results(results)
+            })
+            .await;
+        let _ = handle.update(cx, |_, window, cx| {
+            view.update(cx, |this, _| this.batch_selection.clear());
+            if outcome.failed > 0 {
+                kit::warn(
+                    window,
+                    cx,
+                    ::djg_l10n::t!("保留策略已更新 {ok} 个，失败 {fail} 个"; ok: outcome.ok, fail: outcome.failed),
+                );
+            } else {
+                kit::ok(window, cx, ::djg_l10n::t!("已更新 {n} 个会话的保留策略"; n: outcome.ok));
+            }
+        });
+    })
+    .detach();
+}
+
 fn build_session_menu(
     menu: PopupMenu,
     model: &Entity<Model>,
@@ -1428,7 +1795,21 @@ fn build_session_menu(
             (model.clone(), model.clone(), info.id.clone(), info.id.clone(), info.title.clone());
         let (m_copy, id_copy, ws_copy) = (model.clone(), info.id.clone(), info.workspace.clone());
         let (m_open, ws_open) = (model.clone(), info.workspace.clone());
+        let (m_health, id_health) = (model.clone(), info.id.clone());
         return menu
+            .item(PopupMenuItem::new(::djg_l10n::t!("健康检查与详情…")).icon(IconName::HeartPulse).on_click(
+                move |_, window, cx| {
+                    crate::session_health::open(
+                        m_health.clone(),
+                        id_health.clone(),
+                        crate::session_health::HealthTab::Health,
+                        window,
+                        cx,
+                    );
+                },
+            ))
+            .item(never_clean_menu_item(model, &info.id, cx))
+            .item(PopupMenuItem::separator())
             .item(PopupMenuItem::new(::djg_l10n::t!("取消归档")).icon(IconName::ArchiveRestore).on_click(
                 move |_, window, cx| {
                     if let Err(e) = m_restore.update(cx, |m, cx| m.unarchive_session(&id_restore, cx)) {
@@ -1512,6 +1893,21 @@ fn build_session_menu(
         move |sub, _, cx| build_open_submenu(sub, &m_open, &ws_open, cx),
     )
     .when_some(worktree, |menu, item| menu.item(item))
+    .item(PopupMenuItem::separator())
+    .item(PopupMenuItem::new(::djg_l10n::t!("健康检查与详情…")).icon(IconName::HeartPulse).on_click({
+        let model = model.clone();
+        let id = info.id.clone();
+        move |_, window, cx| {
+            crate::session_health::open(
+                model.clone(),
+                id.clone(),
+                crate::session_health::HealthTab::Health,
+                window,
+                cx,
+            );
+        }
+    }))
+    .item(never_clean_menu_item(model, &info.id, cx))
     .item(PopupMenuItem::separator())
     .item(PopupMenuItem::new(::djg_l10n::t!("归档")).icon(IconName::Archive).on_click(move |_, window, cx| {
         if let Err(e) = m_arch.update(cx, |m, cx| m.archive_session(&id_arch, cx)) {

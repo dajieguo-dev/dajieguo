@@ -12,6 +12,7 @@
 pub mod alerts;
 mod comparison;
 mod context;
+pub mod maintenance;
 pub mod memory;
 pub mod models;
 pub mod notify;
@@ -32,6 +33,7 @@ use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 
 use crate::paths::AppPaths;
 
+pub use maintenance::{DatabaseIntegrity, DatabaseUsage, ReclaimReport, TableSpaceUsage};
 pub(crate) use notify::insert_notification_tx;
 pub use owner::Owner;
 pub use project::{Project, canonical};

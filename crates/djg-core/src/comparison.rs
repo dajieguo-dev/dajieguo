@@ -990,6 +990,7 @@ impl Harness {
         // 并发名额：排队的时候预留已经占着，取消就释放它
         let slots = self.request_slots();
         let permit = tokio::select! {
+            biased;
             _ = cancel.cancelled() => None,
             permit = slots.acquire() => Some(permit),
         };
@@ -1062,6 +1063,7 @@ impl Harness {
     ) -> End {
         // 从发出请求到收到第一块内容共用一个期限
         let opened = tokio::select! {
+            biased;
             _ = cancel.cancelled() => return End::Cancelled,
             opened = tokio::time::timeout(first, async {
                 let stream = match adapter.stream(provider, request).await {
@@ -1099,6 +1101,7 @@ impl Harness {
             let next = match pending.take() {
                 Some(head) => Some(Ok(head)),
                 None => tokio::select! {
+                    biased;
                     _ = cancel.cancelled() => break End::Cancelled,
                     _ = tick.tick() => {
                         if std::mem::take(&mut dirty) {

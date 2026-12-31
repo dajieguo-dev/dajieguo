@@ -1,0 +1,13 @@
+{
+  "client_version": { "major": 1, "minor": 0 },
+  "cases": [
+    { "host": { "major": 1, "minor": 0 }, "required": { "major": 1, "minor": 0 }, "supported": true },
+    { "host": { "major": 1, "minor": 2 }, "required": { "major": 1, "minor": 0 }, "supported": true },
+    { "host": { "major": 1, "minor": 2 }, "required": { "major": 1, "minor": 2 }, "supported": true },
+    { "host": { "major": 1, "minor": 2 }, "required": { "major": 1, "minor": 3 }, "supported": false },
+    { "host": { "major": 1, "minor": 0 }, "required": { "major": 1, "minor": 1 }, "supported": false },
+    { "host": { "major": 1, "minor": 0 }, "required": { "major": 2, "minor": 0 }, "supported": false },
+    { "host": { "major": 1, "minor": 0 }, "required": { "major": 0, "minor": 9 }, "supported": false },
+    { "host": { "major": 2, "minor": 0 }, "required": { "major": 1, "minor": 0 }, "supported": false }
+  ]
+}

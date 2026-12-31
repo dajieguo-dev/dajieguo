@@ -545,7 +545,7 @@ impl PermissionHook {
                 .to_ascii_lowercase()
                 .as_str()
             {
-                "snapshot" | "list_tabs" | "wait_for" => {}
+                "snapshot" | "list_tabs" | "wait_for" | "download_status" | "handoff" => {}
                 "console_logs" if step.get("clear").and_then(serde_json::Value::as_bool) != Some(true) => {}
                 "screenshot" => capture = true,
                 "eval_js" => script = true,

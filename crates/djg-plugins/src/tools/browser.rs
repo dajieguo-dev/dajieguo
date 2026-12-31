@@ -28,7 +28,8 @@ are deduplicated unless full is true). Use wait_for after page transitions. Chec
 3. Act using `ref` from the latest snapshot (preferred) or a CSS `selector`. Prefer `action: \"batch\"` with `steps` \
 (up to 8 actions) to fill multiple fields or run multi-step flows in one turn instead of single-action round-trips; \
 batch stops immediately on the first error and appends a compact snapshot at the end.
-4. Use `console_logs` to inspect recent console.error / console.warn / uncaught exceptions.
+4. Use console_logs for diagnostics. Manual tabs must be shared by the user. For logins, challenges and file pickers use handoff, ask the user to finish in the panel and share the tab again. Never ask them to paste secrets. After sharing take a fresh snapshot.
+5. A dispatched event does not prove success. Use wait_for and inspect the outcome before retrying a write. Downloads require the user to enable the next download in the tab toolbar; check download_status for completion.
 
 Actions
 - open_tab: optional `url`
@@ -39,12 +40,13 @@ Actions
 - snapshot: optional `tab_id`, optional `offset` (next_offset for pagination), optional `full` (force full snapshot)
 - screenshot: optional `tab_id`
 - console_logs: optional `tab_id`, optional `clear` (boolean)
-- click: `ref` or `selector`, optional `tab_id`
+- handoff: return this tab to manual control. download_status: show the latest download outcome. Both accept tab_id.
+- hover (synthetic events), click: `ref` or `selector`, optional `tab_id`
 - type: `ref` or `selector`, `text`, optional `submit` (boolean), optional `tab_id`
 - select: `ref` or `selector`, `value`, optional `tab_id`
 - press_key: `key` (e.g. \"Enter\", \"Escape\", \"Tab\"), optional `tab_id`
 - scroll: optional container `ref` or `selector`, `direction` (up, down, left, right), optional `amount` (pixels, default 500), optional `tab_id`
-- wait_for: visible `selector` or `text` (both means text within element), optional `timeout_ms` (default 5000, max 15000), optional `tab_id`
+- wait_for: optional state visible (default), hidden (absent or hidden), enabled (selector required); optional url_contains, `selector` or `text` (both means text within element), optional `timeout_ms` (default 5000, max 15000), optional `tab_id`
 - eval_js: `script`, optional `tab_id`
 - batch: `steps` (array of 1..=8 action objects, no nested batch), optional `tab_id`, optional `full` (boolean)
 
@@ -76,6 +78,9 @@ fn summarize(args: &Value) -> String {
             Some(url) => ::djg_l10n::t!("打开浏览器标签：{}", clip(url, 60)),
             None => ::djg_l10n::t!("打开浏览器标签").to_string(),
         },
+        "handoff" => ::djg_l10n::t!("交还浏览器控制权").to_string(),
+        "download_status" => ::djg_l10n::t!("查看下载状态").to_string(),
+        "hover" => ::djg_l10n::t!("悬停在元素 {target}"; target:clip(target,40)),
         "switch_tab" => ::djg_l10n::t!("切换浏览器标签").to_string(),
         "list_tabs" => ::djg_l10n::t!("列出浏览器标签").to_string(),
         "close_tab" => ::djg_l10n::t!("关闭浏览器标签").to_string(),
@@ -135,8 +140,9 @@ fn validate_step(args: &Value) -> Result<(), String> {
             }
         }
         "switch_tab" => args.get("tab_id").is_some(),
-        "list_tabs" | "close_tab" | "back" | "forward" | "reload" | "snapshot" | "screenshot" | "console_logs" => true,
-        "click" | "type" | "select" => {
+        "list_tabs" | "handoff" | "download_status" | "close_tab" | "back" | "forward" | "reload" | "snapshot"
+        | "screenshot" | "console_logs" => true,
+        "hover" | "click" | "type" | "select" => {
             (has("ref") ^ has("selector"))
                 && match action.as_str() {
                     "type" => field("text"),
@@ -144,7 +150,12 @@ fn validate_step(args: &Value) -> Result<(), String> {
                     _ => true,
                 }
         }
-        "wait_for" => has("text") || has("selector"),
+        "wait_for" => match opt_str(args, "state").unwrap_or("visible") {
+            "visible" => has("text") || has("selector") || has("url_contains"),
+            "hidden" => has("text") || has("selector"),
+            "enabled" => has("selector"),
+            _ => false,
+        },
         "press_key" => has("key"),
         "eval_js" => has("script"),
         "scroll" => {
@@ -158,7 +169,9 @@ fn validate_step(args: &Value) -> Result<(), String> {
         || args.get("timeout_ms").is_some_and(|v| v.as_u64().is_none())
         || (action == "scroll" && has("ref") && has("selector"))
         || args.get("offset").is_some_and(|v| v.as_u64().is_none_or(|n| n > 10_000_000))
-        || ["ref", "selector", "text", "direction"].iter().any(|key| args.get(*key).is_some_and(|v| !v.is_string()))
+        || ["ref", "selector", "text", "direction", "state", "url_contains"]
+            .iter()
+            .any(|key| args.get(*key).is_some_and(|v| !v.is_string()))
         || ["submit", "clear", "full"].iter().any(|key| args.get(*key).is_some_and(|v| !v.is_boolean()))
         || (action != "type" && args.get("submit").is_some_and(|v| v == true))
     {
@@ -184,10 +197,10 @@ impl Tool for BrowserTool {
                 "action": {
                     "type": "string",
                     "enum": [
-                        "open_tab", "list_tabs", "switch_tab", "close_tab", "navigate",
+                        "open_tab", "list_tabs", "switch_tab", "handoff", "download_status", "close_tab", "navigate",
                         "back", "forward", "reload",
                         "snapshot", "screenshot", "console_logs",
-                        "click", "type", "select", "press_key", "scroll",
+                        "hover", "click", "type", "select", "press_key", "scroll",
                         "wait_for", "eval_js", "batch"
                     ],
                     "description": "What to do in the built-in browser."
@@ -203,6 +216,8 @@ impl Tool for BrowserTool {
                 "key": { "type": "string", "description": "Key name for press_key (e.g. Enter, Escape, Tab)." },
                 "direction": { "type": "string", "enum": ["up", "down", "left", "right"] },
                 "amount": { "type": "integer", "description": "Scroll distance in pixels (default 500)." },
+                "state": {"type":"string","enum":["visible","hidden","enabled"],"description":"wait_for condition."},
+                "url_contains": {"type":"string","description":"Wait for this non-sensitive URL fragment."},
                 "timeout_ms": { "type": "integer", "description": "Wait timeout in milliseconds (default 5000, max 15000)." },
                 "clear": { "type": "boolean", "description": "Clear console logs after reading." },
                 "script": { "type": "string", "description": "JavaScript code to evaluate in the page (for eval_js)." },
@@ -362,6 +377,9 @@ impl BrowserTool {
             {
                 step["tab_id"] = tab.clone();
             }
+            if opt_str(&step, "action").is_some_and(|a| a.eq_ignore_ascii_case("handoff")) && idx + 1 != steps.len() {
+                return ToolOutput::err(::djg_l10n::t!("交还控制权必须是最后一步。"));
+            }
             if let Err(e) = validate_step(&step) {
                 return ToolOutput::err(format!("[Step {}] {e}", idx + 1));
             }
@@ -391,7 +409,10 @@ impl BrowserTool {
         // 无论成功或失败，只要最后一步不是观测动作，顺手补一次紧凑 snapshot，
         // 既省掉成功后的往返，也让失败时模型立刻看到当前页面状态。
         if !cx.cancel.is_cancelled()
-            && !matches!(last_action.as_str(), "snapshot" | "screenshot" | "close_tab" | "list_tabs")
+            && !matches!(
+                last_action.as_str(),
+                "snapshot" | "screenshot" | "close_tab" | "list_tabs" | "handoff" | "download_status"
+            )
         {
             let mut snap_args = json!({ "action": "snapshot" });
             if let Some(tab) = last_tab {
@@ -458,6 +479,9 @@ mod tests {
             json!({"action":"type","ref":"e1"}),
             json!({"action":"select","ref":"e1"}),
             json!({"action":"wait_for"}),
+            json!({"action":"wait_for","state":"enabled","text":"go"}),
+            json!({"action":"wait_for","state":"bad","selector":"#go"}),
+            json!({"action":"hover","ref":"x","selector":"#go"}),
             json!({"action":"wait_for","text":"ready","timeout_ms":"oops"}),
             json!({"action":"scroll","ref":"e1","selector":"div"}),
             json!({"action":"press_key"}),
@@ -466,6 +490,8 @@ mod tests {
         ] {
             assert!(super::validate_step(&step).is_err());
         }
+        assert!(super::validate_step(&json!({"action":"wait_for","state":"hidden","selector":"#pending"})).is_ok());
+        assert!(super::validate_step(&json!({"action":"wait_for","url_contains":"/done"})).is_ok());
         assert!(super::validate_step(&json!({"action":"type","ref":"e1","text":""})).is_ok());
     }
 

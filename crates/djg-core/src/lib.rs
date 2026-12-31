@@ -12,6 +12,7 @@ pub mod control;
 pub mod diagnostics;
 pub mod error;
 pub mod event;
+pub mod evidence;
 pub mod failure;
 pub mod harness;
 pub mod harness_profile;
@@ -25,8 +26,10 @@ pub mod plugin;
 pub mod profile;
 pub mod project;
 pub mod prompt;
+pub mod recovery;
 pub mod redact;
 pub mod report;
+pub mod restriction;
 pub mod routing;
 pub mod routing_group;
 pub mod runstate;
@@ -40,12 +43,13 @@ pub mod store;
 pub mod subagent;
 pub mod template;
 pub mod tool;
+pub mod workspace_guard;
 pub use djg_protocol as protocol;
 pub use djg_protocol::{ToolCapabilities, ToolDescriptor, ToolEffect, ToolIdentity};
 pub mod transcript;
 pub mod workspace;
 
-pub use agent::{Agent, Inbound, QueuedMessage, QueuedSleep};
+pub use agent::{Agent, Inbound, QueuedMessage, QueuedSleep, wait_backoff_or_cancel};
 pub use context::{
     ContextBudget, ContextEntry, ContextGroup, ContextReport, ContextRules, Exclusion, ExclusionKind, MAX_PIN_TOKENS,
     MAX_PINS, MaskStats, PinRead, PinnedFile, ProjectContext, normalize_pattern, pin_parts,
@@ -61,8 +65,14 @@ pub use diagnostics::{
 };
 pub use error::{Error, Result};
 pub use event::{
-    AgentStatus, ApprovalOutcome, BusReceiver, EventKind, FinishReason, HarnessEvent, LiveEvent, NoticeLevel,
-    SessionEvent,
+    AgentStatus, ApprovalOutcome, BusReceiver, BusStreamItem, EventGap, EventKind, FinishReason, GapBackfill,
+    HarnessEvent, LiveEvent, NoticeLevel, PersistedPage, RunEventStream, RunStreamItem, SessionEvent,
+    read_persisted_range,
+};
+pub use evidence::{
+    CostSummary, RunDeliveryTotals, RunEvidence, SubtaskEvidence, SubtaskEvidenceSummary, VerificationCase,
+    VerificationGrade, VerificationReport, VerificationStatus, compute_verification_grade, list_run_evidence,
+    load_run_evidence, run_evidence_dir, run_evidence_path, save_run_evidence,
 };
 pub use failure::FailureKind;
 pub use harness::{Harness, HarnessBuilder, MessageSearchHit, SessionPatch, new_id};
@@ -93,7 +103,14 @@ pub use project::{
     MIN_CONTEXT_LIMIT, ModelPreference, PreferenceProblem, ProjectModels, StartingModel, limited_window,
 };
 pub use prompt::{ContextTarget, PartIssue, PromptBreakdown, PromptContext, PromptPart, PromptSection, SectionText};
+pub use recovery::{
+    RecoveryAction, ToolRecoveryOutcome, WriteExpectation, WriteIntentRecord, expected_file_change,
+    recover_interrupted_tools,
+};
 pub use redact::{CustomRedactRule, MAX_CUSTOM_RULES, RedactAction, RedactConfig, RedactHit, RedactOutcome, Redactor};
+pub use restriction::{
+    LimitationKind, RestrictionDetail, RestrictionReason, classify_tool_error, restrictions_for_run,
+};
 pub use routing::{
     Blocked, Choice, Facts, MAX_CANDIDATES, Missing, Need, Outcome, Rejected, RetryHint, RouteError, RouteQuery,
     RouteRule, RouteTrace, RoutingConfig, RuleProblem, TaskKind, Unrouted, alternatives, choose,
@@ -117,6 +134,7 @@ pub use tool::{
     RestoreForecast, TodoItem, TodoStatus, Tool, ToolContext, ToolDisplay, ToolImage, ToolImageData, ToolIntent,
     ToolKind, ToolOutput, ToolSource, has_incomplete_todos, todos_all_completed,
 };
+pub use workspace_guard::{WorkspaceConflictPolicy, WorkspaceConflictRecord, WorkspaceWriteTracker};
 
 /// 计算指定文件的 SHA-256 十六进制摘要（用于本机可执行文件完整性核验）。
 pub fn sha256_file_hex(path: &std::path::Path) -> std::io::Result<String> {

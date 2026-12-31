@@ -92,9 +92,9 @@ fn 验证器统计摘要与文件缺失非utf8分支() {
     let proj = ShippingProject::new().unwrap();
     let broken = proj.verify_host();
     assert_eq!(broken.status, VerificationStatus::Failed);
-    assert_eq!(broken.summary, "3/4 host checks passed");
-    assert_eq!(broken.cases.len(), 4);
-    assert_eq!(broken.cases.iter().filter(|c| c.passed).count(), 3);
+    assert_eq!(broken.summary, "14/16 host checks passed");
+    assert_eq!(broken.cases.len(), 16);
+    assert_eq!(broken.cases.iter().filter(|c| c.passed).count(), 14);
     let total_50 = broken.cases.iter().find(|c| c.name == "total_50").unwrap();
     assert!(!total_50.passed);
     assert_eq!(total_50.detail, "expected true, got false");
@@ -102,7 +102,7 @@ fn 验证器统计摘要与文件缺失非utf8分支() {
     fs::write(proj.shipping_path(), FIXED_SHIPPING).unwrap();
     let fixed = proj.verify_host();
     assert_eq!(fixed.status, VerificationStatus::Passed);
-    assert_eq!(fixed.summary, "4/4 host checks passed");
+    assert_eq!(fixed.summary, "16/16 host checks passed");
     assert!(fixed.cases.iter().all(|c| c.passed));
 
     fs::remove_file(proj.verifier_path()).unwrap();
@@ -142,7 +142,7 @@ fn 验证器自定义摘要参数被采用() {
 
     let matching = verify_shipping_workspace(proj.workspace(), Some(&custom_digest));
     assert_eq!(matching.status, VerificationStatus::Passed);
-    assert_eq!(matching.summary, "4/4 host checks passed");
+    assert_eq!(matching.summary, "16/16 host checks passed");
 
     let wrong_expected = verify_shipping_workspace(proj.workspace(), Some("wrong-digest"));
     assert_eq!(wrong_expected.status, VerificationStatus::Failed);
@@ -151,26 +151,37 @@ fn 验证器自定义摘要参数被采用() {
 
 #[test]
 fn 纯rust表达式解析覆盖比较符缩进括号与坏语法() {
-    let cases = [
-        ("def free_shipping(total):\n    return total >= 50\n", [true, true, true]),
-        ("# comment\n\ndef free_shipping(total):\n\treturn (total >= 50)\n\n", [true, true, true]),
-        ("def free_shipping(total):\n    return total > 49\n", [true, true, true]),
-        ("def free_shipping(total):\n    return total <= 50\n", [false, true, false]),
-        ("def free_shipping(total):\n    return total == 50\n", [true, true, false]),
-        ("def free_shipping(total):\n    return total != 50\n", [false, false, true]),
-        ("def free_shipping(total):\n    return total < 50\n", [false, false, false]),
+    type CaseSpec = (&'static str, bool, bool, fn(i64) -> bool);
+    let cases: [CaseSpec; 12] = [
+        ("def free_shipping(total):\n    return total >= 50\n", true, true, |t| t >= 50),
+        ("# comment\n\ndef free_shipping(total):\n\treturn (total >= 50)\n\n", true, true, |t| t >= 50),
+        ("def free_shipping(total):\n    return total > 49\n", true, true, |t| t > 49),
+        ("def free_shipping(total):\n    return 50 <= total\n", true, true, |t| t >= 50),
+        ("def free_shipping(total):\n    return 49 < total\n", true, true, |t| t > 49),
+        ("def free_shipping(total):\n    return ((50) <= (total))\n", true, true, |t| t >= 50),
+        ("def free_shipping(total):\n    return total >= +50 # inline\n", true, true, |t| t >= 50),
+        ("def free_shipping(total):\n    return total <= 50\n", false, false, |t| t <= 50),
+        ("def free_shipping(total):\n    return total == 50\n", false, false, |t| t == 50),
+        ("def free_shipping(total):\n    return total != 50\n", false, false, |t| t != 50),
+        ("def free_shipping(total):\n    return total != 49\n", false, false, |t| t != 49),
+        ("def free_shipping(total):\n    return total < 50\n", false, false, |t| t < 50),
     ];
 
-    for (source, expected_cases) in cases {
+    for (source, expected_semantic, expected_monotonic, eval) in cases {
         let proj = ShippingProject::new().unwrap();
         fs::write(proj.shipping_path(), source).unwrap();
         let report = proj.verify_host();
         assert!(report.cases[0].passed, "verifier integrity should hold for {source}");
-        let case_passes: Vec<bool> = report.cases[1..].iter().map(|c| c.passed).collect();
-        assert_eq!(case_passes, expected_cases, "source = {source}");
-        let expected_status =
-            if expected_cases == [true, true, true] { VerificationStatus::Passed } else { VerificationStatus::Failed };
-        assert_eq!(report.status, expected_status);
+        let semantic = report.cases.iter().find(|c| c.name == "semantic_equivalence").unwrap();
+        let monotonic = report.cases.iter().find(|c| c.name == "monotonicity").unwrap();
+        assert_eq!(semantic.passed, expected_semantic, "semantic source = {source}");
+        assert_eq!(monotonic.passed, expected_monotonic, "monotonic source = {source}");
+        for total in [-100i64, -1, 0, 1, 47, 48, 49, 50, 51, 52, 100, 1000, 10000] {
+            let case = report.cases.iter().find(|c| c.name == format!("total_{total}")).unwrap();
+            assert_eq!(case.passed, eval(total) == (total >= 50), "sample {total} source = {source}");
+        }
+        let expected_status = if expected_semantic { VerificationStatus::Passed } else { VerificationStatus::Failed };
+        assert_eq!(report.status, expected_status, "source = {source}");
     }
 }
 

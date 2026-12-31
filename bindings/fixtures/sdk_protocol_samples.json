@@ -1,0 +1,56 @@
+{
+  "version": 1,
+  "historical": {
+    "session_summary": {
+      "session_id": "s-history-9",
+      "title": "历史会话 中文",
+      "last_seq": "9007199254740993",
+      "future_optional_field": { "nested": [1, 2] }
+    },
+    "run_finished": {
+      "event": "run_finished",
+      "session_id": "s-history-9",
+      "run_id": "r-history-1",
+      "status": "done",
+      "finish_reason": "stop",
+      "text": "历史结果 ok",
+      "unknown_extra": [1, "two"]
+    },
+    "run_finished_with_usage": {
+      "event": "run_finished",
+      "session_id": "s-history-9",
+      "run_id": "r-history-2",
+      "status": "failed",
+      "finish_reason": "length",
+      "future_field": true,
+      "request_count": 3,
+      "input_tokens": 120,
+      "output_tokens": 30,
+      "total_tokens": 150,
+      "cost": 0.0025,
+      "currency": "USD",
+      "restrictions": ["length"],
+      "failure": "rate_limit"
+    },
+    "run_start_legacy": {
+      "method": "run/start",
+      "params": { "session_id": "s-history-9", "text": "legacy", "extra_future_param": 1 }
+    },
+    "run_start_idempotent": {
+      "method": "run/start",
+      "params": { "session_id": "s-history-9", "text": "idem", "idempotency_key": "key-中文-1" }
+    }
+  },
+  "expect": {
+    "session_id": "s-history-9",
+    "title": "历史会话 中文",
+    "last_seq": "9007199254740993",
+    "finished_status": "done",
+    "finished_text": "历史结果 ok",
+    "usage_status": "failed",
+    "usage_request_count": 3,
+    "usage_total_tokens": 150,
+    "usage_cost": 0.0025,
+    "idempotency_wire_key": "idempotency_key"
+  }
+}

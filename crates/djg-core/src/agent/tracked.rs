@@ -24,6 +24,8 @@ pub struct TrackedRun {
 pub(super) struct FinishNotice {
     pub finished: oneshot::Sender<Option<VerificationOffer>>,
     pub workspace: Option<PathBuf>,
+    pub run_id: uuid::Uuid,
+    pub generation: u64,
 }
 
 pub struct VerificationOffer {
@@ -31,17 +33,29 @@ pub struct VerificationOffer {
     deadline: Instant,
     claimed_or_expired: Arc<AtomicBool>,
     release: oneshot::Sender<()>,
+    run_id: uuid::Uuid,
+    generation: u64,
 }
 
 /// 保持下一轮等待，直到验证结束或调用方释放守卫。
 pub struct VerificationGuard {
     workspace: PathBuf,
     _release: oneshot::Sender<()>,
+    run_id: uuid::Uuid,
+    generation: u64,
 }
 
 impl VerificationGuard {
     pub fn workspace(&self) -> &std::path::Path {
         &self.workspace
+    }
+
+    pub fn run_id(&self) -> uuid::Uuid {
+        self.run_id
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 }
 
@@ -50,7 +64,12 @@ impl VerificationOffer {
         if Instant::now() >= self.deadline || self.claimed_or_expired.swap(true, Ordering::AcqRel) {
             return None;
         }
-        Some(VerificationGuard { workspace: self.workspace, _release: self.release })
+        Some(VerificationGuard {
+            workspace: self.workspace,
+            _release: self.release,
+            run_id: self.run_id,
+            generation: self.generation,
+        })
     }
 }
 
@@ -67,11 +86,19 @@ impl FinishNotice {
         let claimed_or_expired = Arc::new(AtomicBool::new(false));
         let (release, mut released) = oneshot::channel();
         let deadline = Instant::now() + timeout;
-        let offer = VerificationOffer { workspace, deadline, claimed_or_expired: claimed_or_expired.clone(), release };
+        let offer = VerificationOffer {
+            workspace,
+            deadline,
+            claimed_or_expired: claimed_or_expired.clone(),
+            release,
+            run_id: self.run_id,
+            generation: self.generation,
+        };
         if self.finished.send(Some(offer)).is_err() {
             return;
         }
         tokio::select! {
+            biased;
             _ = &mut released => {}
             _ = tokio::time::sleep_until(deadline) => {
                 if claimed_or_expired.swap(true, Ordering::AcqRel) {
@@ -88,7 +115,10 @@ mod tests {
 
     fn notice() -> (FinishNotice, oneshot::Receiver<Option<VerificationOffer>>) {
         let (finished, rx) = oneshot::channel();
-        (FinishNotice { finished, workspace: Some(PathBuf::from(".")) }, rx)
+        (
+            FinishNotice { finished, workspace: Some(PathBuf::from(".")), run_id: uuid::Uuid::now_v7(), generation: 1 },
+            rx,
+        )
     }
 
     #[tokio::test]

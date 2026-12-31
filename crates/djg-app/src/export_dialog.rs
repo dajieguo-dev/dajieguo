@@ -35,6 +35,8 @@ pub enum Start {
     Project(PathBuf),
     /// 只选中这一个对话（筛到它所在的项目，方便看到上下文）。
     Session(String),
+    /// 批量管理中已勾选的多个对话（不限制项目，全部选中）。
+    Sessions(Vec<String>),
 }
 
 pub fn open(model: Entity<Model>, start: Start, window: &mut Window, cx: &mut App) {
@@ -154,6 +156,10 @@ impl ExportDialog {
             Start::Session(id) => {
                 this.project = this.model.read(cx).sessions().iter().find(|m| m.id == id).map(|m| m.workspace.clone());
                 this.selected.insert(id);
+            }
+            Start::Sessions(ids) => {
+                this.project = None;
+                this.selected.extend(ids);
             }
         }
         this.refresh_preview(cx);

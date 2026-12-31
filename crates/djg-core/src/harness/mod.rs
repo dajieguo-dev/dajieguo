@@ -453,6 +453,12 @@ impl HarnessBuilder {
         self.bus.clone()
     }
 
+    /// 替换事件总线（可用于配置更小的有界订阅缓存做积压测试或宿主自定义总线）。
+    pub fn event_bus(mut self, bus: Bus) -> Self {
+        self.bus = bus;
+        self
+    }
+
     pub(crate) fn check_plugin(&self, id: &'static str) -> Result<()> {
         if self.plugins.contains(&id) {
             return Err(Error::msg(::djg_l10n::t!("插件名称无效或重复：{}", id)));
@@ -697,6 +703,20 @@ impl Harness {
 
     pub fn bus(&self) -> &Bus {
         &self.0.bus
+    }
+
+    pub fn store_handle(&self) -> std::sync::Arc<dyn crate::store::SessionStore> {
+        self.0.store.clone()
+    }
+
+    /// 按会话序号补读已提交事件并返回历史/实时切换点。
+    pub fn replay_session_events(
+        &self,
+        session_id: &str,
+        from_seq: u64,
+        to_seq: u64,
+    ) -> std::io::Result<crate::event::PersistedPage> {
+        crate::event::read_persisted_range(self.store_handle().as_ref(), session_id, from_seq, to_seq)
     }
 
     /// 同时在途的模型请求的名额。

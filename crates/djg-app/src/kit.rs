@@ -453,6 +453,16 @@ pub fn duration_ms(ms: u64) -> String {
     ::djg_l10n::units::duration_ms(ms)
 }
 
+/// 账本分子金额（1e-12 主单位）加币种显示。
+pub fn money_units_text(units: i128, currency: &str) -> String {
+    crate::routing_bar::money_text(&djg_core::billing::Money { units, currency: currency.to_owned() })
+}
+
+/// 多币种金额表显示，按币种代码排序拼接。
+pub fn amounts_text(amounts: &std::collections::BTreeMap<String, i128>) -> String {
+    amounts.iter().map(|(currency, units)| money_units_text(*units, currency)).collect::<Vec<_>>().join(" · ")
+}
+
 /// 文件大小：1.4 MB、312 KB。
 pub fn file_size(bytes: u64) -> String {
     const KB: f64 = 1024.;

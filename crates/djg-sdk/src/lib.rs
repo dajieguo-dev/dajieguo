@@ -9,11 +9,18 @@ use std::sync::Arc;
 pub mod shipping;
 pub mod unattended;
 
+pub use djg_core::VerificationGrade;
 pub use djg_core::billing::{Money, RequestLedger};
+pub use djg_core::evidence::{
+    CostSummary, RunDeliveryTotals, RunEvidence, SubtaskEvidence, SubtaskEvidenceSummary, compute_verification_grade,
+};
+pub use djg_core::recovery::{RecoveryAction, ToolRecoveryOutcome};
+pub use djg_core::restriction::{LimitationKind, RestrictionDetail, RestrictionReason};
 pub use djg_core::sandbox::Sandbox;
 pub use djg_core::schedule::RunStatus;
 pub use djg_core::store::{MemoryStore, SessionStore};
 pub use djg_core::tool::ToolFilter;
+pub use djg_core::workspace_guard::{WorkspaceConflictPolicy, WorkspaceConflictRecord};
 pub use djg_core::{
     AgentDriver, AgentStatus, BusReceiver, ChunkStream, ControlResult, DiagnosticEvent, DiagnosticTracker, Error,
     EventKind, FailureKind, FinishReason, Harness, HarnessBuilder, HarnessEvent, HarnessProfile, Hook, LiveEvent,
@@ -25,7 +32,10 @@ pub use djg_core::{
     Usage,
 };
 pub use djg_protocol::{ProtocolVersion, VERSION as PROTOCOL_VERSION};
-pub use unattended::{UnattendedReport, VerificationCase, VerificationReport, VerificationStatus};
+pub use unattended::{
+    DEFAULT_VERIFIER_TIMEOUT, SessionRunOptions, UnattendedReport, VerificationCase, VerificationReport,
+    VerificationStatus, VerifierOptions, report_verification_grade,
+};
 
 /// 构造最小内存实例（使用 `MemoryStore`，不触碰磁盘配置、MCP 或网络）。
 pub fn minimal_builder(rt: tokio::runtime::Handle) -> HarnessBuilder {
@@ -92,42 +102,182 @@ impl Client {
         )
     }
 
-    /// 先订阅再发送，按会话和出队时分配的运行编号等待本轮 `TurnFinished` 终态（立即返回的模型不会丢终态）。
+    /// 复用运行跟踪机制按出队后分配的运行号订阅（`Bus::subscribe_run`），不再订阅全量事件自行过滤；
+    /// 同会话排队与跨会话并发运行互不串扰，溢出缺口时回读会话已提交事件兜底终态。
     pub async fn run_text(&self, session_id: &str, text: impl Into<String>) -> Result<RunOutcome> {
+        use djg_core::{BusStreamItem, RunEvidence};
+
+        let text = text.into();
         let session = self.harness.session(session_id)?;
-        let rx = self.harness.bus().subscribe_low_freq();
-        let target = self
+        let djg_core::agent::TrackedRun { target, events, finished: _finished } = self
             .harness
             .agent(&session)
-            .submit_user(vec![Part::Text { text: text.into() }])?
+            .submit_tracked_user(vec![Part::Text { text: text.clone() }], false)?
             .await
             .map_err(|_| Error::msg("queued message cancelled before start"))?;
+
         let mut loop_aborted = false;
-        while let Ok(event) = rx.recv().await {
-            if let HarnessEvent::Session { session_id: sid, event } = event
-                && sid == session_id
-                && event.run_id == Some(target.run_id)
-            {
-                match &event.kind {
-                    EventKind::AssistantMessage { finish: FinishReason::LoopAborted, .. } => {
-                        loop_aborted = true;
+        let mut edited_files: Vec<String> = Vec::new();
+        let mut checkpoints: Vec<String> = Vec::new();
+        let mut restrictions: Vec<String> = Vec::new();
+        let mut tool_calls = 0u64;
+        let mut write_calls = 0u64;
+        let mut request_count = 0u64;
+        let mut usage = djg_core::Usage::default();
+        let mut cost: Option<CostSummary> = None;
+        let model_fallback = session.meta().model;
+        let mut last_seq = 0u64;
+        let mut seen = std::collections::HashSet::new();
+        let started_at_ms =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
+
+        loop {
+            let item = match events.next_item().await {
+                Ok(item) => item,
+                Err(_) => {
+                    if let Some(done) = find_finished_in_session(&session, target.run_id, loop_aborted) {
+                        return Ok(done);
+                    }
+                    return Err(Error::msg("event bus closed before run finished"));
+                }
+            };
+            let batch: Vec<djg_core::SessionEvent> = match item {
+                BusStreamItem::Gap(_) => session
+                    .events()
+                    .into_iter()
+                    .filter(|e| e.run_id == Some(target.run_id) && !seen.contains(&e.seq))
+                    .collect(),
+                BusStreamItem::Event(HarnessEvent::Session { session_id: sid, event })
+                    if sid == session_id && event.run_id == Some(target.run_id) =>
+                {
+                    vec![(*event).clone()]
+                }
+                _ => continue,
+            };
+            for ev in batch {
+                if !seen.insert(ev.seq) {
+                    continue;
+                }
+                last_seq = last_seq.max(ev.seq);
+                match &ev.kind {
+                    EventKind::AssistantMessage { finish, usage: u, model, .. } => {
+                        request_count += 1;
+                        if *finish == FinishReason::LoopAborted {
+                            loop_aborted = true;
+                        }
+                        if let Some(u) = u {
+                            usage.add(u);
+                            if let Some(m) = model.as_ref().or(model_fallback.as_ref())
+                                && let Some(money) = self.harness.estimate_usage_cost(m, u)
+                            {
+                                djg_core::evidence::accumulate_cost(&mut cost, money);
+                            }
+                        }
+                    }
+                    EventKind::ToolCall { .. } => tool_calls += 1,
+                    EventKind::ToolResult { name, content, is_error, display, .. } => {
+                        if *is_error {
+                            restrictions.push(format!("{name}: {content}"));
+                        } else if let Some(ToolDisplay::Diff { path, checkpoint, .. }) = display {
+                            write_calls += 1;
+                            edited_files.retain(|p| p != path);
+                            edited_files.push(path.clone());
+                            if let Some(cp) = checkpoint {
+                                checkpoints.retain(|c| c != cp);
+                                checkpoints.push(cp.clone());
+                            }
+                        } else if matches!(name.as_str(), "edit" | "write") {
+                            write_calls += 1;
+                        }
                     }
                     EventKind::TurnFinished { status, message, failure } => {
-                        return Ok(RunOutcome {
-                            session_id: sid,
-                            run_id: event.run_id,
+                        let done = RunOutcome {
+                            session_id: session_id.to_owned(),
+                            run_id: ev.run_id,
                             status: *status,
                             message: message.clone(),
                             failure: *failure,
                             loop_aborted,
-                        });
+                        };
+                        drop(events);
+                        let (prompt_sha256, prompt_chars, prompt_excerpt) = RunEvidence::prompt_fingerprint(&text);
+                        let workspace_conflicts =
+                            djg_core::WorkspaceWriteTracker::global().conflicts_for_run(session_id, target.run_id);
+                        let needs_review = workspace_conflicts.iter().any(|c| !c.blocked);
+                        let subtasks = self.harness.collect_subtask_evidence(session_id, target.run_id);
+                        let totals_with_subtasks = djg_core::RunDeliveryTotals::compute(
+                            &edited_files,
+                            &checkpoints,
+                            &usage,
+                            cost.as_ref(),
+                            tool_calls,
+                            write_calls,
+                            request_count,
+                            &subtasks,
+                        );
+                        let evidence = RunEvidence {
+                            session_id: session_id.to_owned(),
+                            run_id: target.run_id,
+                            workspace: session.meta().workspace.clone(),
+                            prompt_sha256,
+                            prompt_chars,
+                            prompt_excerpt,
+                            status: *status,
+                            failure: *failure,
+                            termination_reason: message.clone(),
+                            loop_aborted,
+                            edited_files,
+                            checkpoints,
+                            usage,
+                            cost,
+                            request_count,
+                            tool_calls,
+                            write_calls,
+                            restrictions,
+                            subtasks,
+                            totals_with_subtasks,
+                            workspace_conflicts,
+                            needs_review,
+                            started_at_ms,
+                            finished_at_ms: ev.ts.timestamp_millis(),
+                            last_event_seq: last_seq,
+                            ..RunEvidence::default()
+                        };
+                        let _ = self.harness.save_run_evidence(&evidence);
+                        return Ok(done);
                     }
                     _ => {}
                 }
             }
         }
-        Err(Error::msg("event bus closed before run finished"))
     }
+}
+
+fn find_finished_in_session(
+    session: &djg_core::Session,
+    run_id: uuid::Uuid,
+    mut loop_aborted: bool,
+) -> Option<RunOutcome> {
+    for ev in session.events() {
+        if ev.run_id != Some(run_id) {
+            continue;
+        }
+        match &ev.kind {
+            EventKind::AssistantMessage { finish: FinishReason::LoopAborted, .. } => loop_aborted = true,
+            EventKind::TurnFinished { status, message, failure } => {
+                return Some(RunOutcome {
+                    session_id: session.id.clone(),
+                    run_id: ev.run_id,
+                    status: *status,
+                    message: message.clone(),
+                    failure: *failure,
+                    loop_aborted,
+                });
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 #[cfg(test)]

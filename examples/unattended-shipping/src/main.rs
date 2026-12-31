@@ -10,7 +10,9 @@ use std::sync::Arc;
 use djg_plugins::billing::{BudgetMode, Limit, ModelRate, format_units};
 use djg_plugins::permission::{ScopeRules, ToolRules};
 use djg_plugins::{App, AppPaths, AppPlugin, boot_with_plugins, default_plugins};
-use djg_sdk::shipping::{BROKEN_SHIPPING, MODEL_ID, PROVIDER_ID, ScriptBehavior, ScriptedModel, ShippingProject};
+use djg_sdk::shipping::{
+    BROKEN_SHIPPING, FIXED_SHIPPING, MODEL_ID, PROVIDER_ID, ScriptBehavior, ScriptedModel, ShippingProject,
+};
 use djg_sdk::{
     Client, FailureKind, MemoryStore, ModelRef, PermissionMode, RunStatus, SandboxMode, SessionPatch,
     VerificationStatus,
@@ -145,6 +147,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cleanup(app, dir);
     }
     assert!(digests.windows(2).all(|w| w[0] == w[1]), "all 3 runs must match digest");
+
+    println!("\n=== T09 Counterexample: total != 49 rejected by host verifier ===");
+    {
+        let proj = ShippingProject::new()?;
+        std::fs::write(proj.shipping_path(), "def free_shipping(total):\n    return total != 49\n")?;
+        let report = proj.verify_host();
+        println!("  total != 49: verification={:?} ({})", report.status, report.summary);
+        assert_eq!(report.status, VerificationStatus::Failed, "total != 49 must be rejected by host verifier");
+        assert!(report.cases.iter().filter(|c| !c.passed).all(|c| !c.detail.is_empty()));
+        std::fs::write(proj.shipping_path(), FIXED_SHIPPING)?;
+        assert_eq!(proj.verify_host().status, VerificationStatus::Passed);
+    }
 
     println!("\n=== T09 Counterexample: false claim without editing ===");
     {

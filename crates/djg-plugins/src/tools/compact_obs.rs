@@ -102,6 +102,10 @@ pub(crate) fn diff_snapshot(prev: &str, current: &str) -> String {
 
     let changed = added.len() + removed.len();
     let total = cur_lines.len().max(1);
+    // 集合丢失顺序及重复次数，不能把行重排或同名项增减描述成没有变化。
+    if changed == 0 || removed.len() > 40 || added.len() > 80 {
+        return current.to_string();
+    }
     // 变化比例 >= 35% 时全量可读性更高，不强行拼 diff
     if changed * 100 >= total * 35 {
         return current.to_string();
@@ -123,16 +127,10 @@ pub(crate) fn diff_snapshot(prev: &str, current: &str) -> String {
         out.push_str(line);
         out.push('\n');
     }
-    if removed.len() > 40 {
-        out.push_str(&format!("... ({} more removed lines)\n", removed.len() - 40));
-    }
     for line in added.iter().take(80) {
         out.push_str("+ ");
         out.push_str(line);
         out.push('\n');
-    }
-    if added.len() > 80 {
-        out.push_str(&format!("... ({} more added lines)\n", added.len() - 80));
     }
     out
 }
@@ -144,7 +142,9 @@ fn diff_browser_json_snapshot(prev: &str, current: &str) -> Option<String> {
     let c_val: serde_json::Value = serde_json::from_str(current.trim()).ok()?;
     let p_url = p_val.get("url")?.as_str()?;
     let c_url = c_val.get("url")?.as_str()?;
-    if p_url != c_url || ["tab_id", "offset", "next_offset", "scroll"].iter().any(|k| p_val.get(*k) != c_val.get(*k)) {
+    if p_url != c_url
+        || ["tab_id", "offset", "next_offset", "scroll", "element_count"].iter().any(|k| p_val.get(*k) != c_val.get(*k))
+    {
         return None;
     }
     let p_elems: Vec<&str> = p_val.get("elements")?.as_array()?.iter().filter_map(|v| v.as_str()).collect();
@@ -195,6 +195,13 @@ fn diff_browser_json_snapshot(prev: &str, current: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 重排或重复行不被集合差异吞掉() {
+        let prev = "App: Test\n".to_string() + &"row\n".repeat(16) + "last";
+        let current = "App: Test\nlast\n".to_string() + &"row\n".repeat(16);
+        assert_eq!(diff_snapshot(&prev, &current), current);
+    }
 
     fn make_snap(header: &str, items: &[&str]) -> String {
         let mut s = String::from(header);

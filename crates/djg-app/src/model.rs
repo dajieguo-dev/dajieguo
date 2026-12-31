@@ -1105,6 +1105,7 @@ impl Model {
         }
         if schedules_dirty {
             let notify = self.core.config.get().schedule.notify;
+            let mut to_notify = Vec::new();
             for task in self.core.schedules.list() {
                 if let Some(run) = &task.last_run
                     && let Some(finished) = run.finished_at
@@ -1113,11 +1114,37 @@ impl Model {
                     // 失败、平台不支持、检查组的整批结果由站内提醒统一说，不在这里每项再弹一条
                     && !self.core.schedules.reported_in_notes(&task, run)
                 {
-                    crate::notifications::send(
-                        &format!("schedule-{}-{finished}", task.id),
-                        schedule_notification_text(run.status),
-                    );
+                    let approval_pending = !run.session_id.is_empty() && !self.pending_for(&run.session_id).is_empty();
+                    to_notify.push((task.id.clone(), task.name.clone(), finished, run.clone(), approval_pending));
                 }
+            }
+            if !to_notify.is_empty() {
+                let harness = self.core.harness.clone();
+                // 证据读盘放在后台线程；算好后只发一条细分通知（identifier 与旧逻辑相同，不叠加）
+                cx.spawn(async move |_, cx| {
+                    let bodies = cx
+                        .background_executor()
+                        .spawn(async move {
+                            to_notify
+                                .into_iter()
+                                .map(|(task_id, task_name, finished, run, approval_pending)| {
+                                    let id = format!("schedule-{task_id}-{finished}");
+                                    let body = crate::verification::schedule_completion_body(
+                                        &harness,
+                                        &task_name,
+                                        &run,
+                                        approval_pending,
+                                    );
+                                    (id, body)
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .await;
+                    for (id, body) in bodies {
+                        crate::notifications::send(&id, &body);
+                    }
+                })
+                .detach();
             }
         }
         if notes_dirty {
@@ -3547,6 +3574,7 @@ pub fn system_text(note: &Notification) -> String {
 }
 
 /// 定时任务结束时的系统通知正文：标题是应用名「大结果」，完成时写「已拿到」与之呼应。
+#[cfg(test)]
 pub fn schedule_notification_text(status: djg_core::schedule::RunStatus) -> &'static str {
     match status {
         djg_core::schedule::RunStatus::Done => ::djg_l10n::t!("已拿到"),

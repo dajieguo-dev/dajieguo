@@ -3,24 +3,34 @@
 //! - 标准输出只写协议帧（每行一条 JSON）；诊断日志写标准错误。
 //! - 默认不开任何网络端口。
 //! - 限制单行长度上限，拒绝畸形 JSON、重复初始化、不兼容版本和未知方法，错误不泄漏请求正文。
+//! - 扩展能力：`run/status`/`run/result` 权威结果查询、`idempotency_key` 幂等启动、`session/list` 分页、
+//!   `event/subscribe`/`event/unsubscribe` 流式事件订阅与终态用量/费用字段。
 
-use djg_core::{ControlResult, EventKind, Harness, HarnessEvent, Part, RunAction, RunTarget};
-use djg_protocol::{ClientNotification, ClientRequest, ClientResponse, ClientRunTarget, SessionSummary, WireRevision};
-use std::io::{BufRead, Read, Write};
-use std::path::{Path, PathBuf};
+mod local;
+mod stdio_io;
 
-use anyhow::Result;
-use clap::Args;
-use djg_protocol::{CLIENT_VERSION, ClientErrorCode};
+pub use stdio_io::run_stdio;
+
+use djg_protocol::{ClientErrorCode, ClientRequest, ClientResponse, ClientRunTarget, SessionSummary, WireRevision};
 use serde_json::{Value, json};
 
-/// 单行消息最大字节数（1 MiB）。
 pub const MAX_LINE_BYTES: usize = 1024 * 1024;
 
-#[derive(Args)]
+/// `event/subscribe` 应答摘要及需要跟在响应后发送的回放帧。
+pub struct SubscribeAck {
+    pub session_id: String,
+    pub watermark_seq: WireRevision,
+    pub subscription_id: String,
+    pub replay: Vec<String>,
+}
+
+#[derive(clap::Args)]
 pub struct ServeArgs {
     #[arg(long, default_value_t = true, help = ::djg_l10n::t!("通过标准输入/输出传输 JSON-RPC 2.0 帧"))]
     pub stdio: bool,
+    // 服务端保留的运行终态记录条数上限（超出后最旧终态淘汰为 result_expired）。
+    #[arg(long, default_value_t = 4096)]
+    pub result_capacity: usize,
 }
 
 /// 单进程内的 stdio 服务状态机（纯逻辑，便于无子进程单元测试）。
@@ -48,101 +58,120 @@ impl ServerState {
     /// 处理一行输入，返回要写回标准输出的单行 JSON 响应（通知无响应时返回 `None`）。
     #[cfg(test)]
     pub fn handle_line(&mut self, line: &str) -> Option<String> {
-        self.handle_line_with(line, None)
+        self.handle_line_full(line, None).0
     }
 
     /// 处理一行输入，可选注入 [`ServeBackend`] 以执行会话与运行生命周期操作。
+    #[cfg(test)]
     pub fn handle_line_with(&mut self, line: &str, backend: Option<&mut dyn ServeBackend>) -> Option<String> {
+        self.handle_line_full(line, backend).0
+    }
+
+    /// 同 [`handle_line_full`]，额外返回在响应之后按顺序推送的通知帧（如订阅历史回放）。
+    pub fn handle_line_full(
+        &mut self,
+        line: &str,
+        backend: Option<&mut dyn ServeBackend>,
+    ) -> (Option<String>, Vec<String>) {
         if line.len() > MAX_LINE_BYTES {
-            return Some(rpc_error(
-                Value::Null,
-                -32600,
-                ClientErrorCode::InvalidRequest,
-                "message exceeds maximum line size",
-            ));
+            return (
+                Some(rpc_error(
+                    Value::Null,
+                    -32600,
+                    ClientErrorCode::InvalidRequest,
+                    "message exceeds maximum line size",
+                )),
+                Vec::new(),
+            );
         }
         let trimmed = line.trim();
         if trimmed.is_empty() {
-            return None;
+            return (None, Vec::new());
         }
         let value: Value = match serde_json::from_str(trimmed) {
             Ok(v) => v,
             Err(_) => {
-                return Some(rpc_error(Value::Null, -32700, ClientErrorCode::InvalidRequest, "malformed json"));
+                return (
+                    Some(rpc_error(Value::Null, -32700, ClientErrorCode::InvalidRequest, "malformed json")),
+                    Vec::new(),
+                );
             }
         };
         let Some(obj) = value.as_object() else {
-            return Some(rpc_error(
-                Value::Null,
-                -32600,
-                ClientErrorCode::InvalidRequest,
-                "request must be a json object",
-            ));
+            return (
+                Some(rpc_error(Value::Null, -32600, ClientErrorCode::InvalidRequest, "request must be a json object")),
+                Vec::new(),
+            );
         };
         let id = obj.get("id").cloned().unwrap_or(Value::Null);
         let is_notification = !obj.contains_key("id");
         if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-            return (!is_notification)
-                .then(|| rpc_error(id, -32600, ClientErrorCode::InvalidRequest, "jsonrpc must be \"2.0\""));
+            return (
+                (!is_notification)
+                    .then(|| rpc_error(id, -32600, ClientErrorCode::InvalidRequest, "jsonrpc must be \"2.0\"")),
+                Vec::new(),
+            );
         }
         let Some(method) = obj.get("method").and_then(Value::as_str) else {
-            return (!is_notification)
-                .then(|| rpc_error(id, -32600, ClientErrorCode::InvalidRequest, "missing method"));
+            return (
+                (!is_notification).then(|| rpc_error(id, -32600, ClientErrorCode::InvalidRequest, "missing method")),
+                Vec::new(),
+            );
         };
         if !id.is_null() && !id.is_string() && !id.is_number() {
-            return Some(rpc_error(Value::Null, -32600, ClientErrorCode::InvalidRequest, "invalid id"));
+            return (Some(rpc_error(Value::Null, -32600, ClientErrorCode::InvalidRequest, "invalid id")), Vec::new());
         }
         if self.shutdown || is_notification {
             // 初始化、启动和停止都需要应答，避免未确认的副作用。
-            return None;
+            return (None, Vec::new());
         }
         if method == "shutdown" {
             self.shutdown = true;
-            return Some(rpc_ok(id, json!({"type":"ok","ok":true})));
+            return (Some(rpc_ok(id, json!({"type":"ok","ok":true}))), Vec::new());
         }
         if method == "ping" {
-            return Some(rpc_ok(id, json!(ClientResponse::Pong { pong: true })));
+            return (Some(rpc_ok(id, json!(ClientResponse::Pong { pong: true }))), Vec::new());
         }
         if method == "initialize" {
-            return Some(self.handle_initialize(id, obj.get("params"), backend.is_some()));
+            return (Some(self.handle_initialize(id, obj.get("params"), backend.is_some())), Vec::new());
         }
         if !self.initialized {
-            return Some(rpc_error(id, -32002, ClientErrorCode::InvalidRequest, "server not initialized"));
+            return (
+                Some(rpc_error(id, -32002, ClientErrorCode::InvalidRequest, "server not initialized")),
+                Vec::new(),
+            );
         }
         let Some(b) = backend else {
-            return Some(rpc_error(id, -32601, ClientErrorCode::NotSupported, "method not found"));
+            return (Some(rpc_error(id, -32601, ClientErrorCode::NotSupported, "method not found")), Vec::new());
         };
-        let mut request = json!({"method":method});
-        if let Some(params) = obj.get("params")
-            && !(method == "session/list" && params == &json!({}))
-        {
-            request["params"] = params.clone();
-        }
-        let parsed = serde_json::from_value::<ClientRequest>(request);
-        let session_result = |s: SessionSummary| ClientResponse::Session {
-            session_id: s.session_id,
-            title: Some(s.title),
-            last_seq: Some(s.last_seq),
-        };
-        let result = match parsed {
-            Ok(ClientRequest::SessionCreate { workspace }) => b.session_create(&workspace).map(session_result),
-            Ok(ClientRequest::SessionList) => b.session_list().map(|sessions| ClientResponse::Sessions { sessions }),
-            Ok(ClientRequest::SessionResume { session_id }) => b.session_resume(&session_id).map(session_result),
-            Ok(ClientRequest::RunStart { session_id, text }) => b.run_start(&session_id, &text).map(|target| {
-                ClientResponse::RunAccepted { session_id, run_id: Some(target.run_id.clone()), target: Some(target) }
-            }),
-            Ok(ClientRequest::RunCancel { target }) => b.run_cancel(&target).map(|result| ClientResponse::Control {
-                result: json!(result).as_str().expect("control result is a string").into(),
-            }),
-            Err(_) if METHODS.contains(&method) => {
-                return Some(rpc_error(id, -32602, ClientErrorCode::InvalidRequest, "invalid params"));
+
+        let mut extra = Vec::new();
+        let outcome: std::result::Result<Value, (i32, ClientErrorCode, String)> = if method == "session/list" {
+            match parse_session_list_params(obj.get("params")) {
+                Ok((limit, cursor)) => b
+                    .session_list(limit, cursor.as_deref())
+                    .map(|(sessions, next_cursor)| json!(ClientResponse::Sessions { sessions, next_cursor }))
+                    .map_err(ServeError::into_tuple),
+                Err(_) => Err((-32602, ClientErrorCode::InvalidRequest, "invalid params".into())),
             }
-            _ => return Some(rpc_error(id, -32601, ClientErrorCode::NotSupported, "method not found")),
+        } else {
+            let mut request = json!({"method": method});
+            if let Some(params) = obj.get("params") {
+                request["params"] = params.clone();
+            }
+            match serde_json::from_value::<ClientRequest>(request) {
+                Ok(parsed) => dispatch_client_request(b, parsed, &mut extra).map_err(ServeError::into_tuple),
+                Err(_) if METHODS.contains(&method) => {
+                    Err((-32602, ClientErrorCode::InvalidRequest, "invalid params".into()))
+                }
+                Err(_) => Err((-32601, ClientErrorCode::NotSupported, "method not found".into())),
+            }
         };
-        Some(match result {
-            Ok(result) => rpc_ok(id, json!(result)),
-            Err((code, message)) => rpc_error(id, -32010, code, &message),
-        })
+        let response = match outcome {
+            Ok(result) => rpc_ok(id, result),
+            Err((rpc_code, code, message)) => rpc_error(id, rpc_code, code, &message),
+        };
+        (Some(response), extra)
     }
 
     fn handle_initialize(&mut self, id: Value, params: Option<&Value>, has_backend: bool) -> String {
@@ -151,14 +180,14 @@ impl ServerState {
         }
         let mut params = params.cloned().unwrap_or_else(|| json!({}));
         if let Some(obj) = params.as_object_mut() {
-            obj.entry("protocol_version").or_insert(json!(CLIENT_VERSION));
+            obj.entry("protocol_version").or_insert(json!(djg_protocol::CLIENT_VERSION));
         }
         let Ok(ClientRequest::Initialize { protocol_version, .. }) =
             serde_json::from_value(json!({"method":"initialize","params":params}))
         else {
             return rpc_error(id, -32602, ClientErrorCode::InvalidRequest, "invalid initialize params");
         };
-        if !CLIENT_VERSION.supports(protocol_version) {
+        if !djg_protocol::CLIENT_VERSION.supports(protocol_version) {
             return rpc_error(id, -32001, ClientErrorCode::UnsupportedVersion, "unsupported protocol version");
         }
         self.initialized = true;
@@ -166,39 +195,156 @@ impl ServerState {
     }
 }
 
-fn initialized_response(id: Value, has_backend: bool) -> String {
+fn parse_session_list_params(params: Option<&Value>) -> Result<(Option<u32>, Option<String>), ()> {
+    let Some(value) = params else { return Ok((None, None)) };
+    if value.is_null() {
+        return Ok((None, None));
+    }
+    let obj = value.as_object().ok_or(())?;
+    if obj.keys().any(|k| k != "limit" && k != "cursor") {
+        return Err(());
+    }
+    let limit = match obj.get("limit") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let n = v.as_u64().ok_or(())?;
+            if !(1..=500).contains(&n) {
+                return Err(());
+            }
+            Some(u32::try_from(n).map_err(|_| ())?)
+        }
+    };
+    let cursor = match obj.get("cursor") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let s = v.as_str().ok_or(())?;
+            if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(());
+            }
+            s.parse::<usize>().map_err(|_| ())?;
+            Some(s.to_owned())
+        }
+    };
+    Ok((limit, cursor))
+}
+
+fn dispatch_client_request(
+    b: &mut dyn ServeBackend,
+    parsed: ClientRequest,
+    extra: &mut Vec<String>,
+) -> BackendResult<Value> {
+    let session_result = |s: SessionSummary| {
+        json!(ClientResponse::Session { session_id: s.session_id, title: Some(s.title), last_seq: Some(s.last_seq) })
+    };
+    match parsed {
+        ClientRequest::SessionCreate { workspace } => b.session_create(&workspace).map(session_result),
+        ClientRequest::SessionResume { session_id } => b.session_resume(&session_id).map(session_result),
+        ClientRequest::RunStart { session_id, text, idempotency_key } => {
+            b.run_start(&session_id, &text, idempotency_key.as_deref()).map(|target| {
+                json!(ClientResponse::RunAccepted {
+                    session_id,
+                    run_id: Some(target.run_id.clone()),
+                    target: Some(target),
+                })
+            })
+        }
+        ClientRequest::RunStatus { run_id, session_id } | ClientRequest::RunResult { run_id, session_id } => {
+            b.run_status(&run_id, session_id.as_deref())
+        }
+        ClientRequest::RunCancel { target } => b.run_cancel(&target).map(|result| {
+            json!(ClientResponse::Control { result: json!(result).as_str().unwrap_or("unknown").into() })
+        }),
+        ClientRequest::EventSubscribe { session_id, after_seq, run_id, subscription_id } => {
+            b.event_subscribe(&session_id, run_id.as_deref(), after_seq, subscription_id).map(|ack| {
+                extra.extend(ack.replay);
+                json!(ClientResponse::Subscribed {
+                    session_id: ack.session_id,
+                    watermark_seq: ack.watermark_seq,
+                    subscription_id: Some(ack.subscription_id),
+                })
+            })
+        }
+        ClientRequest::EventUnsubscribe { subscription_id, session_id } => {
+            b.event_unsubscribe(subscription_id.as_deref(), session_id.as_deref()).map(|()| json!(ClientResponse::Ok))
+        }
+        _ => Err(ServeError {
+            rpc_code: -32601,
+            code: ClientErrorCode::NotSupported,
+            message: "method not found".into(),
+        }),
+    }
+}
+
+pub(crate) fn initialized_response(id: Value, has_backend: bool) -> String {
     let mut capabilities = vec!["initialize".into(), "ping".into(), "shutdown".into()];
     if has_backend {
         capabilities.extend(METHODS.iter().map(|s| s.to_string()));
     }
-    rpc_ok(id, json!(ClientResponse::Initialized { protocol_version: CLIENT_VERSION, capabilities }))
+    rpc_ok(id, json!(ClientResponse::Initialized { protocol_version: djg_protocol::CLIENT_VERSION, capabilities }))
 }
 
-const METHODS: &[&str] = &["session/create", "session/list", "session/resume", "run/start", "run/cancel"];
+const METHODS: &[&str] = &[
+    "session/create",
+    "session/list",
+    "session/resume",
+    "run/start",
+    "run/status",
+    "run/result",
+    "run/cancel",
+    "event/subscribe",
+    "event/unsubscribe",
+];
+
+pub struct ServeError {
+    pub rpc_code: i32,
+    pub code: ClientErrorCode,
+    pub message: String,
+}
+
+impl ServeError {
+    pub fn backend(code: ClientErrorCode, message: impl Into<String>) -> Self {
+        Self { rpc_code: -32010, code, message: message.into() }
+    }
+
+    pub fn invalid_params(message: impl Into<String>) -> Self {
+        Self { rpc_code: -32602, code: ClientErrorCode::InvalidRequest, message: message.into() }
+    }
+
+    fn into_tuple(self) -> (i32, ClientErrorCode, String) {
+        (self.rpc_code, self.code, self.message)
+    }
+}
+
+pub type BackendResult<T> = std::result::Result<T, ServeError>;
 
 /// 可替换的 stdio 会话与运行生命周期后端（T13）。
 pub trait ServeBackend {
-    fn session_create(
+    fn session_create(&mut self, workspace: &str) -> BackendResult<SessionSummary>;
+    fn session_list(
         &mut self,
-        workspace: &str,
-    ) -> std::result::Result<djg_protocol::SessionSummary, (ClientErrorCode, String)>;
-    fn session_list(&mut self) -> std::result::Result<Vec<djg_protocol::SessionSummary>, (ClientErrorCode, String)>;
-    fn session_resume(
-        &mut self,
-        session_id: &str,
-    ) -> std::result::Result<djg_protocol::SessionSummary, (ClientErrorCode, String)>;
+        limit: Option<u32>,
+        cursor: Option<&str>,
+    ) -> BackendResult<(Vec<SessionSummary>, Option<String>)>;
+    fn session_resume(&mut self, session_id: &str) -> BackendResult<SessionSummary>;
     fn run_start(
         &mut self,
         session_id: &str,
         text: &str,
-    ) -> std::result::Result<ClientRunTarget, (ClientErrorCode, String)>;
-    fn run_cancel(
+        idempotency_key: Option<&str>,
+    ) -> BackendResult<ClientRunTarget>;
+    fn run_status(&mut self, run_id: &str, session_id: Option<&str>) -> BackendResult<Value>;
+    fn run_cancel(&mut self, target: &djg_protocol::ClientRunTarget) -> BackendResult<djg_core::ControlResult>;
+    fn event_subscribe(
         &mut self,
-        target: &djg_protocol::ClientRunTarget,
-    ) -> std::result::Result<djg_core::ControlResult, (ClientErrorCode, String)>;
+        session_id: &str,
+        run_id: Option<&str>,
+        after_seq: Option<WireRevision>,
+        subscription_id: Option<String>,
+    ) -> BackendResult<SubscribeAck>;
+    fn event_unsubscribe(&mut self, subscription_id: Option<&str>, session_id: Option<&str>) -> BackendResult<()>;
 }
 
-fn rpc_ok(id: Value, result: Value) -> String {
+pub(crate) fn rpc_ok(id: Value, result: Value) -> String {
     serde_json::to_string(&json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -207,7 +353,7 @@ fn rpc_ok(id: Value, result: Value) -> String {
     .unwrap_or_default()
 }
 
-fn rpc_error(id: Value, rpc_code: i32, code: ClientErrorCode, message: &str) -> String {
+pub(crate) fn rpc_error(id: Value, rpc_code: i32, code: ClientErrorCode, message: &str) -> String {
     serde_json::to_string(&json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -220,230 +366,134 @@ fn rpc_error(id: Value, rpc_code: i32, code: ClientErrorCode, message: &str) -> 
     .unwrap_or_default()
 }
 
-type BackendResult<T> = std::result::Result<T, (ClientErrorCode, String)>;
-
-struct LocalBackend {
-    root: PathBuf,
-    harness: Harness,
-}
-
-impl LocalBackend {
-    fn summary(session: &djg_core::Session) -> SessionSummary {
-        SessionSummary {
-            session_id: session.id.clone(),
-            title: session.meta().title,
-            last_seq: WireRevision(session.with_events(|events| events.last().map_or(0, |e| e.seq))),
-        }
-    }
-
-    fn session(&self, id: &str) -> BackendResult<std::sync::Arc<djg_core::Session>> {
-        self.harness.session(id).map_err(|_| (ClientErrorCode::NotFound, "session not found".into()))
-    }
-}
-
-impl ServeBackend for LocalBackend {
-    fn session_create(&mut self, workspace: &str) -> BackendResult<SessionSummary> {
-        let denied = || (ClientErrorCode::Unauthorized, "workspace unavailable".into());
-        let path = self.root.join(Path::new(workspace)).canonicalize().map_err(|_| denied())?;
-        if workspace.trim().is_empty() || !path.is_dir() || !path.starts_with(&self.root) {
-            return Err(denied());
-        }
-        let session =
-            self.harness.new_session(path).map_err(|_| (ClientErrorCode::Internal, "cannot create session".into()))?;
-        Ok(Self::summary(&session))
-    }
-
-    fn session_list(&mut self) -> BackendResult<Vec<SessionSummary>> {
-        self.harness.list_sessions().into_iter().map(|meta| self.session_resume(&meta.id)).collect()
-    }
-
-    fn session_resume(&mut self, id: &str) -> BackendResult<SessionSummary> {
-        let session = self.session(id)?;
-        Ok(Self::summary(&session))
-    }
-
-    fn run_start(&mut self, id: &str, text: &str) -> BackendResult<ClientRunTarget> {
-        let session = self.session(id)?;
-        if text.trim().is_empty() {
-            return Err((ClientErrorCode::InvalidRequest, "empty text".into()));
-        }
-        if let Some(model) = self.harness.resolve_model(&session.meta())
-            && self.harness.needs_model_recipient_confirmation(id, &model)
-        {
-            return Err((ClientErrorCode::Unauthorized, "model recipient changed".into()));
-        }
-        let t = self
-            .harness
-            .agent(&session)
-            .try_start_user(vec![Part::Text { text: text.into() }])
-            .map_err(|_| (ClientErrorCode::ReadOnly, "session unavailable".into()))?
-            .ok_or((ClientErrorCode::InvalidRequest, "session busy".into()))?;
-        Ok(ClientRunTarget {
-            root_session_id: t.root_session_id,
-            run_id: t.run_id.to_string(),
-            expected_revision: WireRevision(t.expected_revision),
-        })
-    }
-
-    fn run_cancel(&mut self, target: &ClientRunTarget) -> BackendResult<ControlResult> {
-        self.session(&target.root_session_id)?;
-        let t = RunTarget {
-            root_session_id: target.root_session_id.clone(),
-            run_id: target.run_id.parse().map_err(|_| (ClientErrorCode::InvalidRequest, "invalid run id".into()))?,
-            expected_revision: target.expected_revision.0,
-        };
-        Ok(self.harness.control(&t, RunAction::Stop).0)
-    }
-}
-
-// 先限制读取量，再丢弃超长帧的剩余部分。无换行输入也不会撑大缓冲。
-fn read_frame(reader: &mut impl BufRead) -> std::io::Result<Option<Vec<u8>>> {
-    let mut buf = Vec::new();
-    let n = reader.take(MAX_LINE_BYTES as u64 + 2).read_until(b'\n', &mut buf)?;
-    if n == 0 {
-        return Ok(None);
-    }
-    if buf.last() == Some(&b'\n') {
-        buf.pop();
-        if buf.last() == Some(&b'\r') {
-            buf.pop();
-        }
-    } else if n > MAX_LINE_BYTES {
-        reader.skip_until(b'\n')?;
-    }
-    Ok(Some(buf))
-}
-
-fn finish_event(h: &Harness, ev: HarnessEvent) -> Option<Value> {
-    let HarnessEvent::Session { session_id, event } = ev else { return None };
-    let EventKind::TurnFinished { status, .. } = &event.kind else { return None };
-    let (finish_reason, text) = h.session(&session_id).ok()?.with_events(|events| {
-        events
-            .iter()
-            .rev()
-            .filter(|e| e.run_id == event.run_id && e.seq < event.seq)
-            .find_map(|e| match &e.kind {
-                EventKind::AssistantMessage { text, finish, .. } => Some((Some(*finish), Some(text.clone()))),
-                _ => None,
-            })
-            .unwrap_or_default()
-    });
-    let payload = ClientNotification::RunFinished {
-        session_id,
-        run_id: event.run_id.map(|r| r.to_string()),
-        status: json!(status).as_str()?.into(),
-        finish_reason,
-        text,
-    };
-    Some(json!({"jsonrpc":"2.0","method":"run/finished","params":payload}))
-}
-
-/// 单一写端保证先回启动应答，再推送终态。阻塞读放到独立线程，关闭时无需等待下一行。
-pub fn run_stdio(_args: ServeArgs) -> Result<()> {
-    let root = std::env::current_dir()?.canonicalize()?;
-    let (tx, mut lines) = tokio::sync::mpsc::channel(8);
-    std::thread::spawn(move || {
-        let mut reader = std::io::stdin().lock();
-        loop {
-            match read_frame(&mut reader) {
-                Ok(Some(buf)) => {
-                    if tx.blocking_send(Ok(buf)).is_err() {
-                        break;
-                    }
-                }
-                Ok(None) => break,
-                Err(e) => {
-                    let _ = tx.blocking_send(Err(e));
-                    break;
-                }
-            }
-        }
-    });
-    let rt = tokio::runtime::Runtime::new()?;
-    let mut writer = std::io::stdout().lock();
-    let mut state = ServerState::new();
-    let mut backend: Option<LocalBackend> = None;
-    let mut events: Option<djg_core::BusReceiver> = None;
-    let outcome: Result<()> = rt.block_on(async {
-        while !state.shutdown {
-            let frame = tokio::select! {
-                biased;
-                Ok(ev)=async {events.as_ref().expect("subscribed").recv().await}, if events.is_some()=> {
-                    if let Some(notification)=finish_event(&backend.as_ref().expect("initialized").harness,ev) {
-                        writeln!(writer,"{notification}")?;
-                        writer.flush()?;
-                    }
-                    continue;
-                },
-                next=lines.recv()=>match next {Some(result)=>result?,None=>break},
-            };
-            let response = if frame.len() > MAX_LINE_BYTES {
-                Some(rpc_error(
-                    Value::Null,
-                    -32600,
-                    ClientErrorCode::InvalidRequest,
-                    "message exceeds maximum line size",
-                ))
-            } else if let Ok(line) = std::str::from_utf8(&frame) {
-                let mut response = state.handle_line_with(line, backend.as_mut().map(|b| b as &mut dyn ServeBackend));
-                if state.initialized && backend.is_none() {
-                    let id = serde_json::from_str::<Value>(line)?["id"].clone();
-                    match djg_plugins::boot::headless(djg_plugins::AppPaths::discover(), rt.handle().clone()) {
-                        Ok(harness) => {
-                            events = Some(harness.bus().subscribe_low_freq());
-                            backend = Some(LocalBackend { root: root.clone(), harness });
-                            response = Some(initialized_response(id, true));
-                        }
-                        Err(_) => {
-                            state.initialized = false;
-                            response = Some(rpc_error(id, -32010, ClientErrorCode::Internal, "cannot initialize host"));
-                        }
-                    }
-                }
-                response
-            } else {
-                Some(rpc_error(Value::Null, -32700, ClientErrorCode::InvalidRequest, "invalid utf-8"))
-            };
-            if let Some(resp) = response {
-                writeln!(writer, "{resp}")?;
-                writer.flush()?;
-            }
-        }
-        Ok(())
-    });
-    if let Some(host) = backend {
-        host.harness.shutdown();
-        rt.block_on(async {
-            for meta in host.harness.list_sessions() {
-                if let Ok(session) = host.harness.session(&meta.id) {
-                    host.harness.agent(&session).wait_idle().await;
-                }
-            }
-        });
-    }
-    outcome
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[derive(Default)]
+    struct MockBackend {
+        sessions: Vec<(String, String, u64)>,
+        active: Option<(String, String, u64)>,
+        next_run: u64,
+        start_calls: usize,
+        runs: std::collections::HashMap<String, Value>,
+    }
+
+    impl ServeBackend for MockBackend {
+        fn session_create(&mut self, workspace: &str) -> BackendResult<SessionSummary> {
+            let id = format!("s-{}", self.sessions.len() + 1);
+            self.sessions.push((id.clone(), workspace.to_owned(), 0));
+            Ok(SessionSummary { session_id: id, title: workspace.to_owned(), last_seq: WireRevision(0) })
+        }
+
+        fn session_list(
+            &mut self,
+            limit: Option<u32>,
+            cursor: Option<&str>,
+        ) -> BackendResult<(Vec<SessionSummary>, Option<String>)> {
+            let all: Vec<_> = self
+                .sessions
+                .iter()
+                .map(|(id, title, seq)| SessionSummary {
+                    session_id: id.clone(),
+                    title: title.clone(),
+                    last_seq: WireRevision(*seq),
+                })
+                .collect();
+            if limit.is_none() && cursor.is_none() {
+                return Ok((all, None));
+            }
+            let offset = match cursor {
+                Some(c) => c.parse::<usize>().map_err(|_| ServeError::invalid_params("bad cursor"))?,
+                None => 0,
+            };
+            let n = limit.unwrap_or(all.len() as u32).max(1) as usize;
+            let end = (offset + n).min(all.len());
+            let page = if offset <= all.len() { all[offset..end].to_vec() } else { Vec::new() };
+            Ok((page, (end < all.len()).then(|| end.to_string())))
+        }
+
+        fn session_resume(&mut self, session_id: &str) -> BackendResult<SessionSummary> {
+            self.sessions
+                .iter()
+                .find(|(id, _, _)| id == session_id)
+                .map(|(id, title, seq)| SessionSummary {
+                    session_id: id.clone(),
+                    title: title.clone(),
+                    last_seq: WireRevision(*seq),
+                })
+                .ok_or_else(|| ServeError::backend(ClientErrorCode::NotFound, "session not found"))
+        }
+
+        fn run_start(&mut self, session_id: &str, _text: &str, _key: Option<&str>) -> BackendResult<ClientRunTarget> {
+            if !self.sessions.iter().any(|(id, _, _)| id == session_id) {
+                return Err(ServeError::backend(ClientErrorCode::NotFound, "session not found"));
+            }
+            self.start_calls += 1;
+            let rid = format!("run-{}", self.next_run + 1);
+            self.next_run += 1;
+            self.active = Some((session_id.to_owned(), rid.clone(), 42));
+            Ok(ClientRunTarget { root_session_id: session_id.into(), run_id: rid, expected_revision: WireRevision(42) })
+        }
+
+        fn run_status(&mut self, run_id: &str, _session_id: Option<&str>) -> BackendResult<Value> {
+            if run_id == "expired" {
+                return Err(ServeError::backend(ClientErrorCode::ResultExpired, "run result expired"));
+            }
+            self.runs
+                .get(run_id)
+                .cloned()
+                .ok_or_else(|| ServeError::backend(ClientErrorCode::RunNotFound, "run not found"))
+        }
+
+        fn run_cancel(&mut self, target: &ClientRunTarget) -> BackendResult<djg_core::ControlResult> {
+            let Some((sid, rid, _rev)) = &self.active else {
+                return Ok(djg_core::ControlResult::AlreadyDone);
+            };
+            if sid != &target.root_session_id || rid != &target.run_id {
+                return Ok(djg_core::ControlResult::AlreadyDone);
+            }
+            self.active = None;
+            Ok(djg_core::ControlResult::Accepted)
+        }
+
+        fn event_subscribe(
+            &mut self,
+            session_id: &str,
+            _run_id: Option<&str>,
+            _after_seq: Option<WireRevision>,
+            subscription_id: Option<String>,
+        ) -> BackendResult<SubscribeAck> {
+            Ok(SubscribeAck {
+                session_id: session_id.to_owned(),
+                watermark_seq: WireRevision(3),
+                subscription_id: subscription_id.unwrap_or_else(|| "sub-x".into()),
+                replay: vec![json!({"jsonrpc":"2.0","method":"session/event","params":{"event":"live_text_delta","session_id":session_id,"delta":"hi"}}).to_string()],
+            })
+        }
+
+        fn event_unsubscribe(
+            &mut self,
+            _subscription_id: Option<&str>,
+            _session_id: Option<&str>,
+        ) -> BackendResult<()> {
+            Ok(())
+        }
+    }
+
     #[test]
     fn initialize_handshake_and_duplicate_rejection() {
         let mut s = ServerState::new();
-        // 未初始化时拒绝业务方法
         let r = serde_json::from_str::<Value>(
             &s.handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"session/list"}"#).unwrap(),
         )
         .unwrap();
         assert_eq!(r["error"]["code"], -32002);
 
-        // 版本不兼容被拒绝
         let r = serde_json::from_str::<Value>(&s.handle_line(r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocol_version":{"major":99,"minor":0}}}"#).unwrap()).unwrap();
         assert_eq!(r["error"]["code"], -32001);
         assert!(!s.is_initialized());
 
-        // 合法初始化
         let r = serde_json::from_str::<Value>(
             &s.handle_line(
                 r#"{"jsonrpc":"2.0","id":3,"method":"initialize","params":{"protocol_version":{"major":1,"minor":0}}}"#,
@@ -455,7 +505,6 @@ mod tests {
         assert!(r["result"]["capabilities"].is_array());
         assert!(s.is_initialized());
 
-        // 重复初始化被拒绝
         let r =
             serde_json::from_str::<Value>(&s.handle_line(r#"{"jsonrpc":"2.0","id":4,"method":"initialize"}"#).unwrap())
                 .unwrap();
@@ -482,82 +531,58 @@ mod tests {
         assert_eq!(v["error"]["code"], -32601);
     }
 
-    #[derive(Default)]
-    struct MockBackend {
-        sessions: Vec<(String, String, u64)>,
-        active: Option<(String, String, u64)>,
-    }
+    #[test]
+    fn pagination_and_status_error_codes_and_subscribe_replay() {
+        let mut s = ServerState::new();
+        let mut b = MockBackend::default();
+        let _ = s.handle_line_with(r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#, Some(&mut b));
+        for i in 0..5 {
+            let req =
+                json!({"jsonrpc":"2.0","id":i+10,"method":"session/create","params":{"workspace":format!("ws{i}")}});
+            let _ = s.handle_line_with(&req.to_string(), Some(&mut b));
+        }
+        let p1: Value = serde_json::from_str(
+            &s.handle_line_with(
+                r#"{"jsonrpc":"2.0","id":20,"method":"session/list","params":{"limit":2}}"#,
+                Some(&mut b),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(p1["result"]["sessions"].as_array().unwrap().len(), 2);
+        assert_eq!(p1["result"]["next_cursor"], json!("2"));
+        let p3: Value = serde_json::from_str(
+            &s.handle_line_with(
+                r#"{"jsonrpc":"2.0","id":21,"method":"session/list","params":{"limit":2,"cursor":"4"}}"#,
+                Some(&mut b),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(p3["result"]["sessions"].as_array().unwrap().len(), 1);
+        assert!(p3["result"].get("next_cursor").is_none());
+        // 老调用方不带参数时结构完全不变
+        let legacy: Value = serde_json::from_str(
+            &s.handle_line_with(r#"{"jsonrpc":"2.0","id":22,"method":"session/list"}"#, Some(&mut b)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(legacy["result"].get("next_cursor"), None);
+        assert_eq!(legacy["result"]["sessions"].as_array().unwrap().len(), 5);
 
-    impl ServeBackend for MockBackend {
-        fn session_create(
-            &mut self,
-            workspace: &str,
-        ) -> std::result::Result<djg_protocol::SessionSummary, (ClientErrorCode, String)> {
-            let id = format!("s-{}", self.sessions.len() + 1);
-            self.sessions.push((id.clone(), workspace.to_owned(), 0));
-            Ok(djg_protocol::SessionSummary {
-                session_id: id,
-                title: workspace.to_owned(),
-                last_seq: djg_protocol::WireRevision(0),
-            })
+        for (run_id, expected_client_code) in [("expired", "result_expired"), ("nope", "run_not_found")] {
+            let req = json!({"jsonrpc":"2.0","id":30,"method":"run/status","params":{"run_id":run_id}});
+            let r: Value = serde_json::from_str(&s.handle_line_with(&req.to_string(), Some(&mut b)).unwrap()).unwrap();
+            assert_eq!(r["error"]["data"]["client_code"], expected_client_code);
         }
 
-        fn session_list(
-            &mut self,
-        ) -> std::result::Result<Vec<djg_protocol::SessionSummary>, (ClientErrorCode, String)> {
-            Ok(self
-                .sessions
-                .iter()
-                .map(|(id, title, seq)| djg_protocol::SessionSummary {
-                    session_id: id.clone(),
-                    title: title.clone(),
-                    last_seq: djg_protocol::WireRevision(*seq),
-                })
-                .collect())
-        }
-
-        fn session_resume(
-            &mut self,
-            session_id: &str,
-        ) -> std::result::Result<djg_protocol::SessionSummary, (ClientErrorCode, String)> {
-            self.sessions
-                .iter()
-                .find(|(id, _, _)| id == session_id)
-                .map(|(id, title, seq)| djg_protocol::SessionSummary {
-                    session_id: id.clone(),
-                    title: title.clone(),
-                    last_seq: djg_protocol::WireRevision(*seq),
-                })
-                .ok_or((ClientErrorCode::NotFound, "session not found".into()))
-        }
-
-        fn run_start(
-            &mut self,
-            session_id: &str,
-            _text: &str,
-        ) -> std::result::Result<ClientRunTarget, (ClientErrorCode, String)> {
-            if !self.sessions.iter().any(|(id, _, _)| id == session_id) {
-                return Err((ClientErrorCode::NotFound, "session not found".into()));
-            }
-            let rid = "run-1".to_owned();
-            self.active = Some((session_id.to_owned(), rid.clone(), 42));
-            Ok(ClientRunTarget { root_session_id: session_id.into(), run_id: rid, expected_revision: WireRevision(42) })
-        }
-
-        fn run_cancel(
-            &mut self,
-            target: &djg_protocol::ClientRunTarget,
-        ) -> std::result::Result<djg_core::ControlResult, (ClientErrorCode, String)> {
-            let Some((sid, rid, _rev)) = &self.active else {
-                return Ok(djg_core::ControlResult::AlreadyDone);
-            };
-            if sid != &target.root_session_id || rid != &target.run_id {
-                return Ok(djg_core::ControlResult::AlreadyDone);
-            }
-            // 与内核一致：停止只绑定运行身份，不因版本过期拒绝。
-            self.active = None;
-            Ok(djg_core::ControlResult::Accepted)
-        }
+        let (sub_resp, extra) = s.handle_line_full(
+            r#"{"jsonrpc":"2.0","id":40,"method":"event/subscribe","params":{"session_id":"s-1","run_id":"r1","subscription_id":"sub-a"}}"#,
+            Some(&mut b),
+        );
+        let sub_resp: Value = serde_json::from_str(&sub_resp.unwrap()).unwrap();
+        assert_eq!(sub_resp["result"]["subscription_id"], json!("sub-a"));
+        assert_eq!(extra.len(), 1);
+        assert_eq!(serde_json::from_str::<Value>(&extra[0]).unwrap()["method"], json!("session/event"));
     }
 
     #[test]
@@ -581,16 +606,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(list["result"]["sessions"].as_array().unwrap().len(), 1);
-
-        let resume: Value = serde_json::from_str(
-            &s.handle_line_with(
-                r#"{"jsonrpc":"2.0","id":4,"method":"session/resume","params":{"session_id":"s-1"}}"#,
-                Some(&mut b),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(resume["result"]["session_id"], "s-1");
 
         let start: Value = serde_json::from_str(
             &s.handle_line_with(
@@ -621,15 +636,63 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ok["result"]["result"], "already_done");
+    }
 
-        let dup: Value = serde_json::from_str(
-            &s.handle_line_with(
-                r#"{"jsonrpc":"2.0","id":8,"method":"run/cancel","params":{"target":{"root_session_id":"s-1","run_id":"run-1","expected_revision":"42"}}}"#,
-                Some(&mut b),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(dup["result"]["result"], "already_done");
+    #[test]
+    fn writer_never_blocks_caller_or_drops_critical() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        struct GateWriter {
+            open: std::sync::Arc<AtomicBool>,
+            lines: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+            partial: Vec<u8>,
+        }
+        impl std::io::Write for GateWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                while !self.open.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                for b in buf {
+                    if *b == b'\n' {
+                        self.lines.lock().unwrap().push(String::from_utf8(self.partial.clone()).unwrap());
+                        self.partial.clear();
+                    } else {
+                        self.partial.push(*b);
+                    }
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let open = std::sync::Arc::new(AtomicBool::new(false));
+        let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = stdio_io::StdoutWriter::spawn_with(GateWriter {
+            open: open.clone(),
+            lines: lines.clone(),
+            partial: Vec::new(),
+        });
+        let sender = writer.sender();
+        let t0 = Instant::now();
+        for i in 0..20_000 {
+            sender.send_transient(format!("delta-{i}"));
+        }
+        for i in 0..200 {
+            sender.send_critical(format!("critical-{i}"));
+        }
+        assert!(t0.elapsed() < Duration::from_secs(1), "enqueue must not block on slow stdout");
+        open.store(true, Ordering::SeqCst);
+        writer.close_and_join();
+        let out = lines.lock().unwrap();
+        let critical: Vec<_> = out.iter().filter(|l| l.starts_with("critical-")).collect();
+        assert_eq!(critical.len(), 200);
+        assert_eq!(critical[0], "critical-0");
+        assert_eq!(critical[199], "critical-199");
+        let transient_count = out.iter().filter(|l| l.starts_with("delta-")).count();
+        // 队列上限 512，外加 writer 已取出正在阻塞写入的一批（最多 128 条）。
+        assert!(transient_count <= stdio_io::MAX_TRANSIENT_QUEUED + 128);
     }
 }

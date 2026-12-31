@@ -110,6 +110,21 @@ impl AppPaths {
         self.workbench_dir().join("state.sqlite3")
     }
 
+    /// 本地可丢弃缓存目录（统计缓存等，损坏或删除后自动重建）。
+    pub fn cache_dir(&self) -> PathBuf {
+        self.home.join("cache")
+    }
+
+    /// 会话永久保留（永不自动清理）标记文件。
+    pub fn storage_keep_file(&self) -> PathBuf {
+        self.home.join("storage-keep.json")
+    }
+
+    /// 会话被手动删除但用户选择保留恢复文件时，`recovered-*` 的统一存放目录。
+    pub fn preserved_recovered_dir(&self) -> PathBuf {
+        self.home.join("recovered")
+    }
+
     /// 独立工作目录（Git Worktree）都建在这里：`<仓库名>-<仓库标识>/<时间戳>-<随机后缀>`。
     pub fn worktrees_dir(&self) -> PathBuf {
         self.home.join("worktrees")
