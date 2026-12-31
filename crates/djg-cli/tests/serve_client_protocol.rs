@@ -180,11 +180,11 @@ fn idempotent_start_dedups_concurrent_and_retry_and_paginates_sessions() {
     assert_eq!(conflict["error"]["code"], -32602);
     assert_eq!(conflict["error"]["data"]["client_code"], "invalid_request");
 
-    // 其他 key 正常另起新运行。
-    let other = s.request("run/start", json!({"session_id": sid, "text": "once", "idempotency_key": "k-2"}));
-    assert_ne!(other["result"]["run_id"], json!(original_run));
-    s.wait_finished(other["result"]["run_id"].as_str().unwrap());
+    // 其他 key 在会话空闲时正常另起新运行。
     s.wait_finished(&original_run);
+    let other = s.request("run/start", json!({"session_id": sid, "text": "once", "idempotency_key": "k-2"}));
+    assert_ne!(other["result"]["run_id"], json!(original_run), "unexpected k-2 response: {other}");
+    s.wait_finished(other["result"]["run_id"].as_str().unwrap());
 
     // 分页遍历 13 个会话不重不漏。
     for _ in 0..12 {

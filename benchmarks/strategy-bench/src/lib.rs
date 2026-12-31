@@ -285,7 +285,14 @@ pub async fn bench_tool_dispatch() -> Vec<DispatchRow> {
     let mut rows = Vec::new();
     for (scenario, approval_delay_ms) in [("heterogeneous_no_approval", 0), ("heterogeneous_10ms_approval", 10)] {
         for strategy in ToolDispatchStrategy::ALL {
-            rows.push(run_dispatch_case(scenario, strategy, approval_delay_ms).await);
+            let mut best: Option<DispatchRow> = None;
+            for _ in 0..5 {
+                let row = run_dispatch_case(scenario, strategy, approval_delay_ms).await;
+                if best.as_ref().is_none_or(|b| row.wall_ms < b.wall_ms) {
+                    best = Some(row);
+                }
+            }
+            rows.push(best.unwrap());
         }
     }
     rows

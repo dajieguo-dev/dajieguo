@@ -307,7 +307,7 @@ fn collect_pending(dir: &Path) -> io::Result<HashMap<String, PendingSession>> {
         {
             let item =
                 pending.entry(id.to_owned()).or_insert_with(|| PendingSession { files: Vec::new(), artifacts: None });
-            let meta = entry.metadata().map_or((0, 0), |m| (m.len(), mtime_ns(&m)));
+            let meta = fs::symlink_metadata(entry.path()).map_or((0, 0), |m| (m.len(), mtime_ns(&m)));
             item.files.push((name.to_owned(), meta.0, meta.1));
         }
     }
