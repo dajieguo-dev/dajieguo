@@ -20,7 +20,7 @@ DOM-level interactions more reliably than desktop mouse/keyboard control.
 
 Availability: main conversation only (not available in subagents, scheduled tasks, or plan mode).
 
-Use backend chrome or edge only when the user requests an external browser on macOS or Linux. This opens a visible separate temporary profile per conversation, never the personal profile. Set the same backend on every call; set it only on the parent batch. Supports structured DOM actions, screenshots, waits and managed tabs. No eval_js, downloads, console logs or history commands there. For external manual handoff wait for explicit user confirmation, then resume with tab_id in a mode allowing approval and take a fresh snapshot. Closing the last tab or 30 minutes of inactivity ends the isolated profile. Never silently fall back to another browser.
+Use backend chrome or edge only when the user requests an external browser on macOS or Linux. This opens a separate profile per conversation. Temporary is the default; the user can retain its sign-ins in the desktop progress panel. Set the same backend on every call; set it only on the parent batch. Supports structured DOM actions, screenshots, waits and managed tabs. No eval_js, downloads, console logs or history commands there. For external manual handoff wait for explicit user confirmation, then resume with tab_id in a mode allowing approval and take a fresh snapshot. Closing the last managed tab or 30 minutes of inactivity ends the browser instance. Never silently fall back to another browser.
 
 How to work
 1. Open or navigate to a URL with `navigate` (or `open_tab`). Only http:// and https:// URLs are allowed.
@@ -271,6 +271,7 @@ impl Tool for BrowserTool {
                     ],
                     "description": "What to do in the selected browser."
                 },
+                "checkpoint":{"type":"string","description":"Optional recovery call ID from the progress panel."},
                 "backend":{"type":"string","enum":["builtin","chrome","edge"],"description":"Defaults to builtin. Set once per batch."},
                 "tab_id": { "type": "integer", "description": "Optional browser tab ID (default: session tab)." },
                 "offset": { "type": "integer", "minimum": 0, "description": "Pass next_offset from a snapshot to continue." },
@@ -354,14 +355,26 @@ impl Tool for BrowserTool {
         }
         if action == "recover" {
             let selected = backend(&args);
-            let mut record = match recovery::recover(self.host.data_dir(), &cx.session.id, selected) {
+            let mut record = match recovery::recover(
+                self.host.data_dir(),
+                self.host.data_dir(),
+                &cx.session.id,
+                selected,
+                opt_str(&args, "checkpoint"),
+            ) {
                 Ok(value) => value,
                 Err(err) => return ToolOutput::err(err),
             };
             // 只核对同一进程内已记录的确切标签，失联或手动接管时绝不退回其他标签。
             if let Some(id) = record["tab_id"].as_u64() {
                 let snapshot = self
-                    .execute_single("snapshot".into(), json!({"backend":selected,"tab_id":id}), false, true, &cx)
+                    .execute_single(
+                        "snapshot".into(),
+                        json!({"backend":selected,"tab_id":id,"review_only":true}),
+                        false,
+                        true,
+                        &cx,
+                    )
                     .await;
                 if snapshot.is_error {
                     record["observation_error"] = json!(snapshot.text);
@@ -377,8 +390,7 @@ impl Tool for BrowserTool {
         if let Err(e) = validate_step(&args) {
             return ToolOutput::err(e);
         }
-        let mut journal =
-            Journal::new(self.host.data_dir(), &cx.session.id, backend(&args), std::slice::from_ref(&args));
+        let mut journal = Journal::for_tool(self.host.data_dir(), backend(&args), std::slice::from_ref(&args), &cx);
         journal.step(0, self.execute_single(action, args, want_image, full, &cx)).await
     }
 }
@@ -496,7 +508,7 @@ impl BrowserTool {
             }
             prepared.push(step);
         }
-        let mut journal = Journal::new(self.host.data_dir(), &cx.session.id, backend(args), &prepared);
+        let mut journal = Journal::for_tool(self.host.data_dir(), backend(args), &prepared, cx);
         let mut lines = Vec::new();
         let mut images = Vec::new();
         let mut last_action = String::new();

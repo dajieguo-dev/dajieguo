@@ -62,6 +62,15 @@ async fn run(backend: &str) {
                     format!(
                         "HTTP/1.1 302 Found\r\nLocation: http://localhost:{port}/forbidden\r\nConnection: close\r\n\r\n"
                     )
+                } else if request.starts_with("GET /signin ") {
+                    "HTTP/1.1 302 Found\r\nLocation: /profile\r\nSet-Cookie: test_identity=local; Max-Age=3600; Path=/; HttpOnly\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+                } else if request.starts_with("GET /profile ") {
+                    let signed_in = request.contains("test_identity=local");
+                    let html = if signed_in { "<body>Identity present</body>" } else { "<body>Identity absent</body>" };
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                        html.len()
+                    )
                 } else {
                     if request.starts_with("POST /save ") || request.starts_with("GET /forbidden ") {
                         count.fetch_add(1, Ordering::SeqCst);
@@ -90,6 +99,11 @@ async fn run(backend: &str) {
         assert!(!out.is_error, "{}", out.text);
         out.text
     };
+    let dir = config.paths().browser_dir();
+    crate::browser::identity::set_persistent(&dir, &cx.session.id, backend, true).unwrap();
+    let signin = ok(call(json!({"action":"navigate","url":format!("{url}signin")})).await);
+    assert!(signin.contains("/profile"));
+    assert!(crate::browser::identity::set_persistent(&dir, &cx.session.id, backend, false).is_err());
     let open = ok(call(json!({"action":"navigate","url":url})).await);
     let tab = serde_json::from_str::<Value>(&open).unwrap()["tab_id"].as_u64().unwrap();
     let snap = ok(call(json!({"action":"snapshot","full":true})).await);
@@ -117,6 +131,7 @@ async fn run(backend: &str) {
     ]}))
     .await;
     assert!(failed.is_error);
+    let mut checkpoint = String::new();
     for _ in 0..2 {
         let recovery = ok(call(json!({"action":"recover"})).await);
         let record: Value = serde_json::from_str(&recovery).unwrap();
@@ -125,6 +140,7 @@ async fn run(backend: &str) {
         assert_eq!(record["first_not_started"], 3);
         assert_eq!(record["tab_id"], tab);
         assert_eq!(record["replayed"], false);
+        checkpoint = record["checkpoint"].as_str().unwrap().to_owned();
         assert!(record["observation"]["text"].as_str().unwrap().contains("Saved Books Large"));
     }
     assert_eq!(submitted.load(Ordering::SeqCst), 2);
@@ -168,6 +184,13 @@ async fn run(backend: &str) {
     let second = ok(call(json!({"action":"open_tab","url":url})).await);
     let other = serde_json::from_str::<Value>(&second).unwrap()["tab_id"].as_u64().unwrap();
     assert_ne!(tab, other);
+    let history = crate::tools::automation_history(&dir, &cx.session.id).unwrap();
+    assert!(history.iter().any(|record| record.id == checkpoint && record.needs_review()));
+    let prior = ok(call(json!({"action":"recover","checkpoint":checkpoint})).await);
+    let prior: Value = serde_json::from_str(&prior).unwrap();
+    assert_eq!(prior["checkpoint"], checkpoint);
+    assert_eq!(prior["tab_id"], tab);
+    assert_eq!(prior["completed_steps"], 1);
     assert!(call(json!({"action":"type","ref":id,"text":"wrong"})).await.is_error);
     ok(call(json!({"action":"switch_tab","tab_id":tab})).await);
     ok(call(json!({"action":"handoff"})).await);
@@ -191,7 +214,16 @@ async fn run(backend: &str) {
     let progress: Value = serde_json::from_str(&recovered).unwrap();
     assert!(progress["observation_error"].is_string());
     assert_eq!(ok(call(json!({"action":"list_tabs"})).await), "[]");
-    let reopened = ok(call(json!({"action":"navigate","url":url})).await);
+    let reopened = ok(call(json!({"action":"navigate","url":format!("{url}profile")})).await);
+    assert!(ok(call(json!({"action":"snapshot","full":true})).await).contains("Identity present"));
+    let other_session = cx.harness.new_session(root.0.clone()).unwrap();
+    let isolated = |mut args: Value| {
+        args["backend"] = json!(backend);
+        tool.execute(args, ToolContext { session: other_session.clone(), ..cx.clone() })
+    };
+    ok(isolated(json!({"action":"navigate","url":format!("{url}profile")})).await);
+    assert!(ok(isolated(json!({"action":"snapshot","full":true})).await).contains("Identity absent"));
+    ok(isolated(json!({"action":"close_tab"})).await);
     let fresh = serde_json::from_str::<Value>(&reopened).unwrap()["tab_id"].as_u64().unwrap();
     assert_ne!(old, fresh);
     assert!(call(json!({"action":"click","tab_id":old,"selector":"#submit"})).await.is_error);
@@ -199,5 +231,7 @@ async fn run(backend: &str) {
     let stale = call(json!({"action":"click","tab_id":tab,"selector":"#submit"})).await;
     assert!(stale.is_error);
     assert_eq!(submitted.load(Ordering::SeqCst), 2);
+    crate::browser::identity::set_persistent(&dir, &cx.session.id, backend, false).unwrap();
+    assert!(!crate::browser::identity::enabled(&dir, &cx.session.id, backend).unwrap());
     task.abort();
 }

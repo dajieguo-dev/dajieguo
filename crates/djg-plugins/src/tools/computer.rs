@@ -254,6 +254,7 @@ impl Tool for ComputerTool {
                     ],
                     "description": "What to do."
                 },
+                "checkpoint": {"type":"string","description":"Optional recovery call ID from the progress panel."},
                 "element": { "type": "integer", "description": "Element number from the latest snapshot." },
                 "to_element": { "type": "integer", "description": "left_click_drag: element number of the drop target." },
                 "coordinate": pair("[x, y] in pixels of the latest screenshot."),
@@ -324,7 +325,13 @@ impl Tool for ComputerTool {
         }
         let dir = self.config.paths().computer_dir();
         if action_raw.eq_ignore_ascii_case("recover") {
-            return match recovery::recover(&dir, &cx.session.id, "computer") {
+            return match recovery::recover(
+                &self.config.paths().browser_dir(),
+                &dir,
+                &cx.session.id,
+                "computer",
+                opt_str(&args, "checkpoint"),
+            ) {
                 Ok(record) => ToolOutput::ok(record.to_string()),
                 Err(e) => ToolOutput::err(e),
             };
@@ -338,7 +345,8 @@ impl Tool for ComputerTool {
         {
             return ToolOutput::err(err);
         }
-        let mut journal = Journal::new(&dir, &cx.session.id, "computer", std::slice::from_ref(&args));
+        let mut journal =
+            Journal::for_tool(&self.config.paths().browser_dir(), "computer", std::slice::from_ref(&args), &cx);
         journal.step(0, self.execute_single(args, config.computer.allow_full_screenshot, full, &cx)).await
     }
 }
@@ -509,7 +517,7 @@ impl ComputerTool {
             }
             prepared.push(step);
         }
-        let mut journal = Journal::new(&self.config.paths().computer_dir(), &cx.session.id, "computer", &prepared);
+        let mut journal = Journal::for_tool(&self.config.paths().browser_dir(), "computer", &prepared, cx);
         let mut lines = Vec::new();
         let mut images = Vec::new();
         let mut failed = false;

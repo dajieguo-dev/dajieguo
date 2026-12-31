@@ -909,6 +909,13 @@ fn select_tab(model: &Entity<Model>, cmd: &BrowserCommand, cx: &mut App) -> Resu
         let TabKind::Browser(n) = tabs.get(id).ok_or_else(missing_tab)?.kind else { return Err(missing_tab()) };
         (id, n, false)
     };
+    // 复核只读已挂载的目标标签，不改变可见标签或后续动作的默认目标。
+    if cmd.action == "snapshot" && cmd.args["review_only"] == true {
+        if workbench::browser_entity(id, cx).is_none() {
+            return Err(unavailable());
+        }
+        return Ok((id, n, created));
+    }
     let shared = cx.global_mut::<SharedWebContext>();
     shared.owners.insert(id, cmd.session_id.clone());
     if cmd.action != "close_tab" {

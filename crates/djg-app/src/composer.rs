@@ -1252,7 +1252,7 @@ impl Composer {
     }
 
     /// 把没发出去的文字还给输入框：输入框里已经有字，就接在它们前面（先发的在前），不覆盖。
-    fn restore(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn restore(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
         let current = self.input.read(cx).value().to_string();
         let merged = if current.trim().is_empty() { text } else { format!("{text}\n\n{current}") };
         self.input.update(cx, |input, cx| input.set_value(merged, window, cx));

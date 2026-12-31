@@ -5,6 +5,7 @@
 
 mod activity;
 mod assets;
+mod automation;
 mod batch_sessions;
 mod browserview;
 mod capability;

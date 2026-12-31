@@ -35,6 +35,7 @@ pub struct ChatView {
     /// 每个看过的对话各有一份，来回切换时各自的滚动位置都留着。
     scrollers: HashMap<String, Scroll>,
     composer: Entity<Composer>,
+    automation: Entity<crate::automation::AutomationPanel>,
     metrics: Entity<MetricsBar>,
     pending: Entity<PendingPanel>,
     welcome: Entity<Welcome>,
@@ -52,6 +53,7 @@ pub struct ChatView {
 impl ChatView {
     pub fn new(model: Entity<Model>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let composer = cx.new(|cx| Composer::new(model.clone(), window, cx));
+        let automation = cx.new(|cx| crate::automation::AutomationPanel::new(model.clone(), composer.clone(), cx));
         let metrics = cx.new(|cx| MetricsBar::new(model.clone(), cx));
         let pending = cx.new(|cx| PendingPanel::new(model.clone(), cx));
         let welcome = cx.new(|cx| Welcome::new(model.clone(), window, cx));
@@ -108,6 +110,7 @@ impl ChatView {
             model,
             scrollers: HashMap::new(),
             composer,
+            automation,
             metrics,
             pending,
             welcome,
@@ -574,6 +577,7 @@ impl Render for ChatView {
                         .pt_1()
                         .children(status)
                         .child(self.pending.clone())
+                        .when(has_session, |col| col.child(self.automation.clone()))
                         .child(self.composer.clone())
                         .when(!is_work, |col| col.child(self.metrics.clone())),
                 )
