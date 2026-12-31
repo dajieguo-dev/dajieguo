@@ -89,7 +89,8 @@ pub const INIT_SCRIPT: &str = r##"(function() {
   }
   function identity(el) {
     const row = el.closest('tr,li,[role=row],[role=listitem],[data-id]');
-    return JSON.stringify([el.localName,el.id,el.name,el.type,el.href,el.form?.action,
+    return JSON.stringify([el.localName,el.id,el.name,el.type,el.href,el.form?.action,el.form?.method,
+      el.formAction,el.formMethod,el.formTarget,el.matches('button,input[type=submit]') ? el.value : null,
       el.isContentEditable ? '' : label(el), row?.getAttribute('data-id'), clean(row?.innerText,200)]);
   }
   function assertTarget(el, before) {
@@ -220,6 +221,8 @@ pub const INIT_SCRIPT: &str = r##"(function() {
         if (el.localName === 'iframe' || el.matches('input[type=file]')) throw Error('Hand control to the user.');
         if (disabled(el)) throw Error('Element is disabled');
         if (password(el)) checkField(el);
+        const before = identity(el);
+        const plan = key === 'Enter' && el.localName === 'input' && el.form ? submission(el) : null;
         const opts = {key,code:key,bubbles:true,cancelable:true,composed:true};
         const allowed = el.dispatchEvent(new KeyboardEvent('keydown',opts));
         if (allowed && key === 'Tab' && el === focused()) {
@@ -227,8 +230,14 @@ pub const INIT_SCRIPT: &str = r##"(function() {
           if (!order.length) throw Error('No focusable elements');
           order[(order.indexOf(el)+1)%order.length].focus();
         } else if (allowed && key === 'Enter' && el === focused()) {
-          if (el.matches('button,a[href],summary,input[type=submit]')) el.click();
-          else if (el.form && el.localName === 'input') submit(el);
+          if (el.matches('button,a[href],summary,input[type=submit]')) {
+            assertTarget(el,before);
+            el.click();
+          } else if (plan) {
+            assertTarget(el,before);
+            checkField(el);
+            submit(el,plan);
+          }
         }
         el.dispatchEvent(new KeyboardEvent('keyup',opts));
         return {ok:true,dispatched:key,synthetic:true,verify_result:true,defaultPrevented:!allowed,focused:label(focused())};
@@ -244,7 +253,7 @@ pub const INIT_SCRIPT: &str = r##"(function() {
         }
         return {ok:true,synthetic:true,verify_result:true};
       }
-      const before = identity(el), originalForm = el.form, originalAction = el.form?.action;
+      const before = identity(el), plan = a.submit ? submission(el) : null;
       if (a.action === 'click') {
         el.focus?.({preventScroll:true});
         assertTarget(el,before);
@@ -254,9 +263,10 @@ pub const INIT_SCRIPT: &str = r##"(function() {
       checkField(el);
       if (a.action === 'select') {
         if (el.localName !== 'select') throw Error('Expected a select element');
-        const opt = Array.from(el.options).find(o=>o.value===a.value && !o.matches(':disabled'));
-        if (!opt) throw Error('No enabled option with that value');
-        el.selectedIndex = opt.index;
+        if (el.multiple) throw Error('Multiple selection would overwrite other choices. Hand control to the user.');
+        const options = Array.from(el.options).filter(o=>o.value===a.value && !o.matches(':disabled'));
+        if (options.length !== 1) throw Error('Expected one enabled option with that value.');
+        el.selectedIndex = options[0].index;
       } else if (a.action === 'type') {
         if (!el.isContentEditable && !el.matches('input,textarea') || el.matches('input[type=file],input[type=checkbox],input[type=radio],input[type=hidden],input[type=submit],input[type=button]')) throw Error('Expected an editable field');
         el.focus();
@@ -283,17 +293,30 @@ pub const INIT_SCRIPT: &str = r##"(function() {
         throw Error('Page changed the field value. Check snapshot.');
       if (a.submit) {
         checkField(el);
-        if (el.form !== originalForm || el.form?.action !== originalAction) throw Error('Form changed. Verify before submitting.');
-        submit(el);
+        submit(el,plan);
       }
       return {ok:true,updated:el.localName,submit_requested:!!a.submit,verify_result:true};
     } catch (e) { return {ok:false,error:String(e)}; }
   };
-  function submit(el) {
+  function submission(el) {
     const form = el.form || el.closest('form');
+    if (!form) return {form};
+    const buttons = Array.from(form.elements).filter(e => e.type === 'submit');
+    for (const e of form.getRootNode().querySelectorAll('input[type=image]')) {
+      if (e.form === form && !buttons.includes(e)) buttons.push(e);
+    }
+    const button = buttons[0];
+    return {form,button,count:buttons.length,
+      signature:JSON.stringify([form.action,form.method,form.target,form.noValidate,button && identity(button)])};
+  }
+  function submit(el,plan) {
+    const {form,button,count,signature} = submission(el);
+    if (form !== plan.form || button !== plan.button || signature !== plan.signature || count !== plan.count)
+      throw Error('Form changed after input. Inspect before submitting.');
     if (form) {
+      if (count > 1 || (button && (!visible(button) || disabled(button))))
+        throw Error('No unique available submit button. Inspect the form and choose explicitly.');
       if (!form.noValidate && !form.checkValidity()) throw Error('Form validation failed');
-      const button = Array.from(form.elements).find(e => e.type === 'submit' && !disabled(e));
       form.requestSubmit(button);
     } else {
       for (const name of ['keydown','keyup']) el.dispatchEvent(new KeyboardEvent(name,{key:'Enter',code:'Enter',bubbles:true,cancelable:true}));
