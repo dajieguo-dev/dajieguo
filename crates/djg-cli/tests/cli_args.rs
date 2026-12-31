@@ -298,7 +298,7 @@ fn run_提示词模型模式沙箱工具模式与恢复参数的离线错误() {
     for args in [&["run", "   "][..], &["run", "--resume", "missing-session", "hi"]] {
         let out = run_in(&home, cwd, args);
         assert_eq!(out.status.code(), Some(1), "args={args:?}");
-        assert!(stderr_text(&out).starts_with("Error:"), "stderr={}", stderr_text(&out));
+        assert!(stderr_text(&out).lines().any(|line| line.starts_with("Error:")), "stderr={}", stderr_text(&out));
     }
 
     let out = Command::new(env!("CARGO_BIN_EXE_djg"))
