@@ -30,8 +30,10 @@ impl Default for Defaults {
             model: None,
             reasoning_effort: ReasoningEffort::High,
             permission_mode: PermissionMode::Ask,
-            // macOS 默认启用 Seatbelt 沙箱；Linux 依赖宿主机 Bubblewrap（bwrap），Windows 暂无命令沙箱，非 macOS 默认保持无沙箱配逐步确认
-            sandbox_mode: if cfg!(target_os = "macos") {
+            // 有可用命令沙箱的平台默认启用：macOS 用 Seatbelt，Linux 在宿主机装有可用
+            // Bubblewrap（bwrap）时同样默认 workspace-write；都没有时（如 Windows，
+            // 或未装 bwrap 的 Linux）保持无沙箱配逐步确认。
+            sandbox_mode: if cfg!(target_os = "macos") || crate::sandbox::bwrap_available() {
                 SandboxMode::WorkspaceWrite
             } else {
                 SandboxMode::DangerFullAccess
@@ -630,5 +632,21 @@ impl Default for SkillsSettings {
             disabled: Vec::new(),
             defer_threshold: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 默认沙箱跟随平台可用能力：有沙箱就默认启用，没有才无沙箱。
+    #[test]
+    fn default_sandbox_follows_platform_capability() {
+        let expected = if cfg!(target_os = "macos") || crate::sandbox::bwrap_available() {
+            SandboxMode::WorkspaceWrite
+        } else {
+            SandboxMode::DangerFullAccess
+        };
+        assert_eq!(Defaults::default().sandbox_mode, expected);
     }
 }

@@ -58,7 +58,7 @@ pub struct BubblewrapSandbox {
 #[allow(dead_code)]
 impl BubblewrapSandbox {
     pub fn detect(app_home: PathBuf) -> Self {
-        let available = cfg!(target_os = "linux") && probe_bwrap();
+        let available = bwrap_available();
         if cfg!(target_os = "linux") && !available {
             log::warn!("Bubblewrap (bwrap) 沙箱不可用：bash 命令将不被隔离，权限判断会更严格");
         }
@@ -76,6 +76,13 @@ fn probe_bwrap() -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+/// Bubblewrap 在本进程内是否可用（仅 Linux 有意义）。结果缓存：宿主机在一次运行中途
+/// 装上或卸下 `bwrap` 不改变当前进程的沙箱装配，默认配置与沙箱探测共用同一结论。
+pub(crate) fn bwrap_available() -> bool {
+    static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHE.get_or_init(|| cfg!(target_os = "linux") && probe_bwrap())
 }
 
 #[allow(dead_code)]
