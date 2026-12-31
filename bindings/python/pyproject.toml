@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dajieguo-sdk"
+version = "0.1.0"
+description = "Python client for the Dajieguo local stdio protocol"
+requires-python = ">=3.10"
+license = "MIT"
+
+[tool.setuptools.package-data]
+dajieguo_sdk = ["py.typed"]

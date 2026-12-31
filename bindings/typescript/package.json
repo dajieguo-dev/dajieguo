@@ -1,0 +1,11 @@
+{
+  "name": "@dajieguo/sdk",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "description": "Node.js client for the Dajieguo local stdio protocol",
+  "files": ["index.js", "index.d.ts"],
+  "engines": { "node": ">=22" },
+  "exports": { ".": { "types": "./index.d.ts", "default": "./index.js" } },
+  "scripts": { "test": "node --test" }
+}

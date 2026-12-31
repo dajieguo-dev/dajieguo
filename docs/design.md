@@ -115,6 +115,7 @@
 - **Profile**　`djg run --profile reviewer --preview-profile` 预览本次配置和工具规则。支持内置名称和 JSON 文件。省略 `allow_tools` 表示不额外收窄，显式空数组禁用全部工具。工具许可取交集，拒绝与确认取并集。步数和并发上限与宿主设置取最小值，子任务继续受限。`default` 使用默认循环，`reviewer` 使用只读审查驱动，限制为 read、ls、grep。`plan-execute-verify` 是确认规则预设，独立结果验证仍在规划中。
 - **stdio**　`djg serve --stdio` 只接收按行分隔的 JSON-RPC 2.0 请求，单行上限 1 MiB，输入队列 8 帧。合法握手后才组装[无界面宿主](../crates/djg-plugins/src/boot.rs)。会话仅在本进程内存中，工作区必须在启动目录内。复用本地模型配置、项目模型偏好、权限与请求账本。启动运行会向所选模型发送消息，可能产生费用。未注册工具、MCP、工作区提示或桌面服务。
 - **客户端调用**　按[公开类型](../crates/djg-protocol/src/client.rs)发送 `initialize`，以返回的能力为准。`session/create`、`session/list`、`session/resume` 操作当前连接的会话。`run/start` 忙时拒绝排队，成功时返回可直接用于 `run/cancel` 的 `target`，修订号为十进制字符串。保持连接接收 `run/finished` 终态通知，按运行编号关联。关闭输入或发送 `shutdown` 时停止本进程工作。参阅[子进程回归](../crates/djg-cli/tests/stdio.rs)。审批、历史重连和增量订阅尚未开放。
+- **多语言客户端**　Python、TypeScript／JavaScript 和 Go 使用同一套 stdio 客户端协议，按握手能力调用。客户端通过会话和运行编号匹配终态，保留十进制字符串修订号，并在本地等待超时后保留显式取消的入口。用法和测试见[客户端目录](../bindings/README.md)。
 - **运行监控**　采集有运行身份的结构化事件，每个追踪器最多保留 512 条活动。固定历史时只读取本轮事件区间，旧日志使用已提交的起止边界。缺失的瞬态数据不能重建。最近进展取事件时间，摘要从正在展示的快照脱敏生成。历史与冻结视图不能控制运行。
 
 <a id="unattended-verification"></a>
