@@ -2016,7 +2016,7 @@ dependencies = [
 
 [[package]]
 name = "djg-app"
-version = "0.25.3"
+version = "0.25.4"
 dependencies = [
  "alacritty_terminal",
  "async-channel",
@@ -2058,7 +2058,7 @@ dependencies = [
 
 [[package]]
 name = "djg-cli"
-version = "0.25.3"
+version = "0.25.4"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2075,7 +2075,7 @@ dependencies = [
 
 [[package]]
 name = "djg-computer"
-version = "0.25.3"
+version = "0.25.4"
 dependencies = [
  "base64 0.23.1",
  "djg-l10n",
@@ -2087,7 +2087,7 @@ dependencies = [
 
 [[package]]
 name = "djg-computer-helper"
-version = "0.25.3"
+version = "0.25.4"
 dependencies = [
  "base64 0.23.1",
  "block2 0.6.2",
@@ -2109,7 +2109,7 @@ dependencies = [
 
 [[package]]
 name = "djg-core"
-version = "0.25.3"
+version = "0.25.4"
 dependencies = [
  "async-channel",
  "async-trait",
@@ -2134,7 +2134,7 @@ dependencies = [
 
 [[package]]
 name = "djg-l10n"
-version = "0.25.3"
+version = "0.25.4"
 dependencies = [
  "serde_json",
  "sys-locale",
@@ -2142,7 +2142,7 @@ dependencies = [
 
 [[package]]
 name = "djg-plugins"
-version = "0.25.3"
+version = "0.25.4"
 dependencies = [
  "argon2",
  "async-stream",
@@ -2185,7 +2185,7 @@ dependencies = [
 
 [[package]]
 name = "djg-protocol"
-version = "0.25.3"
+version = "0.25.4"
 dependencies = [
  "async-trait",
  "serde",
@@ -2194,7 +2194,7 @@ dependencies = [
 
 [[package]]
 name = "djg-sdk"
-version = "0.25.3"
+version = "0.25.4"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -2210,7 +2210,7 @@ dependencies = [
 
 [[package]]
 name = "djg-strategy-bench"
-version = "0.25.3"
+version = "0.25.4"
 dependencies = [
  "async-trait",
  "djg-core",
