@@ -65,6 +65,8 @@
 
 **进入下一阶段的条件**：决策记录合并、默认沙箱策略与文案全部对齐「能测到的事实」。
 
+**预研结论（2026-12-31，探针见 `crates/djg-plugins/src/sandbox/windows_spike.rs`）**：现有 `Sandbox::wrap` 只能改写 argv，Windows 的两种机制都必须在进程创建时注入身份，argv 模型表达不了——接入需要扩展沙箱 trait（受限启动入口）并让 `bash` 工具在 Windows 走专用启动路径。AppContainer 路线：配置文件 API 探针已通过 `cargo xwin check` 类型检查，真实运行时由 Windows CI 上的探针测试验证；但容器文件访问靠 ACL 授予，`cargo`/`git` 工具链、长路径与子进程链预计摩擦很大，只适合作为只读模式的候选。推荐路线是受限令牌（去权限、禁用组 SID、低完整性）加敏感目录 ACL 保护的组合，与正常启动路径共存，但仍需完整的进程树/管道/作业对象实测。因此本轮决策为**不接入**：`detect_sandbox` 维持现状，Windows 维持「逐步确认 + 无沙箱默认、定时任务禁 `bash`」的已知限制；专项实现排在阶段 1 评测基线之后，验收标准定为 Windows CI 上 `workspace-write`/`read-only`/断网三组用例全绿。
+
 ## 阶段 3 · 对外面收敛为一个稳定 v1
 
 吸收 T11–T13、T15、H01–H09/H11。目标是把「哪套接口算数」一次定死。
