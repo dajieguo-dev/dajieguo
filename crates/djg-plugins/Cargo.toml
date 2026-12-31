@@ -57,5 +57,9 @@ office_oxide = "0.1.17"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# 仅 Windows：命令沙箱预研探针（AppContainer 配置 API），未接入执行路径。
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Isolation"] }
+
 [dev-dependencies]
 djg-sdk.workspace = true

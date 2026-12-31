@@ -8,6 +8,10 @@
 
 use std::path::{Path, PathBuf};
 
+// Windows 沙箱预研探针：只验证 AppContainer API 可用性，尚未接入执行路径（见文件内说明）。
+#[cfg(windows)]
+pub(crate) mod windows_spike;
+
 use djg_core::SandboxMode;
 use djg_core::sandbox::{CommandSpec, Sandbox, SandboxPolicy};
 
