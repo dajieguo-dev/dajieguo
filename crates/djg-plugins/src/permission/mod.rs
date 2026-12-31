@@ -727,7 +727,7 @@ impl PermissionHook {
             ApprovalDecision::Deny { feedback: Some(::djg_l10n::t!("定时任务不能申请额外权限。").into()) }
         } else if cx.unattended() {
             let cancel = cx.cancel.child_token();
-            let request = approval.request_approval(req, &cancel, still_needed);
+            let request = approval.request_approval_for_run(req, &cancel, still_needed, cx.root_run_id);
             tokio::pin!(request);
             tokio::select! {
                 decision = &mut request => decision,
@@ -738,7 +738,7 @@ impl PermissionHook {
                 }
             }
         } else {
-            approval.request_approval(req, &cx.cancel, still_needed).await
+            approval.request_approval_for_run(req, &cx.cancel, still_needed, cx.root_run_id).await
         };
         Some(match decision {
             ApprovalDecision::Recheck => return None,

@@ -28,6 +28,10 @@ use crate::tool::{FileObserver, ToolContext, ToolImage, ToolImageData, ToolKind,
 mod dispatch;
 mod driver;
 mod history;
+mod tracked;
+
+use tracked::{FinishNotice, StartNotice};
+pub use tracked::{TrackedRun, VerificationGuard, VerificationOffer};
 
 /// 发给 Agent 的输入。
 #[derive(Clone, Debug)]
@@ -188,6 +192,7 @@ struct ActiveSleep {
 
 struct TurnStart {
     workflow: Option<Box<dyn crate::plugin::WorkflowTurn>>,
+    finish_notice: Option<FinishNotice>,
     compact: Option<(String, bool)>,
     sleep: Option<ActiveSleep>,
     model: Option<ModelRef>,
@@ -198,7 +203,7 @@ struct TurnStart {
 struct Control {
     inbox: VecDeque<Entry>,
     // 仅在本进程有效，按消息编号关联，排队重排不改变接收方。
-    starts: HashMap<u64, oneshot::Sender<RunTarget>>,
+    starts: HashMap<u64, StartNotice>,
     writer: Option<crate::store::WriterGuard>,
     paused: bool,
     run_id: Option<uuid::Uuid>,
@@ -571,7 +576,8 @@ impl Agent {
             && let Some(entry) = c.inbox.pop_front()
         {
             c.paused &= !c.inbox.is_empty();
-            self.launch(&mut c, writer, entry.msg, entry.model, Some(entry.id));
+            let started = c.starts.remove(&entry.id);
+            self.launch(&mut c, writer, entry.msg, entry.model, Some(entry.id), started);
         }
         Ok(false)
     }
@@ -609,7 +615,16 @@ impl Agent {
     pub fn submit_user(&self, parts: Vec<Part>) -> crate::Result<oneshot::Receiver<RunTarget>> {
         let (tx, rx) = oneshot::channel();
         let model = self.resolve_model(&self.0.session.meta());
-        self.deliver_tracked(Inbound::User(parts), model, false, Some(tx))?;
+        self.deliver_tracked(Inbound::User(parts), model, false, Some(StartNotice::Target(tx)))?;
+        Ok(rx)
+    }
+
+    /// 在运行开始时建立本轮订阅，并在执行结束后通知调用方取证。
+    #[doc(hidden)]
+    pub fn submit_tracked_user(&self, parts: Vec<Part>, verify: bool) -> crate::Result<oneshot::Receiver<TrackedRun>> {
+        let (started, rx) = oneshot::channel();
+        let model = self.resolve_model(&self.0.session.meta());
+        self.deliver_tracked(Inbound::User(parts), model, false, Some(StartNotice::Tracked { started, verify }))?;
         Ok(rx)
     }
 
@@ -621,7 +636,7 @@ impl Agent {
             return Ok(None);
         }
         let writer = self.0.session.claim_writer()?;
-        self.launch(&mut c, writer, Inbound::User(parts), model, None);
+        self.launch(&mut c, writer, Inbound::User(parts), model, None, None);
         Ok(Some(self.started_target(&c)))
     }
 
@@ -638,15 +653,12 @@ impl Agent {
         msg: Inbound,
         model: Option<ModelRef>,
         interrupt: bool,
-        started: Option<oneshot::Sender<RunTarget>>,
+        started: Option<StartNotice>,
     ) -> crate::Result<bool> {
         let mut c = self.0.control.lock();
         let writer = self.0.session.claim_writer()?;
         if c.writer.is_none() {
-            self.launch(&mut c, writer, msg, model, None);
-            if let Some(tx) = started {
-                let _ = tx.send(self.started_target(&c));
-            }
+            self.launch(&mut c, writer, msg, model, None, started);
             return Ok(false);
         }
         let user = matches!(msg, Inbound::User(_) | Inbound::Sleep(_));
@@ -675,16 +687,24 @@ impl Agent {
         msg: Inbound,
         model: Option<ModelRef>,
         id: Option<u64>,
+        started: Option<StartNotice>,
     ) {
         c.writer = Some(writer);
         let initial = if matches!(msg, Inbound::Sleep(_)) { AgentStatus::Sleeping } else { AgentStatus::Thinking };
         self.set_status(initial);
-        let first = self.begin(c, msg, model, id);
+        let first = self.begin(c, msg, model, id, started);
         let this = self.clone();
         self.0.harness.runtime().spawn(async move { this.drive(first).await });
     }
 
-    fn begin(&self, control: &mut Control, msg: Inbound, model: Option<ModelRef>, id: Option<u64>) -> TurnStart {
+    fn begin(
+        &self,
+        control: &mut Control,
+        msg: Inbound,
+        model: Option<ModelRef>,
+        id: Option<u64>,
+        started: Option<StartNotice>,
+    ) -> TurnStart {
         let compact = match &msg {
             Inbound::Compact { focus, local } => Some((focus.clone(), *local)),
             _ => None,
@@ -694,6 +714,22 @@ impl Agent {
             Some(meta.schedule_run_id.filter(|_| meta.latest_run.is_none()).unwrap_or_else(uuid::Uuid::now_v7));
         self.set_run_control(RunControl::Running);
         self.bump_revision();
+        let finish_notice = match started {
+            Some(StartNotice::Target(tx)) => {
+                let _ = tx.send(self.started_target(control));
+                None
+            }
+            Some(StartNotice::Tracked { started, verify }) if !started.is_closed() => {
+                let target = self.started_target(control);
+                let events = self.0.harness.bus().subscribe_run(&target);
+                let (finished, rx) = oneshot::channel();
+                started
+                    .send(TrackedRun { target, events, finished: rx })
+                    .ok()
+                    .map(|()| FinishNotice { finished, workspace: verify.then(|| meta.workspace.clone()) })
+            }
+            _ => None,
+        };
         let sleep = match msg {
             Inbound::Sleep(sleep) => {
                 let now = chrono::Utc::now();
@@ -716,11 +752,6 @@ impl Agent {
                 None
             }
         };
-        if let Some(id) = id
-            && let Some(tx) = control.starts.remove(&id)
-        {
-            let _ = tx.send(self.started_target(control));
-        }
         let cancel = self.new_turn_token();
         let skip = self.new_sleep_skip_token();
         let workflow = if sleep.is_none() && compact.is_none() {
@@ -728,7 +759,7 @@ impl Agent {
         } else {
             None
         };
-        TurnStart { compact, sleep, model, cancel, skip, workflow }
+        TurnStart { compact, sleep, model, cancel, skip, workflow, finish_notice }
     }
 
     /// 运行控制版本加一：新运行、控制状态变化、队列暂停切换、权限变化时调用。
@@ -963,7 +994,7 @@ impl Agent {
 
         let mut guard = DriveGuard { agent: self.clone(), active: true };
         let mut next = Some(first);
-        while let Some(TurnStart { compact, sleep, model, cancel, skip, workflow }) = next {
+        while let Some(TurnStart { compact, sleep, model, cancel, skip, workflow, finish_notice }) = next {
             if let Some(active) = sleep {
                 // `/sleep` 倒计时不受单轮超时限制，且按真实系统时钟校验（支持机器休眠唤醒后准时继续）。
                 self.run_sleep(active, cancel, skip).await;
@@ -984,6 +1015,14 @@ impl Agent {
                     }
                 }
             }
+            if let Some(mut notice) = finish_notice {
+                // 本轮已经结束。持有会话写权到取证完成，但不占控制锁。
+                self.0.control.lock().run_id = None;
+                if self.0.session.save_error().is_some() {
+                    notice.workspace = None;
+                }
+                notice.complete().await;
+            }
             next = {
                 let mut c = self.0.control.lock();
                 if self.0.session.save_error().is_some() && !c.inbox.is_empty() {
@@ -997,7 +1036,8 @@ impl Agent {
                             AgentStatus::Thinking
                         };
                         self.set_status(status);
-                        Some(self.begin(&mut c, entry.msg, entry.model, Some(entry.id)))
+                        let started = c.starts.remove(&entry.id);
+                        Some(self.begin(&mut c, entry.msg, entry.model, Some(entry.id), started))
                     }
                     None => {
                         self.abort_background_compaction();

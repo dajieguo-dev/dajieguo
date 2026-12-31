@@ -8,7 +8,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Client, Error, EventKind, FinishReason, HarnessEvent, LiveEvent, Part, Result, RunOutcome};
+use crate::{Client, Error, EventKind, FinishReason, HarnessEvent, LiveEvent, Part, Result, RunAction, RunOutcome};
 
 /// 独立验证状态：与运行状态（`RunStatus`）分开记录。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,10 +78,11 @@ impl Client {
     /// 无人值守执行一轮任务（不附带验证器，验证结论记为 `unverified`）。
     /// 一旦检测到属于该根会话（含子任务）的审批或提问请求，立即取消运行并返回错误。
     pub async fn run_unattended(&self, session_id: &str, text: impl Into<String>) -> Result<UnattendedReport> {
-        self.run_unattended_and_verify(session_id, text, |_| VerificationReport::unverified()).await
+        self.run_unattended_inner::<fn(&Path) -> VerificationReport>(session_id, text.into(), None).await
     }
 
-    /// 无人值守执行一轮任务，并在空闲后由宿主独立调用 `verify` 检查工作区结果。
+    /// 在同一会话的下一轮开始前调用宿主验证器。错过取证时机时返回 `NeedsReview`。
+    /// 回调应短时完成并且只读取工作区。宿主需隔离其他会话和外部进程的写入。
     pub async fn run_unattended_and_verify<F>(
         &self,
         session_id: &str,
@@ -91,12 +92,23 @@ impl Client {
     where
         F: FnOnce(&Path) -> VerificationReport,
     {
+        self.run_unattended_inner(session_id, text.into(), Some(verify)).await
+    }
+
+    async fn run_unattended_inner<F>(
+        &self,
+        session_id: &str,
+        text: String,
+        verify: Option<F>,
+    ) -> Result<UnattendedReport>
+    where
+        F: FnOnce(&Path) -> VerificationReport,
+    {
         let session = self.harness.session(session_id)?;
-        let rx = self.harness.subscribe();
-        let target = self
+        let djg_core::agent::TrackedRun { target, events, mut finished } = self
             .harness
             .agent(&session)
-            .submit_user(vec![Part::Text { text: text.into() }])?
+            .submit_tracked_user(vec![Part::Text { text }], verify.is_some())?
             .await
             .map_err(|_| Error::msg("queued message cancelled before start"))?;
 
@@ -109,30 +121,32 @@ impl Client {
         let mut tool_calls = 0usize;
         let mut write_calls = 0usize;
         let mut total_usage = djg_core::Usage::default();
-        let mut outcome: Option<RunOutcome> = None;
         let mut interaction_error: Option<String> = None;
 
-        while let Ok(event) = rx.recv().await {
+        let outcome = loop {
+            let event = tokio::select! {
+                biased;
+                event = events.recv() => event.map_err(|_| Error::msg("run subscription closed"))?,
+                _ = &mut finished => return Err(Error::msg("run ended without a terminal event")),
+            };
             match event {
                 HarnessEvent::Live { event: LiveEvent::ApprovalRequested(req), .. }
-                    if req.root_session_id == session_id =>
+                    if interaction_error.is_none() && req.root_session_id == session_id =>
                 {
                     approval_events += 1;
-                    self.cancel_run(session_id, target.run_id);
+                    self.control(&target, RunAction::Stop);
                     interaction_error = Some(format!(
                         "unexpected approval request in unattended run: tool={} summary={}",
                         req.tool, req.summary
                     ));
-                    break;
                 }
                 HarnessEvent::Live { event: LiveEvent::QuestionRequested(req), .. }
-                    if req.root_session_id == session_id =>
+                    if interaction_error.is_none() && req.root_session_id == session_id =>
                 {
                     question_events += 1;
-                    self.cancel_run(session_id, target.run_id);
+                    self.control(&target, RunAction::Stop);
                     interaction_error =
                         Some(format!("unexpected question request in unattended run: call_id={}", req.call_id));
-                    break;
                 }
                 HarnessEvent::Session { session_id: sid, event }
                     if sid == session_id && event.run_id == Some(target.run_id) =>
@@ -163,32 +177,36 @@ impl Client {
                             }
                         }
                         EventKind::TurnFinished { status, message, failure } => {
-                            outcome = Some(RunOutcome {
+                            break RunOutcome {
                                 session_id: sid,
                                 run_id: event.run_id,
                                 status: *status,
                                 message: message.clone(),
                                 failure: *failure,
                                 loop_aborted,
-                            });
-                            break;
+                            };
                         }
                         _ => {}
                     }
                 }
                 _ => {}
             }
-        }
+        };
 
-        drop(rx);
-        self.harness.agent(&session).wait_idle().await;
+        drop(events);
+        let offer = finished.await.map_err(|_| Error::msg("run exited before verification handoff"))?;
 
         if let Some(msg) = interaction_error {
             return Err(Error::msg(msg));
         }
 
-        let outcome = outcome.ok_or_else(|| Error::msg("event bus closed before unattended run finished"))?;
-        let verification = verify(&session.workspace());
+        let verification = match verify {
+            None => VerificationReport::unverified(),
+            Some(verify) => match offer.and_then(djg_core::agent::VerificationOffer::claim) {
+                Some(guard) => verify(guard.workspace()),
+                None => VerificationReport::needs_review("run evidence is unavailable", Vec::new()),
+            },
+        };
         Ok(UnattendedReport {
             outcome,
             verification,

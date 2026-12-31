@@ -123,7 +123,7 @@ impl Tool for RealQuestionTool {
         let root = cx.session.id.clone();
         cx.harness
             .interactions()
-            .ask(
+            .ask_if_for_run(
                 QuestionRequest {
                     id: format!("question-{}", cx.call_id),
                     session_id: root.clone(),
@@ -133,6 +133,8 @@ impl Tool for RealQuestionTool {
                     preview: Some("preview".into()),
                 },
                 &cx.cancel,
+                || true,
+                cx.root_run_id,
             )
             .await;
         ToolOutput::ok("question resolved")
@@ -453,4 +455,285 @@ async fn 不存在的会话直接报错且不残留订阅() {
     assert_eq!(client.subscriber_count(), 0);
     assert!(client.run_unattended_and_verify("missing-session", "x", |_| panic!("不应调用验证器")).await.is_err());
     assert_eq!(client.subscriber_count(), 0);
+}
+
+struct QueuedShippingTool {
+    workspace: std::path::PathBuf,
+    first: djg_sdk::shipping::WaitGate,
+    second: djg_sdk::shipping::WaitGate,
+    calls: AtomicUsize,
+    reverse: bool,
+}
+
+#[async_trait::async_trait]
+impl Tool for QueuedShippingTool {
+    fn name(&self) -> &str {
+        "shipping_fixture"
+    }
+
+    fn description(&self) -> String {
+        "edits the test fixture".into()
+    }
+
+    fn parameters(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    fn kind(&self) -> ToolKind {
+        ToolKind::Edit
+    }
+
+    async fn execute(&self, _: Value, cx: ToolContext) -> ToolOutput {
+        use djg_sdk::shipping::{BROKEN_SHIPPING, FIXED_SHIPPING, SHIPPING_FILE};
+
+        if cx.workspace != self.workspace {
+            return ToolOutput::ok("other workspace");
+        }
+
+        let content = match (self.calls.fetch_add(1, Ordering::SeqCst), self.reverse) {
+            (0, reverse) => {
+                self.first.enter_and_wait().await;
+                if !reverse {
+                    return ToolOutput::ok("first run made no edits");
+                }
+                FIXED_SHIPPING
+            }
+            (1, reverse) => {
+                self.second.enter_and_wait().await;
+                if reverse { BROKEN_SHIPPING } else { FIXED_SHIPPING }
+            }
+            _ => return ToolOutput::err("unexpected tool call"),
+        };
+        std::fs::write(cx.workspace.join(SHIPPING_FILE), content).unwrap();
+        ToolOutput::ok("edited").display(djg_sdk::ToolDisplay::Diff {
+            path: SHIPPING_FILE.into(),
+            diff: String::new(),
+            added: 1,
+            removed: 1,
+            checkpoint: None,
+            unprotected: None,
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn 每轮验证读到本轮文件_下一轮在取证后启动_其他会话不阻塞() {
+    use djg_sdk::shipping::{WaitGate, verify_shipping_workspace};
+    use djg_sdk::{ControlResult, Part, VerificationStatus};
+
+    for reverse in [false, true] {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let first = WaitGate::new();
+            let second = WaitGate::new();
+            let project = ShippingProject::new().unwrap();
+            let tool = Arc::new(QueuedShippingTool {
+                workspace: project.workspace().canonicalize().unwrap(),
+                first: first.clone(),
+                second: second.clone(),
+                calls: AtomicUsize::new(0),
+                reverse,
+            });
+            let client = client_for(
+                ScriptedModel::new(ScriptBehavior::ParallelTools {
+                    tool: "shipping_fixture".into(),
+                    count: 1,
+                    args: json!({}),
+                }),
+                vec![tool.clone()],
+            );
+            let session = client.new_session(project.workspace().canonicalize().unwrap()).unwrap();
+            let agent = client.harness().agent(&session);
+            let (entered, verify_entered) = tokio::sync::oneshot::channel();
+            let (release_verification, release) = std::sync::mpsc::channel();
+            let first_client = client.clone();
+            let id = session.id.clone();
+            let a = tokio::spawn(async move {
+                first_client
+                    .run_unattended_and_verify(&id, "A", move |path| {
+                        entered.send(()).unwrap();
+                        release.recv_timeout(Duration::from_secs(5)).unwrap();
+                        verify_shipping_workspace(path, None)
+                    })
+                    .await
+                    .unwrap()
+            });
+            first.wait_entered().await;
+            let a_id = client.run_snapshot(&session.id).unwrap().run_id;
+            let b = client.run_unattended_and_verify(&session.id, "B", |path| verify_shipping_workspace(path, None));
+            tokio::pin!(b);
+            assert!(futures::poll!(&mut b).is_pending());
+            assert_eq!(agent.queued_messages().len(), 1);
+            first.release();
+            verify_entered.await.unwrap();
+            assert_eq!(tool.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(client.cancel_run(&session.id, a_id), ControlResult::AlreadyDone);
+            assert!(agent.try_start_user(vec![Part::text("C")]).unwrap().is_none());
+
+            // 另一会话在自己的工作区独立完成。
+            let other_project = ShippingProject::new().unwrap();
+            let other = client.new_session(other_project.workspace().into()).unwrap();
+            assert_eq!(client.run_text(&other.id, "other").await.unwrap().status, RunStatus::Done);
+            release_verification.send(()).unwrap();
+
+            tokio::select! {
+                _ = second.wait_entered() => {}
+                _ = &mut b => panic!("B finished before its tool was released"),
+            }
+            let a = a.await.unwrap();
+            assert_eq!(a.outcome.run_id, Some(a_id));
+            assert_eq!(a.write_calls, usize::from(reverse));
+            assert_eq!(
+                a.verification.status,
+                if reverse { VerificationStatus::Passed } else { VerificationStatus::Failed }
+            );
+
+            second.release();
+            let b = b.await.unwrap();
+            assert_ne!(b.outcome.run_id, a.outcome.run_id);
+            assert_eq!(b.write_calls, 1);
+            assert_eq!(
+                b.verification.status,
+                if reverse { VerificationStatus::Failed } else { VerificationStatus::Passed }
+            );
+            agent.wait_idle().await;
+            assert!(agent.queued_messages().is_empty());
+            assert!(client.harness().pending_interactions(&session.id).is_empty());
+            assert_eq!(client.subscriber_count(), 0);
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn 验证器异常释放取证守卫及订阅() {
+    let client = client_for(ScriptedModel::new(ScriptBehavior::FalseClaimNoEdit), vec![]);
+    let project = ShippingProject::new().unwrap();
+    let id = client.new_session(project.workspace().into()).unwrap().id.clone();
+    let clone = client.clone();
+    let session_id = id.clone();
+    let run = tokio::spawn(async move {
+        clone.run_unattended_and_verify(&session_id, "first", |_| panic!("test verifier panic")).await
+    });
+    assert!(run.await.unwrap_err().is_panic());
+    let other =
+        tokio::time::timeout(Duration::from_secs(5), client.run_unattended(&id, "next")).await.unwrap().unwrap();
+    assert_eq!(other.outcome.status, RunStatus::Done);
+    assert_eq!(client.subscriber_count(), 0);
+}
+
+struct PreviousApprovalTool {
+    calls: AtomicUsize,
+    previous: std::sync::Mutex<Option<uuid::Uuid>>,
+    first: djg_sdk::shipping::WaitGate,
+}
+
+#[async_trait::async_trait]
+impl Tool for PreviousApprovalTool {
+    fn name(&self) -> &str {
+        "edit"
+    }
+
+    fn description(&self) -> String {
+        "test approval routing".into()
+    }
+
+    fn parameters(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    fn kind(&self) -> ToolKind {
+        ToolKind::Edit
+    }
+
+    async fn execute(&self, _: Value, cx: ToolContext) -> ToolOutput {
+        use djg_core::interaction::ApprovalDecision;
+
+        let root = &cx.session.id;
+        let interactions = cx.harness.interactions();
+        match self.calls.fetch_add(1, Ordering::SeqCst) {
+            0 => {
+                *self.previous.lock().unwrap() = cx.root_run_id;
+                self.first.enter_and_wait().await;
+                let req = approval_request(root, root, "previous");
+                interactions.request_approval_for_run(req, &cx.cancel, || true, cx.root_run_id).await;
+            }
+            1 => {
+                // 迟到的子任务审批仍带着旧根运行号。
+                let previous = *self.previous.lock().unwrap();
+                let req = approval_request("old-child", root, "late");
+                let id = req.id.clone();
+                let approval = interactions.request_approval_for_run(req, &cx.cancel, || true, previous);
+                tokio::pin!(approval);
+                assert!(futures::poll!(&mut approval).is_pending());
+                assert!(interactions.resolve_approval(&id, ApprovalDecision::Deny { feedback: None }));
+                approval.await;
+            }
+            _ => {
+                let req = approval_request("current-child", root, "current");
+                interactions.request_approval_for_run(req, &cx.cancel, || true, cx.root_run_id).await;
+            }
+        }
+        ToolOutput::ok("approval finished")
+    }
+}
+
+#[tokio::test]
+async fn 排队期间与迟到的审批不会误停下一轮_本轮审批立即结束() {
+    use djg_core::interaction::ApprovalDecision;
+    use djg_sdk::Part;
+    use djg_sdk::shipping::WaitGate;
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let gate = WaitGate::new();
+        let client = client_for(
+            ScriptedModel::new(ScriptBehavior::ParallelTools { tool: "edit".into(), count: 1, args: json!({}) }),
+            vec![Arc::new(PreviousApprovalTool {
+                calls: AtomicUsize::new(0),
+                previous: Default::default(),
+                first: gate.clone(),
+            })],
+        );
+        let proj = ShippingProject::new().unwrap();
+        let session = client.new_session(proj.workspace().into()).unwrap();
+        let agent = client.harness().agent(&session);
+        let rx = client.subscribe();
+        agent.try_start_user(vec![Part::text("interactive")]).unwrap().unwrap();
+        gate.wait_entered().await;
+
+        let second = client.run_unattended(&session.id, "queued");
+        tokio::pin!(second);
+        assert!(futures::poll!(&mut second).is_pending());
+        assert_eq!(agent.queued_messages().len(), 1);
+        gate.release();
+        let answer_previous = async {
+            while let Ok(event) = rx.recv().await {
+                if let HarnessEvent::Live { event: LiveEvent::ApprovalRequested(req), .. } = event {
+                    assert_eq!(req.summary, "previous");
+                    assert!(
+                        client
+                            .harness()
+                            .interactions()
+                            .resolve_approval(&req.id, ApprovalDecision::Deny { feedback: None })
+                    );
+                    return;
+                }
+            }
+            panic!("missing approval");
+        };
+        let (result, ()) = tokio::join!(second, answer_previous);
+        assert_eq!(result.unwrap().outcome.status, RunStatus::Done);
+        drop(rx);
+
+        let error = client
+            .run_unattended_and_verify(&session.id, "current", |_| panic!("unexpected verification"))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("current"));
+        assert!(agent.queued_messages().is_empty());
+        assert!(client.harness().pending_interactions(&session.id).is_empty());
+        assert_eq!(client.subscriber_count(), 0);
+    })
+    .await
+    .unwrap();
 }

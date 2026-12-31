@@ -178,7 +178,8 @@ Put the option you recommend first and append \"(Recommended)\" to its label."
             items: items.clone(),
             preview: None,
         };
-        let Some(answers) = cx.harness.interactions().ask(req, &cx.cancel).await else {
+        let Some(answers) = cx.harness.interactions().ask_if_for_run(req, &cx.cancel, || true, cx.root_run_id).await
+        else {
             if cx.cancel.is_cancelled() {
                 return ToolOutput::err(::djg_l10n::t!("[已中断] 用户中断了任务，没有回答。"));
             }

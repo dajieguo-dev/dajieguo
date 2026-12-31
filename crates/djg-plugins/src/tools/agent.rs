@@ -345,7 +345,7 @@ Do not use it for research tasks that do not involve implementing anything."
             preview: Some(plan),
         };
         let still_planning = || cx.permission_mode() == PermissionMode::Plan;
-        let answers = cx.harness.interactions().ask_if(req, &cx.cancel, still_planning).await;
+        let answers = cx.harness.interactions().ask_if_for_run(req, &cx.cancel, still_planning, cx.root_run_id).await;
         if !still_planning() {
             return ToolOutput::ok("Plan mode is off. Continue under the current permissions.");
         }

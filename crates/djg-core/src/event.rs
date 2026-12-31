@@ -302,6 +302,7 @@ struct Sub {
     wake_tx: async_channel::Sender<()>,
     wake_rx: async_channel::Receiver<()>,
     skip_high_freq: bool,
+    run: Option<crate::RunTarget>,
 }
 
 /// 订阅句柄（兼容原先 `async_channel::Receiver` 的 `recv` / `try_recv` / `recv_blocking` 用法）。
@@ -359,12 +360,12 @@ fn merge_live_tail(queue: &mut std::collections::VecDeque<HarnessEvent>, ev: &Ha
 
 impl Bus {
     pub fn subscribe(&self) -> BusReceiver {
-        self.subscribe_inner(false)
+        self.subscribe_inner(false, None)
     }
 
     /// 只订阅低频与持久事件：跳过逐 token 的流式增量（给后台记账、记录器这类不关心文字片段的消费者用）。
     pub fn subscribe_low_freq(&self) -> BusReceiver {
-        self.subscribe_inner(true)
+        self.subscribe_inner(true, None)
     }
 
     /// 当前仍存活的订阅者数量（顺带清理已释放的弱引用）。
@@ -374,15 +375,28 @@ impl Bus {
         subs.len()
     }
 
-    fn subscribe_inner(&self, skip_high_freq: bool) -> BusReceiver {
+    pub(crate) fn subscribe_run(&self, target: &crate::RunTarget) -> BusReceiver {
+        self.subscribe_inner(true, Some(target.clone()))
+    }
+
+    fn subscribe_inner(&self, skip_high_freq: bool, run: Option<crate::RunTarget>) -> BusReceiver {
         let (wake_tx, wake_rx) = async_channel::bounded(1);
-        let sub =
-            Arc::new(Sub { queue: Mutex::new(std::collections::VecDeque::new()), wake_tx, wake_rx, skip_high_freq });
+        let sub = Arc::new(Sub {
+            queue: Mutex::new(std::collections::VecDeque::new()),
+            wake_tx,
+            wake_rx,
+            skip_high_freq,
+            run,
+        });
         self.inner.subs.lock().push(Arc::downgrade(&sub));
         BusReceiver { sub }
     }
 
     pub fn emit(&self, event: HarnessEvent) {
+        self.emit_for_run(event, None);
+    }
+
+    pub(crate) fn emit_for_run(&self, event: HarnessEvent, root_run_id: Option<uuid::Uuid>) {
         let skip_high = matches!(
             &event,
             HarnessEvent::Live {
@@ -401,6 +415,25 @@ impl Bus {
         for sub in subs.iter().filter_map(|w| w.upgrade()) {
             if sub.skip_high_freq && skip_high {
                 continue;
+            }
+            if let Some(run) = &sub.run {
+                let interaction_matches =
+                    |root: &str| root == run.root_session_id && root_run_id.is_none_or(|id| id == run.run_id);
+                let matched = match &event {
+                    HarnessEvent::Session { session_id, event } => {
+                        *session_id == run.root_session_id && event.run_id == Some(run.run_id)
+                    }
+                    HarnessEvent::Live { event: LiveEvent::ApprovalRequested(req), .. } => {
+                        interaction_matches(&req.root_session_id)
+                    }
+                    HarnessEvent::Live { event: LiveEvent::QuestionRequested(req), .. } => {
+                        interaction_matches(&req.root_session_id)
+                    }
+                    _ => false,
+                };
+                if !matched {
+                    continue;
+                }
             }
             {
                 let mut q = sub.queue.lock();

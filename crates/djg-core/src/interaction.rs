@@ -157,6 +157,17 @@ impl Interactions {
         cancel: &CancellationToken,
         still_needed: impl FnOnce() -> bool,
     ) -> ApprovalDecision {
+        self.request_approval_for_run(req, cancel, still_needed, None).await
+    }
+
+    /// 在原有广播之外，让按运行订阅的客户端能够核对审批归属。
+    pub async fn request_approval_for_run(
+        &self,
+        req: ApprovalRequest,
+        cancel: &CancellationToken,
+        still_needed: impl FnOnce() -> bool,
+        root_run_id: Option<uuid::Uuid>,
+    ) -> ApprovalDecision {
         let (tx, rx) = oneshot::channel();
         let id = req.id.clone();
         let session_id = req.session_id.clone();
@@ -166,8 +177,10 @@ impl Interactions {
                 return ApprovalDecision::Recheck;
             }
             pending.insert(id.clone(), Pending::Approval(req.clone(), tx));
-            self.bus
-                .emit(HarnessEvent::Live { session_id: session_id.clone(), event: LiveEvent::ApprovalRequested(req) });
+            self.bus.emit_for_run(
+                HarnessEvent::Live { session_id: session_id.clone(), event: LiveEvent::ApprovalRequested(req) },
+                root_run_id,
+            );
         }
         let _guard = PendingGuard { interactions: self, id, session_id };
         tokio::select! {
@@ -187,6 +200,17 @@ impl Interactions {
         cancel: &CancellationToken,
         still_needed: impl FnOnce() -> bool,
     ) -> Option<Answers> {
+        self.ask_if_for_run(req, cancel, still_needed, None).await
+    }
+
+    /// 在原有广播之外，让按运行订阅的客户端能够核对提问归属。
+    pub async fn ask_if_for_run(
+        &self,
+        req: QuestionRequest,
+        cancel: &CancellationToken,
+        still_needed: impl FnOnce() -> bool,
+        root_run_id: Option<uuid::Uuid>,
+    ) -> Option<Answers> {
         let (tx, rx) = oneshot::channel();
         let id = req.id.clone();
         let session_id = req.session_id.clone();
@@ -196,8 +220,10 @@ impl Interactions {
                 return None;
             }
             pending.insert(id.clone(), Pending::Question(req.clone(), tx));
-            self.bus
-                .emit(HarnessEvent::Live { session_id: session_id.clone(), event: LiveEvent::QuestionRequested(req) });
+            self.bus.emit_for_run(
+                HarnessEvent::Live { session_id: session_id.clone(), event: LiveEvent::QuestionRequested(req) },
+                root_run_id,
+            );
         }
         let _guard = PendingGuard { interactions: self, id, session_id };
         tokio::select! {
