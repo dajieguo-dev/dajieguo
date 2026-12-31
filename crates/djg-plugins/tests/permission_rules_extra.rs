@@ -314,6 +314,7 @@ async fn 联网与浏览器域名规则内网限制及无人值守覆盖() {
     f.set_mode(PermissionMode::Ask, SandboxMode::WorkspaceWrite);
     for args in [
         json!({"action":"navigate","url":"sub.deny.example/page"}),
+        json!({"backend":"chrome","action":"navigate","url":"sub.deny.example/page"}),
         json!({"action":"open_tab","url":"deny.example:3000"}),
     ] {
         assert!(matches!(f.tool_call(ToolKind::Browser, "browser", args, ToolIntent::new("b")).await, Gate::Deny));
@@ -321,6 +322,8 @@ async fn 联网与浏览器域名规则内网限制及无人值守覆盖() {
     for args in [
         json!({"action":"screenshot"}),
         json!({"action":"batch","steps":[{"action":"snapshot"},{"action":"screenshot"}]}),
+        json!({"backend":"edge","action":"resume","tab_id":42}),
+        json!({"backend":"chrome","action":"screenshot"}),
     ] {
         assert!(matches!(
             f.tool_call(ToolKind::Browser, "browser", args, ToolIntent::new("b")).await,
@@ -359,6 +362,17 @@ async fn 联网与浏览器域名规则内网限制及无人值守覆盖() {
         )
         .await,
         Gate::Ask(Risk::High, None)
+    ));
+    f.set_mode(PermissionMode::Auto, SandboxMode::WorkspaceWrite);
+    assert!(matches!(
+        f.tool_call(
+            ToolKind::Browser,
+            "browser",
+            json!({"action":"resume","backend":"chrome","tab_id":42}),
+            ToolIntent::new("b")
+        )
+        .await,
+        Gate::Deny
     ));
     f.set_mode(PermissionMode::Plan, SandboxMode::WorkspaceWrite);
     assert!(matches!(
