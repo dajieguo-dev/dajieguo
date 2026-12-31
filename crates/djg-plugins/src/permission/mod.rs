@@ -173,7 +173,7 @@ impl PermissionHook {
             }
             ToolKind::Computer => self.decide_computer(call, env, mode, &deny),
             ToolKind::Browser if env.unattended || env.child => {
-                Decision::Deny(::djg_l10n::t!("定时任务和子任务不能操作内置浏览器。").into())
+                Decision::Deny(::djg_l10n::t!("定时任务和子任务不能操作浏览器。").into())
             }
             ToolKind::Browser => self.decide_browser(call, mode, &deny),
             ToolKind::Mcp => self.decide_mcp(call, env, &allow),
@@ -509,7 +509,7 @@ impl PermissionHook {
     fn decide_browser(&self, call: &PendingToolCall, mode: PermissionMode, deny: &[String]) -> Decision {
         if mode == PermissionMode::Plan {
             return Decision::Deny(
-                ::djg_l10n::t!("规划模式下不能操作内置浏览器。先完成调研和计划，再用 exit_plan_mode 提交给用户批准。")
+                ::djg_l10n::t!("规划模式下不能操作浏览器。先完成调研和计划，再用 exit_plan_mode 提交给用户批准。")
                     .to_string(),
             );
         }
@@ -523,6 +523,18 @@ impl PermissionHook {
             .to_ascii_lowercase();
         if let Some(host) = Self::denied_browser_host(&call.call.arguments, &action, deny) {
             return Decision::Deny(::djg_l10n::t!("规则禁止访问 {host}。"; host: host));
+        }
+        if action == "resume" {
+            if mode == PermissionMode::Auto {
+                return Decision::Deny(
+                    ::djg_l10n::t!("独立浏览器已交给用户。请切换到需要确认的模式，再批准恢复控制。").into(),
+                );
+            }
+            return Decision::Ask(Ask {
+                reason: ::djg_l10n::t!("确认已完成手动操作，并允许对话重新读取和控制这个独立浏览器标签。").into(),
+                risk: Risk::High,
+                rule: None,
+            });
         }
         if mode == PermissionMode::Auto {
             return Decision::Allow;
@@ -545,7 +557,7 @@ impl PermissionHook {
                 .to_ascii_lowercase()
                 .as_str()
             {
-                "snapshot" | "list_tabs" | "wait_for" | "download_status" | "handoff" => {}
+                "snapshot" | "list_tabs" | "wait_for" | "download_status" | "handoff" | "recover" => {}
                 "console_logs" if step.get("clear").and_then(serde_json::Value::as_bool) != Some(true) => {}
                 "screenshot" => capture = true,
                 "eval_js" => script = true,
@@ -555,7 +567,12 @@ impl PermissionHook {
         if read_only && !script && !capture {
             return Decision::Allow;
         }
-        let mut reason = ::djg_l10n::t!("这项操作会控制内置浏览器，需要你确认。").to_string();
+        let mut reason = if matches!(args["backend"].as_str(), Some("chrome" | "edge")) {
+            ::djg_l10n::t!("这项操作会控制独立的外部浏览器窗口。它使用临时配置，不共享日常浏览器的登录状态。")
+                .to_string()
+        } else {
+            ::djg_l10n::t!("这项操作会控制内置浏览器，需要你确认。").to_string()
+        };
         if script {
             reason.push_str(::djg_l10n::t!("脚本可以读取和修改已登录页面的内容。"));
         }

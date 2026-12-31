@@ -17,13 +17,13 @@ mod batch_read;
 mod browser;
 mod compact_obs;
 mod computer;
-mod recovery;
 #[cfg(test)]
 mod context_tests;
 pub(crate) mod fs;
 mod memory;
 mod misc;
 mod office;
+mod recovery;
 #[cfg(test)]
 mod role_tests;
 mod search;
@@ -101,7 +101,7 @@ pub(crate) const GROUPS: &[(&str, Register)] = &[
         b.tool(Arc::new(memory::ProposeMemoryTool));
     }),
     ("tools.browser", |b, s| {
-        b.tool(Arc::new(browser::BrowserTool::new(s.browser.clone())));
+        b.tool(Arc::new(browser::BrowserTool::new(s.browser.clone(), s.config.clone())));
     }),
     ("tools.web-search", |b, s| {
         b.tool(Arc::new(web_search::WebSearchTool::new(s.config.clone())));

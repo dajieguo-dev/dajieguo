@@ -3,6 +3,8 @@
 //! 引擎和工具层（`djg-plugins`）不直接依赖 GPUI 或 `wry`：桌面应用启动时把自己的
 //! `BrowserBackend` 挂到 `BrowserHost` 上；命令行 `djg` 没有窗口，未挂载时调用会给出明确提示。
 
+#[cfg(unix)]
+pub(crate) mod external;
 pub mod snapshot_js;
 
 use std::path::PathBuf;

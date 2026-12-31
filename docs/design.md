@@ -261,7 +261,7 @@ driver: loop
 | `exit_plan_mode` | Other | 仅 Plan 模式：提交计划，用户批准后退出 Plan |
 | `batch_read` | Read | 纯 Rust 只读批量文件读取、glob 发现与正则过滤聚合工具（最多 20 文件，支持行范围、正则上下文合并、总字符预算），接入 `FileObserver` 摘要记录、受保护路径与项目上下文排除规则，注册在全局工具表末尾不破坏前缀缓存 |
 | `computer` | Computer | 看屏幕、动鼠标、敲键盘（见 4.9）；默认关闭，Plan 模式与子 Agent 里看不到；支持 `batch` 批量动作（最多 6 步，中间步默认跳过多余观测）、语义增量快照 diff 与连续重复截图去重 |
-| `browser` | Browser | 内置浏览器（`wry` WebView）；支持 `batch` 批量动作（最多 8 步，遇错即停并在末尾补一次紧凑快照）、语义增量快照 diff 与连续重复截图去重 |
+| `browser` | Browser | 内置 WebView 和独立 Chrome / Edge（macOS、Linux）；支持 `batch` 批量动作（最多 8 步，遇错即停并在末尾补一次紧凑快照）、语义增量快照 diff 与连续重复截图去重 |
 | `mcp__<服务>__<工具>` | Mcp | 外部 MCP 服务提供的工具（见 4.25）；不进全局工具表，由 `ToolSource` 按会话提供：总开关默认关，服务要确认、对项目开放才出现，Plan 模式、子 Agent、定时任务里看不到；每次调用默认都要审批 |
 | `web_search` | Fetch | 办公模式专用公开网页搜索（固定 `SEARCH_ENDPOINT = https://www.bing.com/search`，实测 DuckDuckGo HTML 在当前网络会返回反爬验证页而 Bing 返回正常结果；参数 `query`、`max_results`，无需 API Key）。解析 `b_algo` 结果块（支持 Bing `/ck/a` 的 `u=a1<base64url>` 真实链接解码与 `uddg=` 跳转，过滤广告/去重，上限 2 MiB）。Fetch 权限从 `SEARCH_ENDPOINT` 提取域名（`www.bing.com`）走域名审批/拒绝规则与 `network_allowed`；工具不接受 `url` 参数，不能拿搜索名义访问别的域名。结果里的目标 URL 交 `web_fetch` 时再按各自域名权限审批 |
 | `office_read` | Read | 办公模式专用原生文档读取：DOCX/DOC/PPTX/PPT、XLSX/XLS/XLSM/XLSB/ODS、CSV/TSV、PDF；Markdown/text/html 或表格 markdown/tsv/json，支持 `sheet`/`range`/`include_formulas` 与 `offset`/`max_chars` 分页；PDF 支持 `pages`（如 `1-3,8`）并按「第 N 页」标记页码。读取同时记录字节摘要供后续覆盖校验 |
@@ -315,7 +315,11 @@ driver: loop
 
 网页操作会检查选择器歧义、元素编号对应的内容、遮挡和输入回读。可用 `hover` 和 `wait_for` 等待页面变化。网页脚本模拟的交互可能被要求真实输入的网站拒绝。登录、验证码、文件选择和无法访问的跨域框架交由用户处理。工具栏下载按钮每次允许本标签在一分钟内发起一次下载，目标限定为系统下载目录，发现同名文件时拒绝写入。通过 `download_status` 查询进度或结果，不自动打开文件。
 
+独立浏览器通过同一工具的 `backend: chrome` 或 `backend: edge` 显式选择（桌面主对话，macOS、Linux）。按对话和浏览器类型隔离临时用户目录，仅使用自己拉起的进程和自己创建的标签。通过 Chromium 私有调试管道通信，不开放调试端口，不接管用户原有窗口。每批操作只能指定一种浏览器，禁止规则在导航和受管标签文档重定向时检查，不覆盖全部子资源。支持结构化快照、可视区截图、交互和等待，不提供任意脚本、下载、历史记录或控制台。手动登录或文件选择用 `handoff`，交还时指定标签编号执行 `resume`，须单独批准，全自动模式拒绝恢复。关闭最后一个受管标签或管道闲置 30 分钟后结束实例并清理临时目录。
+
 浏览器与电脑操作按会话和运行轮次缓存重复观测。动作发出后若观察失败，批处理停止，先重新观察再判断是否需要重试。图片保存失败会明确提示，可用 `full: true` 请求完整观测。
+
+浏览器和电脑操作都会在执行前后原子写入本地断点（`browser/recovery/`、`computer/recovery/`，每个对话和后端一份）。只记录动作名、状态、已完成的步骤数、时间、进程实例和标签编号，不保存可重放参数。只读核对不会覆盖上一个操作断点。`recover` 返回最近进度、待核对步骤和未开始位置。同一进程内有确切浏览器标签时尝试重新读取该页，进程重启后旧标签编号作废。电脑操作须重新核对当前窗口和元素。恢复不会重放已发出的操作，工具成功也不能代替业务结果确认。
 
 网页快照编号跟随文档中的节点，覆盖开放的 Shadow DOM 和同源子框架。用 `next_offset` 继续读取长页面，`full: true` 可强制重发完整观测或重复截图。批量操作先检查各步参数，再串行执行，遇错停止。DOM 事件由脚本合成，提交和导航后应通过 `wait_for` 或快照核对结果。
 
@@ -410,7 +414,7 @@ MCP 工具（`mcp__…`，见 4.25）和电脑操作一样：做什么由外部�
 
 **动作与「看」的方式。** 工具动作 `status` 返回系统授权、锁屏状态、整屏开关、前台应用、各显示器的编号和逻辑尺寸。辅助进程切换会话时清空元素与坐标，实际输入前核对前台应用和键盘焦点。批处理最多 6 步，逐步复查开关和禁止规则。执行中检测到权限关闭时断开调用。等待、按键序列和拖动等操作在下一次检查时停止，已经发出的输入无法撤回。
 
-外部浏览器按普通 macOS 应用操作。用 `list_windows` 列出标题，`focus_window` 只切换到标题唯一匹配的窗口，`wait_for` 等待前台窗口的辅助功能文本。辅助进程记录窗口标识和几何信息，按动作核对目标窗口、控件或坐标命中情况，窗口变更后清除旧观测。若操作后观测失败，`observation_failed` 标明执行结果未确认。
+需要操作已有个人浏览器窗口时按普通 macOS 应用操作。用 `list_windows` 列出标题，`focus_window` 只切换到标题唯一匹配的窗口，`wait_for` 等待前台窗口的辅助功能文本。辅助进程记录窗口标识和几何信息，按动作核对目标窗口、控件或坐标命中情况，窗口变更后清除旧观测。若操作后观测失败，`observation_failed` 标明执行结果未确认。
 
 `run` 的参数是 `action` 加坐标 / 元素编号 / 文本等：`screenshot`、`zoom`、`snapshot`、`cursor_position`、`list_apps`、`list_windows`、`focus_window`、`wait_for`、`wait`、`left_click / right_click / middle_click / double_click / triple_click`、`mouse_move`、`left_click_drag`、`scroll`、`type`、`key`、`set_value`、`open_app`、`menu`。
 - **截图**：ScreenCaptureKit（macOS 14+，更老的退回 CoreGraphics），长边缩到 ≤ 1568、总像素 ≤ 约 115 万，JPEG q80；模型给的坐标是图上的像素，辅助进程按这张图的几何换算回屏幕点，换算关系写在每次返回的文字里。
