@@ -169,20 +169,20 @@ fn artifacts_signature(artifacts: &Path) -> Vec<String> {
         };
         if kind == 'd' {
             lines.push(format!("{kind}:{name}"));
-            if name == "checkpoints" {
-                if let Ok(cps) = fs::read_dir(entry.path()) {
-                    let mut cp_lines: Vec<String> = cps
-                        .flatten()
-                        .filter_map(|e| {
-                            fs::symlink_metadata(e.path())
-                                .ok()
-                                .map(|m| (e.file_name().to_string_lossy().into_owned(), m))
-                        })
-                        .map(|(n, m)| format!("{n}:{}:{}", m.len(), mtime_ns(&m)))
-                        .collect();
-                    cp_lines.sort();
-                    lines.extend(cp_lines);
-                }
+            if name == "checkpoints"
+                && let Ok(cps) = fs::read_dir(entry.path())
+            {
+                let mut cp_lines: Vec<String> = cps
+                    .flatten()
+                    .filter_map(|e| {
+                        fs::symlink_metadata(e.path())
+                            .ok()
+                            .map(|m| (e.file_name().to_string_lossy().into_owned(), m))
+                    })
+                    .map(|(n, m)| format!("{n}:{}:{}", m.len(), mtime_ns(&m)))
+                    .collect();
+                cp_lines.sort();
+                lines.extend(cp_lines);
             }
         } else {
             lines.push(format!("{kind}:{name}:{}:{}", meta.len(), mtime_ns(&meta)));
