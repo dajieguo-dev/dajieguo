@@ -1,5 +1,11 @@
 # Changes · 更新记录
 
+## 0.25.3
+
+- Add configurable retention for archived conversations, tool attachments, restore points, and rotated logs. Preview cleanup and browse local storage by conversation. 新增归档会话、工具附件、恢复版本和轮换日志的保留规则，支持清理预览和按会话查看占用。
+- Add local stdio clients for Python, TypeScript/JavaScript, and Go. 新增 Python、TypeScript／JavaScript 和 Go 本机 stdio 客户端。
+- Bind unattended verification and interactions to the originating run, strengthen the delivery verifier, and test the standalone Rust SDK example in CI. 将无人值守验证与交互绑定到发起运行，加强交付验证器，并在 CI 中运行独立 Rust SDK 示例。
+
 ## 0.25.2
 
 - Includes 0.25.0–0.25.1 changes; gate the worktree `free_bytes` test assertion on `#[cfg(unix)]` to match the platform design (Windows intentionally does not pre-check free space). 包含 0.25.0–0.25.1 全部内容；按平台设计将 worktree 剩余空间断言限定在 Unix（Windows 不预查剩余空间）。
