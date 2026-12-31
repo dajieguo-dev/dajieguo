@@ -209,7 +209,7 @@ impl SearchPalette {
             .h(px(ROW_HEIGHT))
             .w_full()
             .flex_shrink_0()
-            .px_3()
+            .px_2()
             .gap_2()
             .items_center()
             .rounded(px(8.))
@@ -289,7 +289,7 @@ impl Render for SearchPalette {
             }))
             .child(
                 h_flex()
-                    .px_3()
+                    .px_4()
                     .py_1p5()
                     .gap_2()
                     .items_center()
@@ -313,7 +313,7 @@ impl Render for SearchPalette {
                         } else {
                             ::djg_l10n::t!("没有找到匹配的会话。")
                         };
-                        this.child(kit::hint(text, cx).px_3().py_2())
+                        this.child(kit::hint(text, cx).px_2().py_2())
                     }),
             )
     }

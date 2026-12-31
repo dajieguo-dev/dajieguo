@@ -598,7 +598,7 @@ impl GitPanel {
         let panel = cx.entity();
         let has_commits = status.has_commits();
         v_flex()
-            .px_3()
+            .px_4()
             .py_2()
             .gap_1p5()
             .child(Textarea::new(&self.message))
@@ -751,7 +751,11 @@ impl GitPanel {
                 .children(owned.iter().take(shown).enumerate().map(|(ix, c)| self.change_row(kind, ix, c, status, cx)))
                 .when(owned.len() > shown, |this| {
                     this.child(
-                        div().px_3().py_1().child(note(::djg_l10n::t!("还有 {} 个没有列出", owned.len() - shown), cx)),
+                        div()
+                            .pl_5()
+                            .pr_2()
+                            .py_1()
+                            .child(note(::djg_l10n::t!("还有 {} 个没有列出", owned.len() - shown), cx)),
                     )
                 })
         });
@@ -867,7 +871,7 @@ impl GitPanel {
                 .bottom_0()
                 .right_0()
                 .pl_6()
-                .pr_1()
+                .pr_2()
                 .gap_0p5()
                 .items_center()
                 .rounded_r(px(8.))
@@ -1024,7 +1028,7 @@ impl GitPanel {
             v_flex()
                 .children(self.log.iter().map(|commit| self.commit_row(&repo, commit, cx)))
                 .when(self.log.is_empty(), |this| {
-                    this.child(div().px_3().py_1().child(note(::djg_l10n::t!("还没有提交"), cx)))
+                    this.child(div().pl_5().pr_2().py_1().child(note(::djg_l10n::t!("还没有提交"), cx)))
                 })
                 .when(self.log_more, |this| {
                     this.child(
@@ -1175,8 +1179,8 @@ impl GitPanel {
         let tip = kit::tilde(&active);
         Some(
             h_flex()
-                .px_2()
-                .py_1()
+                .px_4()
+                .py_1p5()
                 .gap_1p5()
                 .items_center()
                 .border_b_1()
@@ -1271,7 +1275,7 @@ impl Render for GitPanel {
                                     .py_2()
                                     .children(error.map(|e| {
                                         div()
-                                            .px_1()
+                                            .px_2()
                                             .text_xs()
                                             .text_color(tone_colors(Tone::Bad, cx.theme().is_dark()).1)
                                             .child(e)

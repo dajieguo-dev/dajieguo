@@ -4691,6 +4691,8 @@
   "插入模板": "Insert template",
   "新建工作区…": "New workspace…",
   "新建独立工作区": "New independent workspace",
+  "新建项目": "New project",
+  "添加文件夹": "Add folder",
   "独立工作区 · {} 个关联目录": "Independent workspace · {} linked folders",
   "独立工作区 · 暂未关联目录": "Independent workspace · no linked folders",
   "空": "Empty",

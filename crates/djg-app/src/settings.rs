@@ -3075,8 +3075,9 @@ impl Render for SettingsView {
                     .h_full()
                     .flex_shrink_0()
                     .gap_0p5()
-                    .p_3()
-                    .pt_5()
+                    .px_3()
+                    .pt_6()
+                    .pb_4()
                     .border_r_1()
                     .border_color(theme.border)
                     .child(div().px_2p5().pb_2().text_lg().font_semibold().child(::djg_l10n::t!("设置")))
@@ -3086,10 +3087,11 @@ impl Render for SettingsView {
                         let this = this.clone();
                         h_flex()
                             .id(("settings-tab", t as usize))
+                            .w_full()
+                            .h(px(34.))
                             .flex_shrink_0()
                             .gap_2()
                             .px_2p5()
-                            .py_2()
                             .items_center()
                             .rounded(px(8.))
                             .cursor_pointer()
@@ -3106,8 +3108,8 @@ impl Render for SettingsView {
                                     }
                                 });
                             })
-                            .child(Icon::new(t.icon()).size_4())
-                            .child(t.label())
+                            .child(Icon::new(t.icon()).size_4().flex_shrink_0())
+                            .child(div().flex_1().min_w_0().truncate().child(t.label()))
                     })),
             )
             .child(if full_height {
@@ -3122,7 +3124,7 @@ impl Render for SettingsView {
                     .overflow_y_scrollbar()
                     .child(div().w_full().flex().justify_center().child(
                         // 右边多留一些：右上角的关闭按钮压在这一带上，别和各页标题行右端的按钮撞在一起
-                        v_flex().w_full().max_w(px(1100.)).pl_8().pr_12().py_7().child(content),
+                        v_flex().w_full().max_w(px(1100.)).pl_8().pr_12().py_6().child(content),
                     ))
                     .into_any_element()
             })

@@ -65,13 +65,17 @@ impl Render for DragGhost {
 }
 
 /// 项目、独立工作区和会话共用一个滚动区域。只保存行号，控件在滚进可见范围时创建。
+#[derive(Debug, PartialEq, Eq)]
 enum SidebarRow {
+    WorkspacesHeader,
     Workspace(usize),
     WorkspaceEmpty,
     WorkspaceSession { group: usize, index: usize },
     ProjectsHeader,
     Project(usize),
+    ProjectEmpty,
     Session { group: usize, index: usize },
+    EmptyHint,
     Archive,
     Archived(usize),
 }
@@ -261,7 +265,7 @@ impl Sidebar {
             .child(
                 h_flex()
                     .h_full()
-                    .pr_1()
+                    .pr_2()
                     .gap_0p5()
                     .items_center()
                     .rounded_r(px(8.))
@@ -281,9 +285,9 @@ impl Sidebar {
             .group(group)
             .relative()
             .w_full()
+            .h(px(30.))
             .gap_2()
             .px_2()
-            .py_1p5()
             .items_center()
             .rounded(px(8.))
             .cursor_pointer()
@@ -316,7 +320,7 @@ impl Sidebar {
             .child(
                 div()
                     .id(SharedString::from(format!("status-{}", meta.id)))
-                    .w(px(14.))
+                    .w(px(16.))
                     .flex_shrink_0()
                     .flex()
                     .justify_center()
@@ -400,10 +404,9 @@ impl Sidebar {
         h_flex()
             .id(id)
             .w_full()
+            .h(px(30.))
             .gap_1p5()
-            .pl_1p5()
-            .pr_2p5()
-            .py_1()
+            .px_2()
             .items_center()
             .rounded(px(8.))
             .text_xs()
@@ -447,8 +450,9 @@ impl Sidebar {
             .child(
                 h_flex()
                     .id("nav-task-center")
+                    .w_full()
                     .h(px(30.))
-                    .px_2p5()
+                    .px_2()
                     .gap_2()
                     .items_center()
                     .rounded(px(8.))
@@ -461,7 +465,7 @@ impl Sidebar {
                         move |_, _, cx| model.update(cx, |m, cx| m.toggle_task_center(cx))
                     })
                     .child(Icon::new(IconName::FolderOpen).size_4().flex_shrink_0().text_color(theme.primary))
-                    .child(div().flex_1().truncate().child(if is_work {
+                    .child(div().flex_1().min_w_0().truncate().child(if is_work {
                         ::djg_l10n::t!("任务")
                     } else {
                         ::djg_l10n::t!("我的工作台")
@@ -472,7 +476,7 @@ impl Sidebar {
                     .id("nav-new-chat")
                     .w_full()
                     .h(px(30.))
-                    .px_2p5()
+                    .px_2()
                     .gap_2()
                     .items_center()
                     .rounded(px(8.))
@@ -484,7 +488,7 @@ impl Sidebar {
                         move |_, _, cx| model.update(cx, |m, cx| m.new_chat(cx))
                     })
                     .child(Icon::new(IconName::SquarePen).size_4().flex_shrink_0().text_color(theme.primary))
-                    .child(div().flex_1().truncate().font_medium().child(::djg_l10n::t!("新对话")))
+                    .child(div().flex_1().min_w_0().truncate().font_medium().child(::djg_l10n::t!("新对话")))
                     .child(div().text_xs().text_color(theme.muted_foreground).child(djg_l10n::shortcut("⌘N"))),
             )
             .child(
@@ -492,7 +496,7 @@ impl Sidebar {
                     .id("nav-schedules")
                     .w_full()
                     .h(px(30.))
-                    .px_2p5()
+                    .px_2()
                     .gap_2()
                     .items_center()
                     .rounded(px(8.))
@@ -501,7 +505,7 @@ impl Sidebar {
                     .hover(|style| style.bg(theme.muted.opacity(0.7)))
                     .on_click(move |_, _, cx| model.update(cx, |m, cx| m.show_settings_tab(SettingsTab::Schedules, cx)))
                     .child(Icon::new(IconName::Clock).size_4().flex_shrink_0().text_color(theme.muted_foreground))
-                    .child(div().flex_1().truncate().child(::djg_l10n::t!("定时任务")))
+                    .child(div().flex_1().min_w_0().truncate().child(::djg_l10n::t!("定时任务")))
                     .when(active_schedules > 0, |this| {
                         this.child(
                             div().text_xs().text_color(theme.muted_foreground).child(active_schedules.to_string()),
@@ -513,7 +517,7 @@ impl Sidebar {
                     .id("nav-notices")
                     .w_full()
                     .h(px(30.))
-                    .px_2p5()
+                    .px_2()
                     .gap_2()
                     .items_center()
                     .rounded(px(8.))
@@ -522,7 +526,7 @@ impl Sidebar {
                     .hover(|style| style.bg(theme.muted.opacity(0.7)))
                     .on_click(move |_, window, cx| crate::notice_center::open(notes_model.clone(), window, cx))
                     .child(Icon::new(IconName::Bell).size_4().flex_shrink_0().text_color(theme.muted_foreground))
-                    .child(div().flex_1().truncate().child(::djg_l10n::t!("通知")))
+                    .child(div().flex_1().min_w_0().truncate().child(::djg_l10n::t!("通知")))
                     // 有没看的提醒：一个小红点式的数字，比灰色计数更醒目
                     .when(unread_notes > 0, |this| {
                         this.child(
@@ -620,9 +624,8 @@ impl Sidebar {
 
         h_flex()
             .w_full()
-            .px_2p5()
-            .pt_1()
-            .pb_1()
+            .h(px(30.))
+            .px_2()
             .items_center()
             .justify_between()
             .child(
@@ -657,7 +660,7 @@ impl Sidebar {
             .id("workspace-empty-create")
             .w_full()
             .h(px(30.))
-            .px_2p5()
+            .px_2()
             .gap_2()
             .items_center()
             .rounded(px(8.))
@@ -666,8 +669,48 @@ impl Sidebar {
             .text_color(theme.muted_foreground)
             .hover(|style| style.bg(theme.muted.opacity(0.6)).text_color(theme.foreground))
             .on_click(move |_, window, cx| crate::workspace_dialog::create(model.clone(), window, cx))
-            .child(Icon::new(IconName::Plus).size_3p5().flex_shrink_0())
-            .child(div().flex_1().truncate().child(::djg_l10n::t!("新建独立工作区")))
+            .child(
+                div()
+                    .w(px(16.))
+                    .flex_shrink_0()
+                    .flex()
+                    .justify_center()
+                    .child(Icon::new(IconName::Plus).size_3p5().flex_shrink_0()),
+            )
+            .child(div().flex_1().min_w_0().truncate().child(::djg_l10n::t!("新建独立工作区")))
+            .into_any_element()
+    }
+
+    fn project_empty_row(&self, cx: &App) -> AnyElement {
+        let model = self.model.clone();
+        let is_work = model.read(cx).is_work_mode();
+        let theme = cx.theme();
+        h_flex()
+            .id("project-empty-create")
+            .w_full()
+            .h(px(30.))
+            .px_2()
+            .gap_2()
+            .items_center()
+            .rounded(px(8.))
+            .cursor_pointer()
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .hover(|style| style.bg(theme.muted.opacity(0.6)).text_color(theme.foreground))
+            .on_click(move |_, _, cx| pick_project_folder(model.clone(), cx))
+            .child(
+                div()
+                    .w(px(16.))
+                    .flex_shrink_0()
+                    .flex()
+                    .justify_center()
+                    .child(Icon::new(IconName::Plus).size_3p5().flex_shrink_0()),
+            )
+            .child(div().flex_1().min_w_0().truncate().child(if is_work {
+                ::djg_l10n::t!("添加文件夹")
+            } else {
+                ::djg_l10n::t!("新建项目")
+            }))
             .into_any_element()
     }
 
@@ -1012,9 +1055,8 @@ impl Sidebar {
 
         h_flex()
             .w_full()
-            .px_2p5()
-            .pt_1p5()
-            .pb_1()
+            .h(px(30.))
+            .px_2()
             .items_center()
             .justify_between()
             .child(
@@ -1081,7 +1123,8 @@ impl Sidebar {
         v_flex()
             .flex_shrink_0()
             .gap_1p5()
-            .p_2()
+            .px_4()
+            .py_2()
             .border_t_1()
             .border_color(theme.border)
             .bg(theme.sidebar)
@@ -1410,9 +1453,13 @@ impl Sidebar {
 
     fn row(&mut self, row: usize, cx: &mut Context<Self>) -> Div {
         let frame = h_flex().w_full().h(px(34.)).items_center();
-        if matches!(self.rows[row], SidebarRow::ProjectsHeader) {
-            let workspaces = self.groups.iter().map(|(w, _)| w.clone()).collect();
-            return frame.child(self.projects_header(workspaces, cx));
+        match self.rows[row] {
+            SidebarRow::WorkspacesHeader => return frame.child(self.workspaces_header(cx)),
+            SidebarRow::ProjectsHeader => {
+                let workspaces = self.groups.iter().map(|(w, _)| w.clone()).collect();
+                return frame.child(self.projects_header(workspaces, cx));
+            }
+            _ => {}
         }
         let m = self.model.read(cx);
         let view = cx.entity();
@@ -1421,14 +1468,18 @@ impl Sidebar {
             self.session_row(&view, meta, index, m.selected() == Some(meta.id.as_str()), cx)
         };
         let (gi, content) = match self.rows[row] {
+            SidebarRow::WorkspacesHeader | SidebarRow::ProjectsHeader => unreachable!("handled above"),
             SidebarRow::Workspace(wi) => return frame.child(self.workspace_header(wi, cx)),
             SidebarRow::WorkspaceEmpty => return frame.child(self.workspace_empty_row(cx)),
             SidebarRow::WorkspaceSession { group, index } => {
                 return frame.child(session(self.workspace_groups[group].1[index], index));
             }
-            SidebarRow::ProjectsHeader => unreachable!("handled above"),
             SidebarRow::Project(gi) => (gi, self.project_header(gi, cx)),
+            SidebarRow::ProjectEmpty => return frame.child(self.project_empty_row(cx)),
             SidebarRow::Session { group, index } => (group, session(self.groups[group].1[index], index)),
+            SidebarRow::EmptyHint => {
+                return frame.child(div().w_full().px_2().child(note(::djg_l10n::t!("没有未读对话。"), cx)));
+            }
             SidebarRow::Archive => return frame.child(self.archive_header(cx)),
             SidebarRow::Archived(index) => return frame.child(session(self.archived[index], index)),
         };
@@ -1471,6 +1522,7 @@ impl Sidebar {
         self.archived = m.sessions().iter().enumerate().filter_map(|(i, s)| s.is_archived().then_some(i)).collect();
         let unread_only = m.unread_only;
         self.rows.clear();
+        self.rows.push(SidebarRow::WorkspacesHeader);
         if self.workspaces_open {
             if self.workspace_groups.is_empty() {
                 if !unread_only {
@@ -1487,12 +1539,21 @@ impl Sidebar {
         }
         self.rows.push(SidebarRow::ProjectsHeader);
         if self.projects_open {
-            for (group, (workspace, list)) in self.groups.iter().enumerate() {
-                self.rows.push(SidebarRow::Project(group));
-                if !m.is_project_collapsed(workspace) {
-                    self.rows.extend((0..list.len()).map(|index| SidebarRow::Session { group, index }));
+            if self.groups.is_empty() {
+                if !unread_only {
+                    self.rows.push(SidebarRow::ProjectEmpty);
+                }
+            } else {
+                for (group, (workspace, list)) in self.groups.iter().enumerate() {
+                    self.rows.push(SidebarRow::Project(group));
+                    if !m.is_project_collapsed(workspace) {
+                        self.rows.extend((0..list.len()).map(|index| SidebarRow::Session { group, index }));
+                    }
                 }
             }
+        }
+        if unread_only && self.groups.is_empty() && self.workspace_groups.is_empty() {
+            self.rows.push(SidebarRow::EmptyHint);
         }
         if !self.archived.is_empty() {
             self.rows.push(SidebarRow::Archive);
@@ -1500,14 +1561,11 @@ impl Sidebar {
                 self.rows.extend((0..self.archived.len()).map(SidebarRow::Archived));
             }
         }
-        let empty = (self.projects_open && self.groups.is_empty() && self.workspace_groups.is_empty()).then(|| {
-            let msg = if unread_only {
-                ::djg_l10n::t!("没有未读对话。")
-            } else {
-                ::djg_l10n::t!("还没有对话。点上面的「新对话」开始。")
-            };
-            div().px_4().py_6().child(note(msg, cx))
-        });
+        let show_empty_hint = !unread_only
+            && self.projects_open
+            && self.groups.is_empty()
+            && self.workspace_groups.is_empty()
+            && self.archived.is_empty();
 
         let list = uniform_list(
             "session-list",
@@ -1521,15 +1579,17 @@ impl Sidebar {
         .size_full()
         .px_2()
         .pb_3();
-        v_flex()
-            .flex_1()
-            .min_h_0()
-            .child(self.nav_section(cx))
-            .child(self.workspaces_header(cx))
-            .children(empty)
-            .child(div().relative().flex_1().min_h_0().child(list).vertical_scrollbar(&self.scroll))
-            .when(self.batch_active, |col| col.child(self.batch_bar(cx)))
-            .into_any_element()
+        let mut body = v_flex().flex_1().min_h_0().child(self.nav_section(cx));
+        if show_empty_hint {
+            let list_height = (self.rows.len() as f32) * 34. + 12.;
+            body = body
+                .child(div().relative().w_full().h(px(list_height)).child(list).vertical_scrollbar(&self.scroll))
+                .child(div().px_4().pt_2().child(note(::djg_l10n::t!("还没有对话。点上面的「新对话」开始。"), cx)))
+                .child(div().flex_1());
+        } else {
+            body = body.child(div().relative().flex_1().min_h_0().child(list).vertical_scrollbar(&self.scroll));
+        }
+        body.when(self.batch_active, |col| col.child(self.batch_bar(cx))).into_any_element()
     }
 }
 
@@ -2166,9 +2226,58 @@ mod tests {
     use gpui_kit::{AppContext as _, TestAppContext};
 
     // 不能写 `use super::*`：它会把界面的 prelude 里的 `gpui::test` 一并带进来，盖掉内置的 `#[test]`
-    use super::{Sidebar, worktree_item};
+    use super::{Sidebar, SidebarRow, worktree_item};
     use crate::routing_bar::fixture::world;
     use crate::testkit::{Repo, draw, open};
+
+    #[gpui_kit::test]
+    fn 空状态显示新建工作区和新建项目并响应筛选与添加(cx: &mut TestAppContext) {
+        let w = world(cx);
+        let model = w.model.clone();
+        let (window, view) = open(cx, move |window, cx| cx.new(|cx| Sidebar::new(model, window, cx)));
+        cx.run_until_parked();
+        draw(cx, window);
+
+        view.read_with(cx, |v, _| {
+            assert_eq!(
+                v.rows,
+                [
+                    SidebarRow::WorkspacesHeader,
+                    SidebarRow::WorkspaceEmpty,
+                    SidebarRow::ProjectsHeader,
+                    SidebarRow::ProjectEmpty,
+                ]
+            );
+        });
+
+        // 开启「只看未读」时隐藏空操作行并展示空提示
+        w.model.update(cx, |m, cx| m.toggle_unread_only(cx));
+        cx.run_until_parked();
+        draw(cx, window);
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.rows, [SidebarRow::WorkspacesHeader, SidebarRow::ProjectsHeader, SidebarRow::EmptyHint]);
+        });
+
+        // 关闭「只看未读」并添加项目后，ProjectEmpty 被项目行替换
+        w.model.update(cx, |m, cx| m.toggle_unread_only(cx));
+        let empty_dir = std::env::temp_dir().join(format!("djg-sidebar-empty-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        w.model.update(cx, |m, cx| m.add_project(empty_dir.clone(), cx));
+        cx.run_until_parked();
+        draw(cx, window);
+        view.read_with(cx, |v, _| {
+            assert_eq!(
+                v.rows,
+                [
+                    SidebarRow::WorkspacesHeader,
+                    SidebarRow::WorkspaceEmpty,
+                    SidebarRow::ProjectsHeader,
+                    SidebarRow::Project(0),
+                ]
+            );
+        });
+        let _ = std::fs::remove_dir_all(&empty_dir);
+    }
 
     #[gpui_kit::test]
     fn 独立目录里的会话归在原项目下_菜单里多一项管理入口(cx: &mut TestAppContext) {

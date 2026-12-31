@@ -1984,7 +1984,7 @@ fn queue_strip(
             .w_full()
             .h(px(26.))
             .gap_1p5()
-            .pl_1p5()
+            .pl_1()
             .pr_0p5()
             .items_center()
             .rounded(px(6.))
@@ -2027,7 +2027,7 @@ fn queue_strip(
         .border_color(border)
         .child(
             h_flex()
-                .px_1p5()
+                .px_1()
                 .gap_1p5()
                 .text_xs()
                 .text_color(muted)
@@ -2194,7 +2194,8 @@ impl Render for Composer {
             .child(div().px_3().pt_2p5().pb_1().child(Textarea::new(&self.input).appearance(false).bordered(false)))
             .child(
                 h_flex()
-                    .px_2()
+                    .pl_2()
+                    .pr_3()
                     .pb_2()
                     .gap_0p5()
                     .items_end()

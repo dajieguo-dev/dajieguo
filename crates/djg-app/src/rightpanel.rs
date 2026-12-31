@@ -169,8 +169,8 @@ impl RightPanel {
                 .cursor_pointer()
                 .hover(|style| style.bg(theme.accent))
                 .on_click(move |_, _, cx| entry.run(&model, cx))
-                .child(Icon::new(entry.icon()).size_4().text_color(theme.muted_foreground))
-                .child(div().flex_1().text_sm().child(entry.label_for_mode(is_work)))
+                .child(Icon::new(entry.icon()).size_4().flex_shrink_0().text_color(theme.muted_foreground))
+                .child(div().flex_1().min_w_0().truncate().text_sm().child(entry.label_for_mode(is_work)))
                 .child(div().text_xs().text_color(theme.muted_foreground).child(entry.shortcut()))
         });
         v_flex()

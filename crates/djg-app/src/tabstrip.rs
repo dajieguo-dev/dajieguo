@@ -485,6 +485,6 @@ impl Render for TabStrip {
                     .children(tabs),
             )
             .child(filler)
-            .child(h_flex().flex_shrink_0().px_1().gap_0p5().items_center().child(new_tab).child(all))
+            .child(h_flex().flex_shrink_0().px_2().gap_0p5().items_center().child(new_tab).child(all))
     }
 }
