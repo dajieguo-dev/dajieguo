@@ -13,6 +13,9 @@ use djg_core::session::SessionMeta;
 
 use crate::paths::AppPaths;
 
+mod cleanup;
+pub use cleanup::*;
+
 /// 能清理的附件类别。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -30,6 +33,10 @@ pub struct SessionUsage {
     pub id: String,
     pub title: String,
     pub archived: bool,
+    pub archived_at: Option<DateTime<Utc>>,
+    pub pinned: bool,
+    pub scheduled: bool,
+    pub pending: bool,
     pub updated_at: Option<DateTime<Utc>>,
     /// 这个会话和它名下的子 Agent 会话的编号（清理时逐个处理）。
     pub family: Vec<String>,
@@ -67,6 +74,8 @@ pub struct Overview {
     /// 按占用从大到小。
     pub sessions: Vec<SessionUsage>,
     pub logs: u64,
+    pub network_logs: u64,
+    pub audit_logs: u64,
     /// 工作台数据库（运行记录、请求账本、提醒），账务记录不能随意清理，所以只显示。
     pub workbench: u64,
 }
@@ -77,38 +86,50 @@ impl Overview {
     }
 
     pub fn total(&self) -> u64 {
-        self.sum(SessionUsage::total) + self.logs + self.workbench
+        self.sum(SessionUsage::total) + self.logs + self.network_logs + self.audit_logs + self.workbench
     }
 }
 
 /// 统计整个数据目录。会读很多文件，放到后台线程里调用。
 pub fn scan(paths: &AppPaths) -> Overview {
     Overview {
-        sessions: scan_sessions(&paths.sessions_dir()),
+        sessions: scan_sessions(&paths.sessions_dir()).unwrap_or_default(),
         logs: dir_size(&paths.logs_dir()),
+        network_logs: dir_size(&paths.network_dir()),
+        audit_logs: dir_size(&paths.audit_dir()),
         workbench: dir_size(&paths.workbench_dir()),
     }
 }
 
-fn scan_sessions(dir: &Path) -> Vec<SessionUsage> {
-    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+fn scan_sessions(dir: &Path) -> io::Result<Vec<SessionUsage>> {
+    if !std::fs::symlink_metadata(dir)?.is_dir() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "expected a real sessions directory"));
+    }
+    let entries = std::fs::read_dir(dir)?;
     let mut metas = HashMap::<String, SessionMeta>::new();
     let mut own = HashMap::<String, SessionUsage>::new();
     for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
         let Ok(kind) = entry.file_type() else { continue };
         if let Some(id) = name.strip_suffix(".artifacts") {
             let usage = own.entry(id.to_owned()).or_default();
             if kind.is_dir() {
                 add_artifacts(usage, &entry.path());
             }
-        } else if let Some(id) = name.strip_suffix(".meta.json").or_else(|| name.strip_suffix(".jsonl")) {
+        } else if kind.is_file()
+            && let Some(id) = name.strip_suffix(".meta.json").or_else(|| name.strip_suffix(".jsonl")).or_else(|| {
+                let (id, suffix) = name.split_once(".jsonl.bak")?;
+                (suffix.is_empty() || suffix.starts_with('.')).then_some(id)
+            })
+        {
             let usage = own.entry(id.to_owned()).or_default();
             usage.transcript += entry.metadata().map_or(0, |meta| meta.len());
             if name.ends_with(".meta.json")
                 && let Some(meta) = std::fs::read(entry.path())
                     .ok()
                     .and_then(|bytes| serde_json::from_slice::<SessionMeta>(&bytes).ok())
+                && meta.id == id
             {
                 metas.insert(id.to_owned(), meta);
             }
@@ -125,6 +146,10 @@ fn scan_sessions(dir: &Path) -> Vec<SessionUsage> {
             if let Some(meta) = metas.get(&root) {
                 target.title = meta.title.clone();
                 target.archived = meta.is_archived();
+                target.archived_at = meta.archived_at;
+                target.pinned = meta.pinned;
+                target.scheduled = meta.is_scheduled();
+                target.pending = !meta.pending_inputs.is_empty() || meta.storage_needs_repair;
                 target.updated_at = Some(meta.updated_at);
             }
         }
@@ -139,7 +164,7 @@ fn scan_sessions(dir: &Path) -> Vec<SessionUsage> {
     }
     let mut list: Vec<_> = roots.into_values().filter(|usage| usage.total() > 0).collect();
     list.sort_by(|a, b| b.total().cmp(&a.total()).then_with(|| a.id.cmp(&b.id)));
-    list
+    Ok(list)
 }
 
 fn add_artifacts(usage: &mut SessionUsage, dir: &Path) {
@@ -147,6 +172,9 @@ fn add_artifacts(usage: &mut SessionUsage, dir: &Path) {
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let Ok(kind) = entry.file_type() else { continue };
+        if !kind.is_file() && !kind.is_dir() && !kind.is_symlink() {
+            continue;
+        }
         let size = if kind.is_dir() { dir_size(&entry.path()) } else { entry.metadata().map_or(0, |meta| meta.len()) };
         match classify(&name, kind.is_dir()) {
             Some(Kind::Screenshots) => usage.screenshots += size,
@@ -170,13 +198,16 @@ fn classify(name: &str, is_dir: bool) -> Option<Kind> {
 }
 
 fn dir_size(dir: &Path) -> u64 {
+    if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+        return 0;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
     entries
         .flatten()
         .map(|entry| match entry.file_type() {
             Ok(kind) if kind.is_dir() => dir_size(&entry.path()),
-            Ok(_) => entry.metadata().map_or(0, |meta| meta.len()),
-            Err(_) => 0,
+            Ok(kind) if kind.is_file() => entry.metadata().map_or(0, |meta| meta.len()),
+            _ => 0,
         })
         .sum()
 }
@@ -184,58 +215,30 @@ fn dir_size(dir: &Path) -> u64 {
 /// 清理一组会话（一个顶层会话和它名下的子会话）的附件，返回释放的字节数。
 /// 已经不在的文件算清理成功。某一项失败就停下并报错，已经删掉的不会恢复。
 pub fn clean(sessions_dir: &Path, family: &[String], kinds: &[Kind]) -> io::Result<u64> {
-    let mut freed = 0;
-    for id in family {
-        if id.is_empty() || id == "." || id == ".." || id.chars().any(|c| matches!(c, '/' | '\\' | '\0')) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid session id: {id:?}")));
-        }
-        let artifacts = sessions_dir.join(format!("{id}.artifacts"));
-        let entries = match std::fs::read_dir(&artifacts) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
-        };
-        for entry in entries {
-            let entry = entry?;
-            let kind = match entry.file_type() {
-                Ok(kind) => kind,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e),
-            };
-            let name = entry.file_name().to_string_lossy().into_owned();
-            // 恢复版本是个目录，下面单独按引用关系清理
-            let wanted = classify(&name, kind.is_dir())
-                .is_some_and(|class| class != Kind::Checkpoints && kinds.contains(&class));
-            if !wanted {
-                continue;
-            }
-            let size = match entry.metadata() {
-                Ok(meta) => meta.len(),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e),
-            };
-            match std::fs::remove_file(entry.path()) {
-                Ok(()) => freed += size,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
-            }
-        }
-        if kinds.contains(&Kind::Checkpoints) {
-            freed += crate::checkpoint::prune(&artifacts, None)?;
-        }
-    }
-    Ok(freed)
+    cleanup::clean_attachments(
+        sessions_dir,
+        family,
+        [Kind::Screenshots, Kind::Outputs, Kind::Checkpoints]
+            .map(|kind| kinds.contains(&kind).then_some(cleanup::Age::All)),
+    )
 }
 
-/// 清理所有会话里早于 `before` 的恢复版本，返回释放的字节数。
+/// 清理指定目录中早于 `before` 的恢复版本。调用方负责隔离正在写入的会话。
 pub fn clean_old_checkpoints(sessions_dir: &Path, before: std::time::SystemTime) -> io::Result<u64> {
-    let mut freed = 0;
-    for entry in std::fs::read_dir(sessions_dir)?.flatten() {
-        if entry.file_name().to_string_lossy().ends_with(".artifacts") && entry.file_type().is_ok_and(|k| k.is_dir()) {
-            freed += crate::checkpoint::prune(&entry.path(), Some(before))?;
+    if !std::fs::symlink_metadata(sessions_dir)?.is_dir() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "expected a real sessions directory"));
+    }
+    let mut ids = Vec::new();
+    for entry in std::fs::read_dir(sessions_dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir()
+            && let Some(id) = entry.file_name().to_str().and_then(|name| name.strip_suffix(".artifacts"))
+            && crate::store_jsonl::valid_session_id(id)
+        {
+            ids.push(id.to_owned());
         }
     }
-    Ok(freed)
+    cleanup::clean_attachments(sessions_dir, &ids, [None, None, Some(cleanup::Age::Before(before))])
 }
 
 #[cfg(test)]
@@ -279,7 +282,7 @@ mod tests {
     #[test]
     fn 统计按类别归类并把子会话并进根会话() {
         let dir = sessions_dir();
-        let list = scan_sessions(&dir);
+        let list = scan_sessions(&dir).unwrap();
         assert_eq!(list.len(), 2, "{list:?}");
         let root = list.iter().find(|usage| usage.id == "root").unwrap();
         assert_eq!(root.title, "title root");
@@ -320,7 +323,7 @@ mod tests {
         assert!(!dir.join("root.artifacts/a.png").exists());
         // 再清一次什么都不剩，也不报错
         assert_eq!(clean(&dir, &family, &[Kind::Screenshots, Kind::Outputs]).unwrap(), 0);
-        let usage = scan_sessions(&dir).into_iter().find(|usage| usage.id == "root").unwrap();
+        let usage = scan_sessions(&dir).unwrap().into_iter().find(|usage| usage.id == "root").unwrap();
         assert_eq!((usage.screenshots, usage.outputs, usage.checkpoints, usage.other), (0, 0, 40, 70));
         // 清不存在的会话是空操作
         assert_eq!(clean(&dir, &["nothing".to_owned()], &[Kind::Checkpoints]).unwrap(), 0);

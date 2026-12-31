@@ -7,6 +7,7 @@ mod sections;
 mod shards;
 mod store;
 
+pub use crate::storage::CleanupSettings;
 pub use presets::{
     DEEPSEEK_ID, PROTOCOL_ANTHROPIC, PROTOCOL_GEMINI, PROTOCOL_OPENAI_CHAT, PROTOCOL_OPENAI_RESPONSES, ProviderPreset,
     api_key_console_url, guess_limits, guess_model_info, guess_reasoning, guess_vision, is_sensitive_header,
@@ -52,6 +53,7 @@ pub struct Config {
     pub mcp: crate::mcp::McpSettings,
     /// 技能管理与多目录软链接同步设置。
     pub skills: SkillsSettings,
+    pub storage: CleanupSettings,
     pub ui: UiSettings,
     pub providers: IndexMap<String, ProviderEntry>,
     /// 路由组列表（虚拟模型 `group/<id>`）。放在最后：TOML 数组表要排在普通字段后面。

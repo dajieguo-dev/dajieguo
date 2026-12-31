@@ -94,6 +94,7 @@ pub(crate) struct AppShard {
     pub audit: AuditSettings,
     pub worktree: WorktreeSettings,
     pub skills: SkillsSettings,
+    pub storage: super::CleanupSettings,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -145,6 +146,7 @@ impl ShardData {
                 audit: c.audit.clone(),
                 worktree: c.worktree.clone(),
                 skills: c.skills.clone(),
+                storage: c.storage.clone(),
             }),
             ConfigShard::Ui => Self::Ui(UiShard { ui: c.ui.clone() }),
         }
@@ -186,6 +188,7 @@ impl ShardData {
                 c.audit = s.audit.clone();
                 c.worktree = s.worktree.clone();
                 c.skills = s.skills.clone();
+                c.storage = s.storage.clone();
             }
             Self::Ui(s) => c.ui = s.ui.clone(),
         }
@@ -252,6 +255,7 @@ pub(crate) fn changed_sections_in(id: ConfigShard, before: &Config, after: &Conf
             push("audit", before.audit != after.audit);
             push("worktree", before.worktree != after.worktree);
             push("skills", before.skills != after.skills);
+            push("storage", before.storage != after.storage);
         }
         ConfigShard::Ui => {
             push("ui", before.ui != after.ui);
@@ -326,6 +330,7 @@ mod tests {
         c.audit.enabled = true;
         c.worktree.enabled = false;
         c.skills.disabled = vec!["demo".into()];
+        c.storage.archived_days = 180;
         c.ui.theme = "dark".into();
         c.ui.sidebar_width = Some(310);
         c.routing.enabled = true;
@@ -338,7 +343,7 @@ mod tests {
         let cfg = populated_config();
         let full_doc: toml_edit::DocumentMut = toml_edit::ser::to_string(&cfg).unwrap().parse().unwrap();
         let expected_keys: Vec<String> = full_doc.iter().map(|(k, _)| k.to_string()).collect();
-        assert_eq!(expected_keys.len(), 24, "顶级键数量应与 Config 字段数一致：{expected_keys:?}");
+        assert_eq!(expected_keys.len(), 25, "顶级键数量应与 Config 字段数一致：{expected_keys:?}");
 
         let mut seen = Vec::new();
         for id in ConfigShard::ALL {
@@ -352,7 +357,7 @@ mod tests {
         for key in expected_keys {
             assert!(seen.contains(&key), "顶级键 {key} 没有归属任何分片");
         }
-        assert_eq!(seen.len(), 24);
+        assert_eq!(seen.len(), 25);
     }
 
     #[test]
@@ -424,6 +429,7 @@ mod tests {
                     after.audit.enabled = true;
                     after.worktree.enabled = false;
                     after.skills.disabled.push("x".into());
+                    after.storage.archived_days = 180;
                 }
                 ConfigShard::Ui => after.ui.theme = "dark".into(),
             }

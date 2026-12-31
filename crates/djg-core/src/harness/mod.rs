@@ -1331,6 +1331,14 @@ impl Harness {
         gates.entry(id.to_owned()).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
     }
 
+    /// 界面只载入转录时也保留一个引用，让存储维护跳过正在看的会话。
+    pub fn retain_session_view(&self, id: &str) -> Arc<dyn Send + Sync> {
+        let _loading = self.0.loading.read();
+        let gate = self.session_gate(id);
+        let _guard = gate.lock();
+        gate.clone()
+    }
+
     /// 浏览、搜索和导出不用常驻完整日志。已有写入者时直接借用内存快照，包含尚未保存的事件。
     /// 回调在读锁内执行，不能重入会话或存储。
     pub fn read_session(&self, id: &str, mut visit: impl FnMut(&SessionEvent)) -> Result<SessionMeta> {
@@ -1492,7 +1500,79 @@ impl Harness {
         let _loading = self.0.loading.write();
         let family = self.family_of(id);
         let _writers = family.iter().rev().map(|cid| self.0.store.claim(cid)).collect::<std::io::Result<Vec<_>>>()?;
-        for cid in &family {
+        self.delete_family(id, &family)
+    }
+
+    /// 在会话未被载入或写入时维护整个会话族。调用前可用 release_idle_sessions 回收闲置会话。
+    /// 先锁住根及所有子会话，再读最新元数据核对预览；维护期间不让本进程重新载入这些会话。
+    pub fn maintain_idle_session(
+        &self,
+        id: &str,
+        children: &[String],
+        eligible: impl Fn(&SessionMeta) -> bool,
+        delete: bool,
+        clean: impl FnOnce() -> std::io::Result<()>,
+    ) -> Result<bool> {
+        let Some(_loading) = self.0.loading.try_read() else { return Ok(false) };
+        let ids = || std::iter::once(id).chain(children.iter().map(String::as_str));
+        let gates: Vec<_> = ids().map(|cid| self.session_gate(cid)).collect();
+        let mut guards = Vec::new();
+        for gate in &gates {
+            let Some(guard) = gate.try_lock() else { return Ok(false) };
+            // 这里和 session_gates 各持一个引用。其他引用来自界面或正在加载的会话。
+            if Arc::strong_count(gate) > 2 {
+                return Ok(false);
+            }
+            guards.push(guard);
+        }
+        let sessions = self.0.sessions.lock();
+        if ids().any(|cid| sessions.contains_key(cid)) {
+            return Ok(false);
+        }
+        drop(sessions);
+        let active_jobs = self.0.jobs.active_sessions();
+        if ids().any(|cid| active_jobs.contains(cid) || self.0.store.writer_state(cid) != WriterState::Free) {
+            return Ok(false);
+        }
+        let mut writers = Vec::new();
+        for cid in ids() {
+            match self.0.store.claim(cid) {
+                Ok(writer) => writers.push(writer),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let Some(meta) = self.0.store.meta(id)? else { return Ok(false) };
+        if meta.id != id || meta.is_child() || !eligible(&meta) {
+            return Ok(false);
+        }
+        for cid in children {
+            let Some(child) = self.0.store.meta(cid)? else { return Ok(false) };
+            if child.id != *cid || !child.is_child() || child.root_id() != id || !child.pending_inputs.is_empty() {
+                return Ok(false);
+            }
+        }
+        if delete {
+            // 删除前探测日志损坏；只读元数据里的修复标志不会写盘。
+            for cid in ids() {
+                if self.0.store.scan(cid, &mut |_| {})?.is_none_or(|meta| meta.storage_needs_repair) {
+                    return Ok(false);
+                }
+            }
+            if !eligible(&meta) {
+                return Ok(false);
+            }
+            let mut family = children.to_vec();
+            family.push(id.to_owned());
+            self.delete_family(id, &family)?;
+        } else {
+            clean()?;
+        }
+        Ok(true)
+    }
+
+    fn delete_family(&self, id: &str, family: &[String]) -> Result<()> {
+        for cid in family {
             if let Some(session) = self.0.sessions.lock().remove(cid) {
                 session.mark_deleted();
             }

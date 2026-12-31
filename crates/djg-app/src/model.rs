@@ -135,6 +135,7 @@ pub struct SessionView {
     last_seq: u64,
     /// 用户消息里解码后的图片缓存：`(事件序号, 该消息内图片序号)` → 可直接渲染的图片。
     pub user_images: HashMap<(u64, usize), Arc<gpui_kit::Image>>,
+    _storage_guard: Arc<dyn Send + Sync>,
 }
 
 /// 恢复进输入框的文件附件草稿。
@@ -289,6 +290,9 @@ pub struct Model {
     pub unread_summaries: u32,
     /// 站内提醒变过几次（新增、已读、删除）：通知中心据此决定要不要重新取数。
     pub notes_rev: u64,
+    pub(crate) storage_cleanup_running: bool,
+    pub(crate) storage_cleanup_rev: u64,
+    pub(crate) storage_cleanup_error: Option<String>,
     /// 已经弹过系统通知的站内提醒；启动时已经躺在那里的不再弹。
     delivered_notes: HashSet<String>,
     /// 每个会话、以及每个项目的新对话草稿输入框里没发出去的文字。
@@ -436,6 +440,9 @@ impl Model {
             unread_notes,
             unread_summaries,
             notes_rev: 0,
+            storage_cleanup_running: false,
+            storage_cleanup_rev: 0,
+            storage_cleanup_error: None,
             delivered_notes,
             drafts: HashMap::new(),
             open: HashMap::new(),
@@ -535,6 +542,104 @@ impl Model {
         cfg!(target_os = "macos")
             && self.core.config.get().schedule.keep_running
             && (self.core.schedules.has_active() || self.has_activity())
+    }
+
+    /// 进程级定时检查，窗口关掉而应用还在运行时也会继续。仅正式桌面入口启动。
+    pub(crate) fn start_storage_cleanup(cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(60)).await;
+                if this
+                    .update(cx, |model, cx| {
+                        let settings = &model.core.config.get().storage;
+                        if settings.automatic && settings.has_rules() {
+                            model.run_storage_cleanup(None, cx);
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn storage_protected(&self) -> HashSet<String> {
+        let mut ids: HashSet<_> = self
+            .drafts
+            .iter()
+            .filter_map(|(key, text)| match key {
+                DraftKey::Session(id) if !text.is_empty() => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        ids.extend(self.chat.iter().cloned());
+        ids.extend(self.statuses.keys().cloned());
+        ids.extend(self.interactions.iter().map(|interaction| interaction.root_session_id().to_owned()));
+        ids
+    }
+
+    pub(crate) fn run_storage_cleanup(
+        &mut self,
+        plan: Option<djg_plugins::storage::CleanupPlan>,
+        cx: &mut Context<Self>,
+    ) {
+        use djg_plugins::storage;
+
+        if self.storage_cleanup_running {
+            return;
+        }
+        self.storage_cleanup_running = true;
+        let core = self.core.clone();
+        let protected = self.storage_protected();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    match plan {
+                        Some(plan) => storage::run_manual(&core, plan, &protected).map(Some),
+                        None => storage::run_due(&core, &protected, chrono::Utc::now()),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |model, cx| {
+                model.storage_cleanup_running = false;
+                match result {
+                    Ok(Some(status)) => {
+                        model.storage_cleanup_error = None;
+                        model.storage_cleanup_rev += 1;
+                        if let Some(run) = status.last_run.filter(|run| run.deleted > 0) {
+                            let mut order_changed = false;
+                            for id in run.deleted_ids {
+                                order_changed |= model.clear_deleted_session_ui(&id);
+                            }
+                            if order_changed {
+                                model.save_sidebar_layout();
+                            }
+                            model.refresh_note_counts();
+                            if model.layout_loaded {
+                                model.refresh_sessions();
+                                model.save_ui();
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        log::warn!("存储清理失败：{e}");
+                        let message = if e.kind() == std::io::ErrorKind::WouldBlock {
+                            ::djg_l10n::t!("另一个应用实例正在清理存储。").to_string()
+                        } else {
+                            e.to_string()
+                        };
+                        model.storage_cleanup_error = Some(message);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// 全局任务（不属于任何项目的对话）的工作文件夹。
@@ -1157,6 +1262,7 @@ impl Model {
             return true;
         }
         let harness = &self.core.harness;
+        let storage_guard = harness.retain_session_view(id);
         let project = || {
             let mut last_seq = 0;
             let mut transcript = Transcript::default();
@@ -1166,7 +1272,13 @@ impl Model {
                 collect_user_images(&mut user_images, e);
                 crate::rows::apply_event(&mut transcript, e);
             })?;
-            Ok::<_, djg_core::Error>(SessionView { meta, transcript, last_seq, user_images })
+            Ok::<_, djg_core::Error>(SessionView {
+                meta,
+                transcript,
+                last_seq,
+                user_images,
+                _storage_guard: storage_guard.clone(),
+            })
         };
         let Ok(mut view) = project() else { return false };
         if view.meta.storage_needs_repair && harness.loaded_meta(id).is_none() {
@@ -2805,6 +2917,15 @@ impl Model {
             log::warn!("清理会话的提醒失败：{e}");
         }
         self.refresh_note_counts();
+        if self.clear_deleted_session_ui(id) {
+            self.save_sidebar_layout();
+        }
+        self.refresh_sessions();
+        self.save_ui();
+        cx.notify();
+    }
+
+    fn clear_deleted_session_ui(&mut self, id: &str) -> bool {
         self.views.remove(id);
         self.drafts.remove(&DraftKey::Session(id.to_string()));
         let mut order_changed = false;
@@ -2813,13 +2934,8 @@ impl Model {
             list.retain(|item| item != id);
             order_changed |= list.len() != before;
         }
-        if order_changed {
-            self.save_sidebar_layout();
-        }
         self.forget_chat(id);
-        self.refresh_sessions();
-        self.save_ui();
-        cx.notify();
+        order_changed
     }
 
     pub fn pin_session(&mut self, id: &str, pinned: bool, cx: &mut Context<Self>) -> Result<(), String> {

@@ -285,8 +285,8 @@ fn tool_record(buf: &[u8]) -> bool {
     !ts.contains(&b'"') && matches!(fields.next(), Some(br#""type":"tool_result""# | br#""type":"tool_call""#))
 }
 
-fn valid_session_id(id: &str) -> bool {
-    !id.is_empty() && id != "." && id != ".." && !id.chars().any(|c| matches!(c, '/' | '\\' | '\0'))
+pub(crate) fn valid_session_id(id: &str) -> bool {
+    !id.is_empty() && id != "." && id != ".." && !id.chars().any(|c| matches!(c, '/' | '\\' | ':' | '\0'))
 }
 
 fn check_id(id: &str) -> io::Result<()> {
@@ -294,6 +294,22 @@ fn check_id(id: &str) -> io::Result<()> {
         Ok(())
     } else {
         Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid session id: {id:?}")))
+    }
+}
+
+fn remove_session_path(path: &std::path::Path) -> io::Result<()> {
+    let result = match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            // Windows 的目录链接要用 remove_dir；两种操作都只移除链接本身。
+            std::fs::remove_file(path).or_else(|_| std::fs::remove_dir(path))
+        }
+        Ok(_) => std::fs::remove_file(path),
+        Err(e) => Err(e),
+    };
+    match result {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
     }
 }
 
@@ -387,7 +403,14 @@ impl SessionStore for JsonlStore {
 
     fn meta(&self, id: &str) -> io::Result<Option<SessionMeta>> {
         check_id(id)?;
-        match std::fs::read_to_string(self.meta_path(id)) {
+        let path = self.meta_path(id);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid session metadata file")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        match std::fs::read_to_string(path) {
             Ok(text) => serde_json::from_str::<SessionMeta>(&text)
                 .map(Some)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
@@ -476,6 +499,16 @@ impl SessionStore for JsonlStore {
         if state.deleted {
             return Ok(());
         }
+        let artifacts = self.artifact_dir(id);
+        remove_session_path(&artifacts)?;
+        // 最后删元数据；前面的操作如果失败，列表仍能找到这个会话并重试。
+        for p in self
+            .backup_paths(id)
+            .into_iter()
+            .chain([self.dir.join(format!("{id}.jsonl.repair.tmp")), self.dir.join(format!("{id}.meta.json.tmp"))])
+        {
+            remove_session_path(&p)?;
+        }
         for p in [self.log_path(id), self.meta_path(id)] {
             match std::fs::remove_file(p) {
                 Ok(()) => {}
@@ -483,28 +516,9 @@ impl SessionStore for JsonlStore {
                 Err(e) => return Err(e),
             }
         }
-        // 同步清理修复备份与异常残留临时文件，避免已删除会话正文滞留磁盘
-        for p in self
-            .backup_paths(id)
-            .into_iter()
-            .chain([self.dir.join(format!("{id}.jsonl.repair.tmp")), self.dir.join(format!("{id}.meta.json.tmp"))])
-        {
-            match std::fs::remove_file(&p) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(_) if p.is_dir() => {
-                    let _ = std::fs::remove_dir_all(&p);
-                }
-                Err(e) => log::warn!("删除会话备份/临时文件 {} 失败：{e}", p.display()),
-            }
-        }
         state.deleted = true;
         state.log_file = None;
         state.snapshot = None;
-        let artifacts = self.artifact_dir(id);
-        if artifacts.exists() {
-            let _ = std::fs::remove_dir_all(artifacts);
-        }
         drop(state);
         drop(writer);
         self.states.lock().remove(id);

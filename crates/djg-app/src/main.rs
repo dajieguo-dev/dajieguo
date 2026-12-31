@@ -121,7 +121,11 @@ fn main() {
         gpui_kit::init(cx);
         gpui_kit::component::set_locale(djg_l10n::component_locale());
         theme::install(cx);
-        let model = cx.new(|cx| Model::new(core, cx));
+        let model = cx.new(|cx| {
+            let model = Model::new(core, cx);
+            Model::start_storage_cleanup(cx);
+            model
+        });
         shell::install(model.clone(), cx);
         if !(background && model.read(cx).stays_in_background()) {
             shell::open(model, cx);
