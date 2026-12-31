@@ -309,14 +309,16 @@ mod tests {
 
     #[test]
     fn 四级标签与颜色分支映射() {
-        assert_eq!(grade_label(VerificationGrade::Passed), "已通过");
-        assert_eq!(grade_label(VerificationGrade::Failed), "未通过");
-        assert_eq!(grade_label(VerificationGrade::Unverified), "未验证");
-        assert_eq!(grade_label(VerificationGrade::NeedsReview), "需人工检查");
-        assert_eq!(grade_tone(VerificationGrade::Passed), Tone::Good);
-        assert_eq!(grade_tone(VerificationGrade::Failed), Tone::Bad);
-        assert_eq!(grade_tone(VerificationGrade::Unverified), Tone::Quiet);
-        assert_eq!(grade_tone(VerificationGrade::NeedsReview), Tone::Warn);
+        ::djg_l10n::with_locale("zh-CN", || {
+            assert_eq!(grade_label(VerificationGrade::Passed), "已通过");
+            assert_eq!(grade_label(VerificationGrade::Failed), "未通过");
+            assert_eq!(grade_label(VerificationGrade::Unverified), "未验证");
+            assert_eq!(grade_label(VerificationGrade::NeedsReview), "需人工检查");
+            assert_eq!(grade_tone(VerificationGrade::Passed), Tone::Good);
+            assert_eq!(grade_tone(VerificationGrade::Failed), Tone::Bad);
+            assert_eq!(grade_tone(VerificationGrade::Unverified), Tone::Quiet);
+            assert_eq!(grade_tone(VerificationGrade::NeedsReview), Tone::Warn);
+        });
     }
 
     #[test]
@@ -381,23 +383,25 @@ mod tests {
 
     #[test]
     fn 通知正文附耗时验证摘要或失败原因() {
-        let facts = CompletionNoticeFacts {
-            task_name: "日报".into(),
-            duration_ms: Some(2500),
-            verification_summary: "测试未全通过".into(),
-            passed_cases: 3,
-            total_cases: 4,
-            failure_reason: "命令退出码非零".into(),
-            ..Default::default()
-        };
-        let passed = completion_notice_body(CompletionNoticeKind::VerifiedPassed, &facts);
-        assert!(passed.contains("3/4") && passed.contains("日报"));
-        let failed = completion_notice_body(CompletionNoticeKind::VerificationFailed, &facts);
-        assert!(failed.contains("测试未全通过") && failed.contains(&kit::duration_ms(2500)));
-        let intervene = completion_notice_body(
-            CompletionNoticeKind::NeedsIntervention,
-            &CompletionNoticeFacts { verification_summary: String::new(), ..facts },
-        );
-        assert!(intervene.contains("命令退出码非零"));
+        ::djg_l10n::with_locale("zh-CN", || {
+            let facts = CompletionNoticeFacts {
+                task_name: "日报".into(),
+                duration_ms: Some(2500),
+                verification_summary: "测试未全通过".into(),
+                passed_cases: 3,
+                total_cases: 4,
+                failure_reason: "命令退出码非零".into(),
+                ..Default::default()
+            };
+            let passed = completion_notice_body(CompletionNoticeKind::VerifiedPassed, &facts);
+            assert!(passed.contains("3/4") && passed.contains("日报"));
+            let failed = completion_notice_body(CompletionNoticeKind::VerificationFailed, &facts);
+            assert!(failed.contains("测试未全通过") && failed.contains(&kit::duration_ms(2500)));
+            let intervene = completion_notice_body(
+                CompletionNoticeKind::NeedsIntervention,
+                &CompletionNoticeFacts { verification_summary: String::new(), ..facts },
+            );
+            assert!(intervene.contains("命令退出码非零"));
+        });
     }
 }

@@ -19,6 +19,7 @@ struct State {
 fn destination(folder: &Path, suggested: &Path) -> Option<PathBuf> {
     let name = suggested.file_name()?.to_str()?;
     if !folder.is_absolute()
+        || suggested.components().any(|c| matches!(c, std::path::Component::Prefix(_)))
         || name.starts_with('.')
         || name.contains(['/', '\\', ':'])
         || name.chars().any(char::is_control)

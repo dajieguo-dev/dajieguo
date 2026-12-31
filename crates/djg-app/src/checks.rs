@@ -1163,28 +1163,30 @@ mod checks_extra_tests {
 
     #[test]
     fn why_not_explains_group_running_and_workspace_problems_in_priority_order() {
-        let tmp = TempDir::new();
-        let mut grouped = read_only_task(&tmp.0);
-        grouped.workflow = Some(WorkflowMember::new("g1", "早检"));
-        grouped.last_run = Some(crate::testkit::run("r1", RunStatus::Running, "s1", ""));
-        assert_eq!(why_not(&grouped).as_deref(), Some("已在检查组「早检」里"));
+        ::djg_l10n::with_locale("zh-CN", || {
+            let tmp = TempDir::new();
+            let mut grouped = read_only_task(&tmp.0);
+            grouped.workflow = Some(WorkflowMember::new("g1", "早检"));
+            grouped.last_run = Some(crate::testkit::run("r1", RunStatus::Running, "s1", ""));
+            assert_eq!(why_not(&grouped).as_deref(), Some("已在检查组「早检」里"));
 
-        let mut running = read_only_task(&tmp.0);
-        running.last_run = Some(crate::testkit::run("r2", RunStatus::Running, "s2", ""));
-        assert_eq!(why_not(&running).as_deref(), Some("正在运行"));
-        running.last_run = Some(crate::testkit::run("r3", RunStatus::Done, "s2", "ok"));
-        assert_eq!(why_not(&running), None);
+            let mut running = read_only_task(&tmp.0);
+            running.last_run = Some(crate::testkit::run("r2", RunStatus::Running, "s2", ""));
+            assert_eq!(why_not(&running).as_deref(), Some("正在运行"));
+            running.last_run = Some(crate::testkit::run("r3", RunStatus::Done, "s2", "ok"));
+            assert_eq!(why_not(&running), None);
 
-        let mut no_dir = read_only_task(&tmp.0);
-        no_dir.workspace = None;
-        assert_eq!(why_not(&no_dir).as_deref(), Some("没有指定项目文件夹"));
-        let missing = tmp.0.join("missing");
-        let mut bad_dir = read_only_task(&missing);
-        assert_eq!(why_not(&bad_dir).as_deref(), Some("项目文件夹不存在"));
-        let file = tmp.0.join("plain-file");
-        std::fs::write(&file, b"x").unwrap();
-        bad_dir.workspace = Some(file.to_string_lossy().to_string());
-        assert_eq!(why_not(&bad_dir).as_deref(), Some("项目文件夹不存在"));
+            let mut no_dir = read_only_task(&tmp.0);
+            no_dir.workspace = None;
+            assert_eq!(why_not(&no_dir).as_deref(), Some("没有指定项目文件夹"));
+            let missing = tmp.0.join("missing");
+            let mut bad_dir = read_only_task(&missing);
+            assert_eq!(why_not(&bad_dir).as_deref(), Some("项目文件夹不存在"));
+            let file = tmp.0.join("plain-file");
+            std::fs::write(&file, b"x").unwrap();
+            bad_dir.workspace = Some(file.to_string_lossy().to_string());
+            assert_eq!(why_not(&bad_dir).as_deref(), Some("项目文件夹不存在"));
+        });
     }
 
     #[test]
@@ -1200,11 +1202,13 @@ mod checks_extra_tests {
 
     #[test]
     fn day_title_formats_today_yesterday_and_other_dates() {
-        let today = Local::now().date_naive();
-        assert_eq!(day_title(today), format!("今天（{}）", today.format("%m-%d")));
-        let yesterday = today - chrono::TimeDelta::days(1);
-        assert_eq!(day_title(yesterday), format!("昨天（{}）", yesterday.format("%m-%d")));
-        let old = NaiveDate::from_ymd_opt(2001, 2, 3).unwrap();
-        assert_eq!(day_title(old), "2001-02-03");
+        ::djg_l10n::with_locale("zh-CN", || {
+            let today = Local::now().date_naive();
+            assert_eq!(day_title(today), format!("今天（{}）", today.format("%m-%d")));
+            let yesterday = today - chrono::TimeDelta::days(1);
+            assert_eq!(day_title(yesterday), format!("昨天（{}）", yesterday.format("%m-%d")));
+            let old = NaiveDate::from_ymd_opt(2001, 2, 3).unwrap();
+            assert_eq!(day_title(old), "2001-02-03");
+        });
     }
 }

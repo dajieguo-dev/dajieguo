@@ -87,7 +87,7 @@ fn 预览后同大小替换且_mtime_相同的文件被识别并跳过() {
 
     // 同大小覆盖并恢复相同 mtime：inode 与内容采样指纹都会变
     fs::write(&original, b"new").unwrap();
-    fs::File::open(&original).unwrap().set_modified(original_mtime).unwrap();
+    fs::File::options().write(true).open(&original).unwrap().set_modified(original_mtime).unwrap();
     // 确认大小和 mtime 确实与计划时一致（模拟审查复现条件）
     assert_eq!(fs::metadata(&original).unwrap().modified().unwrap(), original_mtime);
     assert_eq!(fs::metadata(&original).unwrap().len(), 3);

@@ -807,7 +807,7 @@ mod tests {
         let mut raw = healthy_raw();
         raw.jsonl_bad_lines = 2;
         raw.jsonl_first_bad_line = Some(5);
-        let items = evaluate_health(&raw);
+        let items = ::djg_l10n::with_locale("zh-CN", || evaluate_health(&raw));
         assert_eq!(items[1].level, HealthLevel::Error);
         assert!(items[1].detail.contains("第 5 行"));
 
@@ -846,7 +846,7 @@ mod tests {
             queue_paused: true,
             waiting_approvals: 1,
         };
-        let items = evaluate_health(&raw);
+        let items = ::djg_l10n::with_locale("zh-CN", || evaluate_health(&raw));
         assert_eq!(items[0].kind, HealthKind::AbnormalExit);
         assert_eq!(items[1].kind, HealthKind::LogCorruption);
         assert_eq!(items[2].kind, HealthKind::MissingAttachments);
@@ -940,15 +940,25 @@ mod ui_smoke_tests {
 
         // 失败重试副作用确认弹窗（不点确认，只核对文案与弹窗存在）
         let handle = window;
-        cx.update_window(handle, |_, window, cx| {
-            crate::result_card::request_retry(model.clone(), String::new(), None, Some(task_id.clone()), 0, window, cx);
-        })
-        .unwrap();
-        open_and_draw(cx);
-        assert!(dialog_open(cx, window));
-        let last = crate::kit::LAST_CONFIRM.with(|c| c.borrow().clone()).unwrap_or_default();
-        assert!(last.1.contains("再次写入或叠加"), "retry confirm text should warn about side effects: {last:?}");
-        assert!(last.1.contains("check") || !last.1.contains("无提示词摘要"), "prompt excerpt included: {last:?}");
+        ::djg_l10n::with_locale("zh-CN", || {
+            cx.update_window(handle, |_, window, cx| {
+                crate::result_card::request_retry(
+                    model.clone(),
+                    String::new(),
+                    None,
+                    Some(task_id.clone()),
+                    0,
+                    window,
+                    cx,
+                );
+            })
+            .unwrap();
+            open_and_draw(cx);
+            assert!(dialog_open(cx, window));
+            let last = crate::kit::LAST_CONFIRM.with(|c| c.borrow().clone()).unwrap_or_default();
+            assert!(last.1.contains("再次写入或叠加"), "retry confirm text should warn about side effects: {last:?}");
+            assert!(last.1.contains("check") || !last.1.contains("无提示词摘要"), "prompt excerpt included: {last:?}");
+        });
         cx.update_window(window, |_, window, cx| window.close_all_dialogs(cx)).unwrap();
 
         // 运行对比与定时任务生命周期与诊断包

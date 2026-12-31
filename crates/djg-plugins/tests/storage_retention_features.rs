@@ -46,7 +46,7 @@ impl Rig {
         fs::write(&path, content).unwrap();
         if age_secs > 0 {
             let t = SystemTime::now() - Duration::from_secs(age_secs);
-            fs::File::open(&path).unwrap().set_modified(t).unwrap();
+            fs::File::options().write(true).open(&path).unwrap().set_modified(t).unwrap();
         }
         path
     }

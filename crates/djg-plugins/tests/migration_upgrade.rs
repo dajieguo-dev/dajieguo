@@ -292,6 +292,13 @@ fn 旧版会话_jsonl_与_meta_缺新字段默认补齐_追加后旧行逐字节
 }
 
 fn extract_const_sql(src: &str, name: &str) -> String {
+    let normalized;
+    let src = if src.contains("\r\n") {
+        normalized = src.replace("\r\n", "\n");
+        &normalized[..]
+    } else {
+        src
+    };
     let marker = format!("const {name}: &str = \"");
     let start = src.find(&marker).unwrap_or_else(|| panic!("missing SQL constant {name}")) + marker.len();
     let end = src[start..].find("\";\n").unwrap_or_else(|| panic!("unterminated SQL constant {name}")) + start;

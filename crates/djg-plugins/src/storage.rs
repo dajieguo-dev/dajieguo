@@ -185,6 +185,8 @@ fn artifacts_signature(artifacts: &Path) -> Vec<String> {
 }
 
 fn session_signature(files: &[(String, u64, u64)], artifacts: Option<&Path>) -> String {
+    let mut files: Vec<_> = files.iter().collect();
+    files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     let mut text = String::new();
     for (name, len, mtime) in files {
         text.push_str(&format!("f:{name}:{len}:{mtime}\n"));

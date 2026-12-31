@@ -58,7 +58,7 @@ async function withTemp(t, fn) {
   try {
     return await fn(dir);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 150 });
   }
 }
 

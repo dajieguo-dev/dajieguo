@@ -1958,6 +1958,9 @@ impl Agent {
                 }
                 StreamEnd::Failed(err) => {
                     self.live(LiveEvent::Reset);
+                    if cancel.is_cancelled() {
+                        return StepOutcome::Interrupted;
+                    }
                     if stale_context.load(Ordering::Relaxed) && context_refreshes < 2 {
                         context_refreshes += 1;
                         continue;

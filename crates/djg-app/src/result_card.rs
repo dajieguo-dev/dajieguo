@@ -928,7 +928,7 @@ mod tests {
         assert_eq!(side.exec_breakdown, vec![("bash".to_owned(), 4)]);
         assert_eq!(side.prompt_excerpt, "生成报表");
 
-        let msg = retry_side_effect_message(&side);
+        let msg = ::djg_l10n::with_locale("zh-CN", || retry_side_effect_message(&side));
         assert!(msg.contains("a.rs") && msg.contains("sub/c.rs"));
         assert!(msg.contains("5") && msg.contains("bash: 4"));
         assert!(msg.contains("再次写入或叠加"));
@@ -940,7 +940,8 @@ mod tests {
         let side = retry_side_effect_summary(None, "重新跑一遍部署脚本");
         assert!(side.edited_files.is_empty());
         assert_eq!(side.prompt_excerpt, "重新跑一遍部署脚本");
-        assert!(retry_side_effect_message(&side).contains("无记录到的文件改动"));
+        let msg = ::djg_l10n::with_locale("zh-CN", || retry_side_effect_message(&side));
+        assert!(msg.contains("无记录到的文件改动"));
     }
 
     #[test]

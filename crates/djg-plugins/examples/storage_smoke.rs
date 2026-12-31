@@ -84,7 +84,12 @@ fn write_aged(dir: &Path, name: &str, content: &[u8], age_secs: u64) -> PathBuf 
     fs::write(&path, content).expect("write artifact");
     if age_secs > 0 {
         let t = SystemTime::now() - Duration::from_secs(age_secs);
-        fs::File::open(&path).expect("open artifact").set_modified(t).expect("set artifact mtime");
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .expect("open artifact")
+            .set_modified(t)
+            .expect("set artifact mtime");
     }
     path
 }

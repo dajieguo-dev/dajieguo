@@ -269,7 +269,7 @@ fn write_sse(stream: &mut TcpStream, body: &Value) -> bool {
     stream.write_all(chunk.as_bytes()).is_ok()
 }
 
-fn model_conn(mut stream: TcpStream, server: &ModelServer, done_text: &str, usage: bool) {
+fn model_conn(mut stream: TcpStream, stop: &AtomicBool, aborted: &AtomicBool, done_text: &str, usage: bool) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
     let req = read_http_request(&mut stream);
@@ -281,27 +281,37 @@ fn model_conn(mut stream: TcpStream, server: &ModelServer, done_text: &str, usag
         return;
     }
     if req.contains("flood") {
-        // 持续推送大量增量，直到客户端取消断开连接（写失败）。
-        for _ in 0..50_000u32 {
-            if server.stop.load(Ordering::SeqCst) {
+        // 持续推送互不重复的大量增量，避免触发复读保护，直到客户端取消断开连接（写失败）。
+        for i in 0..50_000u32 {
+            if stop.load(Ordering::SeqCst) {
                 return;
             }
-            let body = json!({
-                "id": "flood", "object": "chat.completion.chunk",
-                "choices": [{"index": 0, "delta": {"content": "0123456789abcdef0123456789abcdef"}}]
-            });
             let mut out = String::new();
-            for _ in 0..16 {
+            for j in 0..16 {
+                let body = json!({
+                    "id": "flood", "object": "chat.completion.chunk",
+                    "choices": [{"index": 0, "delta": {"content": format!("{i:08}-{j:02}-0123456789abcdef")}}]
+                });
                 out.push_str(&format!("data: {body}\n\n"));
             }
-            match stream.write_all(out.as_bytes()) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {
-                    continue;
-                }
-                Err(_) => {
-                    server.aborted.store(true, Ordering::SeqCst);
-                    return;
+            let bytes = out.as_bytes();
+            let mut pos = 0;
+            while pos < bytes.len() {
+                match stream.write(&bytes[pos..]) {
+                    Ok(0) => {
+                        aborted.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                    Ok(n) => pos += n,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut =>
+                    {
+                        continue;
+                    }
+                    Err(_) => {
+                        aborted.store(true, Ordering::SeqCst);
+                        return;
+                    }
                 }
             }
             std::thread::sleep(Duration::from_millis(1));
@@ -340,18 +350,15 @@ fn start_model_server(done_text: &'static str, usage: bool) -> (ModelServer, Str
     let stop = server.stop.clone();
     let aborted = server.aborted.clone();
     std::thread::spawn(move || {
-        let server = ModelServer { port, stop, aborted };
-        while !server.stop.load(Ordering::SeqCst) {
+        while !stop.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((stream, _)) => {
-                    let handle =
-                        ModelServer { port: server.port, stop: server.stop.clone(), aborted: server.aborted.clone() };
-                    std::thread::spawn(move || model_conn(stream, &handle, done_text, usage));
+                    let (stop, aborted) = (stop.clone(), aborted.clone());
+                    std::thread::spawn(move || model_conn(stream, &stop, &aborted, done_text, usage));
                 }
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                Err(_) => {
                     std::thread::sleep(Duration::from_millis(5));
                 }
-                Err(_) => break,
             }
         }
     });

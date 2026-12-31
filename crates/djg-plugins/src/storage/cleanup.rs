@@ -568,7 +568,15 @@ fn root_identity(dir: &Path) -> Option<String> {
     }
     #[cfg(not(unix))]
     {
-        fs::canonicalize(dir).ok().map(|p| p.to_string_lossy().into_owned())
+        let canonical = fs::canonicalize(dir).ok()?;
+        let meta = fs::metadata(dir).ok()?;
+        let created = meta
+            .created()
+            .ok()
+            .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        Some(format!("{}:{created}", canonical.to_string_lossy()))
     }
 }
 

@@ -89,6 +89,24 @@ macro_rules! t {
 
 static CURRENT: AtomicU8 = AtomicU8::new(SOURCE as u8);
 
+thread_local! {
+    static LOCALE_OVERRIDE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// 在当前线程临时使用指定语言执行闭包（不改动其他线程的全局语言），用于断言文案的测试。
+#[doc(hidden)]
+pub fn with_locale<T>(code: &str, f: impl FnOnce() -> T) -> T {
+    let Some(ix) = resolve(code) else { return f() };
+    struct Restore(Option<usize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LOCALE_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(LOCALE_OVERRIDE.with(|c| c.replace(Some(ix))));
+    f()
+}
+
 static TABLES: [OnceLock<Option<HashMap<String, String>>>; LANGUAGES.len()] =
     [const { OnceLock::new() }; LANGUAGES.len()];
 
@@ -124,7 +142,7 @@ pub fn language() -> Language {
 }
 
 fn current() -> usize {
-    CURRENT.load(Ordering::Relaxed) as usize
+    LOCALE_OVERRIDE.with(|c| c.get()).unwrap_or_else(|| CURRENT.load(Ordering::Relaxed) as usize)
 }
 
 /// 当前语言的代码（`zh-CN`、`en`、`pt-BR`……）。
