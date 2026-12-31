@@ -569,11 +569,28 @@ async fn 每轮验证读到本轮文件_下一轮在取证后启动_其他会话
             assert_eq!(client.cancel_run(&session.id, a_id), ControlResult::AlreadyDone);
             assert!(agent.try_start_user(vec![Part::text("C")]).unwrap().is_none());
 
+            let withdrawn = agent.submit_tracked_user(vec![Part::text("C")], true).unwrap();
+            let queued = agent.queued_messages();
+            agent.reorder_queued(queued[1].id, queued[0].id).unwrap();
+            assert_eq!(agent.queued_messages()[0].id, queued[1].id);
+            assert!(agent.cancel_queued(queued[1].id).unwrap().is_some());
+            assert!(withdrawn.await.is_err());
+
             // 另一会话在自己的工作区独立完成。
             let other_project = ShippingProject::new().unwrap();
             let other = client.new_session(other_project.workspace().into()).unwrap();
             assert_eq!(client.run_text(&other.id, "other").await.unwrap().status, RunStatus::Done);
+            if reverse {
+                agent.pause();
+                assert!(agent.queue_paused());
+            }
             release_verification.send(()).unwrap();
+            if reverse {
+                agent.wait_idle().await;
+                assert_eq!(tool.calls.load(Ordering::SeqCst), 1);
+                assert_eq!(agent.queued_messages().len(), 1);
+                agent.start_queued(None).unwrap();
+            }
 
             tokio::select! {
                 _ = second.wait_entered() => {}
