@@ -656,6 +656,7 @@ async fn complete_text_maps_non_stop_finish_reasons_and_cancellation() {
         "ok"
     );
 
+    let seen_before = mock.seen.lock().len();
     let pre_cancelled = CancellationToken::new();
     pre_cancelled.cancel();
     let cancelled = tokio::time::timeout(
@@ -674,6 +675,7 @@ async fn complete_text_maps_non_stop_finish_reasons_and_cancellation() {
     .await
     .unwrap();
     assert!(matches!(cancelled, Err(LlmError::Cancelled)));
+    assert_eq!(mock.seen.lock().len(), seen_before);
     h.shutdown();
 }
 

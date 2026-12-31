@@ -288,20 +288,22 @@ async fn 灾难性命令全模式拒绝且不被允许规则覆盖() {
     let f = Fixture::new(true);
     f.config.update(|c| c.permissions.allow = vec!["bash:rm".into(), "bash:dd".into(), "bash:sudo".into()]).unwrap();
 
-    let catastrophic = [
+    let mut catastrophic = vec![
         "rm -rf /",
         "rm -rf /*",
         "rm -rf ~",
         "rm -rf ~/",
         "rm -rf $HOME",
         "sudo -u root rm -rf /",
-        "sudo -u root -H rm -rf /System",
-        "rm -rf /usr",
         "dd if=/dev/zero of=/dev/disk0",
         "mkfs.ext4 /dev/sda1",
         "newfs_hfs /dev/disk0s1",
         "diskutil eraseDisk APFS X /dev/disk0",
     ];
+    #[cfg(unix)]
+    catastrophic.extend(["sudo -u root -H rm -rf /System", "rm -rf /usr"]);
+    #[cfg(windows)]
+    catastrophic.extend(["sudo -u root -H rm -rf C:", "rm -rf C:/Users"]);
     for cmd in catastrophic {
         for (mode, sandbox) in [
             (PermissionMode::Ask, SandboxMode::WorkspaceWrite),

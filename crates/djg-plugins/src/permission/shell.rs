@@ -424,9 +424,9 @@ fn trusted_dir(cmd: &str) -> bool {
     if !cmd.contains('/') {
         return true;
     }
-    // 先做词法归一化，避免 /usr/bin/../tmp/... 靠字符串前缀混进可信目录
+    // 先做词法归一化，避免 /usr/bin/../tmp/... 靠字符串前缀混进可信目录；Windows 下统一成正斜杠再比对
     let normalized = lexical_normalize(cmd);
-    let text = normalized.to_string_lossy();
+    let text = normalized.to_string_lossy().replace('\\', "/");
     ["/bin/", "/usr/bin/", "/usr/local/bin/", "/opt/homebrew/bin/", "/usr/sbin/", "/sbin/"]
         .iter()
         .any(|d| text.starts_with(d))

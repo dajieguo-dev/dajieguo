@@ -962,8 +962,12 @@ impl Harness {
         cancel: &CancellationToken,
         validate: &(dyn Fn(&ProviderConfig, &LlmRequest) -> Result<(), LlmError> + Sync),
     ) -> std::result::Result<TextCompletion, LlmError> {
+        if cancel.is_cancelled() {
+            return Err(LlmError::Cancelled);
+        }
         let idle = Duration::from_secs(self.settings().idle_timeout_secs.max(10));
         let mut stream = tokio::select! {
+            biased;
             _ = cancel.cancelled() => return Err(LlmError::Cancelled),
             s = self.llm_stream(session, model, purpose, attempt, req, false, validate) => s?,
         };
@@ -972,6 +976,7 @@ impl Harness {
         let mut tools = false;
         loop {
             let next = tokio::select! {
+                biased;
                 _ = cancel.cancelled() => return Err(LlmError::Cancelled),
                 n = tokio::time::timeout(idle, stream.next()) => n,
             };
