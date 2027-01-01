@@ -5436,5 +5436,8 @@
  "默认在通用工作文件夹开始，支持 PDF 与 Office 文档": "Démarre par défaut dans un dossier de travail générique, avec prise en charge des fichiers PDF et Office",
  "（已按上限截断：最多显示 {} 行、{} 列）": "(Tronqué à la limite : affichage d'au plus {} lignes et {} colonnes)",
  "（还有后续内容：下次调用请传 offset={} 继续读取。）": "(Contenu restant : passez offset={} au prochain appel pour poursuivre la lecture.)",
- "对话还很短，没有可以压缩的内容。": "La conversation est encore trop courte pour compacter le contexte."
+ "对话还很短，没有可以压缩的内容。": "La conversation est encore trop courte pour compacter le contexte.",
+ "已核对": "Vérifié",
+ "标为已核对": "Marquer comme vérifié",
+ "操作断点已变化，请刷新后再核对。": "Le point de reprise a changé. Actualisez-le avant de le vérifier."
 }

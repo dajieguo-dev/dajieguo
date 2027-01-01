@@ -5436,5 +5436,8 @@
   "请退出此对话的独立浏览器，再更改浏览器身份。": "Quit the isolated browser for this conversation before changing its identity.",
   "这项操作会控制本对话的独立浏览器窗口。它使用此对话的浏览器身份。": "This action controls the isolated browser window using this conversation’s browser identity.",
   "需要独立窗口时，可以指定 Chrome 或 Edge。默认使用临时身份，可在对话的「操作进度」中保留登录。手动接管后，恢复控制需要单独批准，全自动模式会拒绝恢复。": "Specify Chrome or Edge for a separate window. The default identity is temporary. You can keep sign-ins in Automation progress. Resuming after handoff requires approval and is blocked in automatic mode.",
-  "对话还很短，没有可以压缩的内容。": "The conversation is still too short to compact."
+  "对话还很短，没有可以压缩的内容。": "The conversation is still too short to compact.",
+  "已核对": "Reviewed",
+  "标为已核对": "Mark reviewed",
+  "操作断点已变化，请刷新后再核对。": "The checkpoint has changed. Refresh it before reviewing."
 }

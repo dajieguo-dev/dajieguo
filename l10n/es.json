@@ -5436,5 +5436,8 @@
  "默认在通用工作文件夹开始，支持 PDF 与 Office 文档": "Empieza por defecto en una carpeta de trabajo general, con compatibilidad con documentos PDF y Office",
  "（已按上限截断：最多显示 {} 行、{} 列）": "(Truncado al límite: se muestran como máximo {} filas y {} columnas)",
  "（还有后续内容：下次调用请传 offset={} 继续读取。）": "(Queda más contenido: pasa offset={} en la próxima llamada para seguir leyendo.)",
- "对话还很短，没有可以压缩的内容。": "La conversación todavía es demasiado corta para compactar."
+ "对话还很短，没有可以压缩的内容。": "La conversación todavía es demasiado corta para compactar.",
+ "已核对": "Revisado",
+ "标为已核对": "Marcar como revisado",
+ "操作断点已变化，请刷新后再核对。": "El punto de recuperación ha cambiado. Actualízalo antes de revisarlo."
 }

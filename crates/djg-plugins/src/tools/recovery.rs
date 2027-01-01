@@ -22,11 +22,13 @@ pub struct Record {
     pub completed: usize,
     pub state: String,
     pub tab_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed_at: Option<i64>,
 }
 
 impl Record {
     pub fn needs_review(&self) -> bool {
-        self.state != "completed"
+        self.state != "completed" && self.reviewed_at.is_none()
     }
 
     pub fn review_step(&self) -> Option<usize> {
@@ -54,6 +56,52 @@ fn load(path: &Path) -> Result<Vec<Record>, String> {
 pub fn automation_history(dir: &Path, session: &str) -> Result<Vec<Record>, String> {
     let path = timeline_file(dir, session).ok_or_else(storage_error)?;
     load(&path)
+}
+
+/// 用户在核对实际结果后确认。只有界面读取的那个版本仍然存在时才写入确认。
+pub fn acknowledge_checkpoint(dir: &Path, session: &str, expected: &Record) -> Result<(), String> {
+    let path = timeline_file(dir, session).ok_or_else(storage_error)?;
+    let _lock = lock_timeline(&path)?;
+    let mut history = load(&path)?;
+    let record = history.iter_mut().find(|record| record.id == expected.id);
+    match record {
+        Some(record) if record == expected && record.needs_review() => {
+            record.reviewed_at = Some(chrono::Utc::now().timestamp());
+            write_timeline(&path, &history)
+        }
+        // 同一个断点已被确认时，重复点击不再写入。
+        Some(record) if record.reviewed_at.is_some() => Ok(()),
+        _ => Err(::djg_l10n::t!("操作断点已变化，请刷新后再核对。").into()),
+    }
+}
+
+fn lock_timeline(path: &Path) -> Result<std::fs::File, String> {
+    let parent = path.parent().ok_or_else(storage_error)?;
+    std::fs::create_dir_all(parent).map_err(|_| storage_error())?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path.with_extension("lock"))
+        .map_err(|_| storage_error())?;
+    crate::atomic::lock_with_grace(&lock, std::time::Duration::from_millis(200)).map_err(|_| storage_error())?;
+    Ok(lock)
+}
+
+fn write_timeline(path: &Path, history: &[Record]) -> Result<(), String> {
+    let data = serde_json::to_vec(history).map_err(|_| storage_error())?;
+    crate::atomic::write_private_atomic(path, &data).map_err(|_| storage_error())
+}
+
+fn trim_history(history: &mut Vec<Record>) {
+    while history.len() > HISTORY_LIMIT {
+        // 先回收已处理的旧记录，同时保留各后端最近一条，供 recover 查找。
+        let has_later =
+            |index: usize, record: &Record| history[index + 1..].iter().any(|later| later.backend == record.backend);
+        let oldest = history.iter().enumerate().position(|(i, r)| !r.needs_review() && has_later(i, r));
+        let superseded = || history.iter().enumerate().position(|(i, r)| has_later(i, r));
+        history.remove(oldest.or_else(superseded).unwrap_or(0));
+    }
 }
 
 fn file(dir: &Path, session: &str, backend: &str) -> Option<PathBuf> {
@@ -130,6 +178,7 @@ impl Journal {
                 completed: 0,
                 state: String::new(),
                 tab_id: None,
+                reviewed_at: None,
             },
         }
     }
@@ -142,28 +191,16 @@ impl Journal {
         self.record.state = state.into();
         self.record.updated_at = chrono::Utc::now().timestamp();
         if let Some(timeline) = &self.timeline {
-            let parent = timeline.parent().ok_or_else(storage_error)?;
-            std::fs::create_dir_all(parent).map_err(|_| storage_error())?;
-            // 多窗口或多个应用实例都要在同一个会话文件内追加，避免覆盖其他工具的断点。
-            let lock = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(timeline.with_extension("lock"))
-                .map_err(|_| storage_error())?;
-            crate::atomic::lock_with_grace(&lock, std::time::Duration::from_millis(200))
-                .map_err(|_| storage_error())?;
+            // 执行和人工确认共用文件锁，避免并发覆盖。
+            let _lock = lock_timeline(timeline)?;
             let mut history = load(timeline)?;
             if let Some(saved) = history.iter_mut().find(|record| record.id == self.record.id) {
                 saved.clone_from(&self.record);
             } else {
                 history.push(self.record.clone());
-                if history.len() > HISTORY_LIMIT {
-                    history.drain(..history.len() - HISTORY_LIMIT);
-                }
+                trim_history(&mut history);
             }
-            let data = serde_json::to_vec(&history).map_err(|_| storage_error())?;
-            return crate::atomic::write_private_atomic(timeline, &data).map_err(|_| storage_error());
+            return write_timeline(timeline, &history);
         }
         let data = serde_json::to_vec(&self.record).map_err(|_| storage_error())?;
         crate::atomic::write_private_atomic(path, &data).map_err(|_| storage_error())
@@ -260,7 +297,7 @@ fn render_record(record: Record, backend: &str) -> Result<Value, String> {
     let uncertain = matches!(record.state.as_str(), "in_flight" | "unconfirmed");
     Ok(json!({
         "backend":backend,"checkpoint":record.id,"state":record.state,"updated_at":record.updated_at,
-        "actions":record.actions,"completed_steps":record.completed,
+        "actions":record.actions,"completed_steps":record.completed,"reviewed_at":record.reviewed_at,
         "review_step": record.review_step(),
         "first_not_started":(record.completed+usize::from(uncertain)<record.actions.len()).then_some(record.completed+1+usize::from(uncertain)),
         "same_process":same,"tab_id":record.tab_id.filter(|_|same),
@@ -318,6 +355,34 @@ mod tests {
         let status = recover(&dir, &dir, "one", "computer", None).unwrap();
         assert_eq!(status["actions"], json!(["key"]));
         assert_eq!(status["state"], "unconfirmed");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[tokio::test]
+    async fn 已核对状态持久化且历史优先保留待核对记录() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let mut pending = Journal::new(&dir, "one", "chrome", &[json!({"action":"click"})]);
+        pending.timeline = timeline_file(&dir, "one");
+        let _ = pending.step(0, async { ToolOutput::err("uncertain") }).await;
+        let first = automation_history(&dir, "one").unwrap().pop().unwrap();
+        for _ in 0..HISTORY_LIMIT + 2 {
+            let mut done = Journal::new(&dir, "one", "computer", &[json!({"action":"open_app"})]);
+            done.timeline = timeline_file(&dir, "one");
+            assert!(!done.step(0, async { ToolOutput::ok("done") }).await.is_error);
+        }
+        let history = automation_history(&dir, "one").unwrap();
+        assert_eq!(history.len(), HISTORY_LIMIT);
+        assert_eq!(history.first(), Some(&first));
+        let mut stale = first.clone();
+        stale.state = "in_flight".into();
+        assert!(acknowledge_checkpoint(&dir, "one", &stale).is_err());
+        assert!(acknowledge_checkpoint(&dir, "other", &first).is_err());
+        acknowledge_checkpoint(&dir, "one", &first).unwrap();
+        acknowledge_checkpoint(&dir, "one", &first).unwrap();
+        let reviewed = recover(&dir, &dir, "one", "chrome", Some(&first.id)).unwrap();
+        assert_eq!(reviewed["state"], "unconfirmed");
+        assert_eq!(reviewed["completed_steps"], 0);
+        assert!(reviewed["reviewed_at"].is_number());
+        assert!(!automation_history(&dir, "one").unwrap()[0].needs_review());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

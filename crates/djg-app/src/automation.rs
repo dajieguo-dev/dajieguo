@@ -1,10 +1,8 @@
 //! 对话内的浏览器身份和操作进度。复核操作从现有输入框提交，沿用会话的权限和模型确认流程。
-use djg_plugins::tools::{AutomationRecord, automation_history};
+use djg_plugins::tools::{AutomationRecord, acknowledge_checkpoint, automation_history};
 
 use crate::composer::Composer;
-#[cfg(unix)]
-use crate::kit;
-use crate::kit::tag;
+use crate::kit::{self, tag};
 use crate::model::Model;
 use crate::prelude::*;
 use crate::theme::Tone;
@@ -143,9 +141,28 @@ impl AutomationPanel {
         }
     }
 
+    fn acknowledge(&mut self, expected: AutomationRecord, window: &mut Window, cx: &mut Context<Self>) {
+        let model = self.model.read(cx);
+        let Some(session) = self.session.clone().filter(|id| model.selected() == Some(id.as_str())) else {
+            return;
+        };
+        if model.current_busy() {
+            return;
+        }
+        let dir = model.core.paths.browser_dir();
+        let work = cx.background_executor().spawn(async move { acknowledge_checkpoint(&dir, &session, &expected) });
+        cx.spawn_in(window, async move |_, cx| {
+            if let Err(error) = work.await {
+                let _ = cx.update(|window, cx| kit::fail(window, cx, error));
+            }
+        })
+        .detach();
+    }
+
     fn record_row(&self, row: &AutomationRecord, active: bool, busy: bool, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let (tone, status) = match row.state.as_str() {
+            _ if row.reviewed_at.is_some() => (Tone::Quiet, ::djg_l10n::t!("已核对")),
             "completed" => (Tone::Good, ::djg_l10n::t!("已完成")),
             "in_flight" | "between_steps" if active => (Tone::Info, ::djg_l10n::t!("进行中")),
             _ => (Tone::Warn, ::djg_l10n::t!("待核对")),
@@ -189,6 +206,7 @@ impl AutomationPanel {
                     .child(tag(tone, status, cx))
                     .child(div().text_xs().child(format!("{progress}/{}", row.actions.len())))
                     .when(row.needs_review() && !id.is_empty(), |this| {
+                        let record = row.clone();
                         this.child(
                             Button::new(SharedString::from(format!("review-{}", id)))
                                 .ghost()
@@ -202,6 +220,16 @@ impl AutomationPanel {
                                             .update(cx, |composer, cx| composer.restore(prompt.clone(), window, cx));
                                     }
                                 }),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("acknowledge-{}", id)))
+                                .ghost()
+                                .xsmall()
+                                .label(::djg_l10n::t!("标为已核对"))
+                                .disabled(busy)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.acknowledge(record.clone(), window, cx);
+                                })),
                         )
                     }),
             )
