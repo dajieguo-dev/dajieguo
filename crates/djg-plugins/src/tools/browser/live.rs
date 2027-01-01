@@ -33,8 +33,8 @@ async fn run(backend: &str) {
     let root = Temp(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()));
     let config = ConfigStore::open(AppPaths::at(root.0.clone()));
     let host = Arc::new(BrowserHost::new(config.paths().browser_dir()));
-    let mut tool = BrowserTool::new(host, config.clone());
-    tool.external.headless = true;
+    let tool = BrowserTool::new(host, config.clone());
+    tool.external.headless.store(true, Ordering::Relaxed);
     let harness = Harness::builder(tokio::runtime::Handle::current()).store(Arc::new(MemoryStore::default())).build();
     let cx = ToolContext {
         workspace: root.0.clone(),
@@ -64,7 +64,7 @@ async fn run(backend: &str) {
                     )
                 } else if request.starts_with("GET /signin ") {
                     "HTTP/1.1 302 Found\r\nLocation: /profile\r\nSet-Cookie: test_identity=local; Max-Age=3600; Path=/; HttpOnly\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
-                } else if request.starts_with("GET /profile ") {
+                } else if request.starts_with("GET /profile ") || request.starts_with("GET /profile?") {
                     let signed_in = request.contains("test_identity=local");
                     let html = if signed_in { "<body>Identity present</body>" } else { "<body>Identity absent</body>" };
                     format!(
@@ -76,7 +76,7 @@ async fn run(backend: &str) {
                         count.fetch_add(1, Ordering::SeqCst);
                     }
                     let html = r#"<!doctype html><title>Shop</title>
-                    <form><input placeholder="Item" id="item"><select id="size"><option>Small</option><option>Large</option></select>
+                    <a id="new" href="/profile" target="_blank">Profile</a><form><input placeholder="Item" id="item"><select id="size"><option>Small</option><option>Large</option></select>
                     <button id="submit">Order</button></form><p id="result">Ready</p>
                     <script>document.querySelector('form').onsubmit=async e=>{
                     e.preventDefault();await fetch('/save',{method:'POST'});
@@ -232,6 +232,66 @@ async fn run(backend: &str) {
     let fresh = serde_json::from_str::<Value>(&reopened).unwrap()["tab_id"].as_u64().unwrap();
     assert_ne!(old, fresh);
     assert!(call(json!({"action":"click","tab_id":old,"selector":"#submit"})).await.is_error);
+    ok(call(json!({"action":"navigate","tab_id":fresh,"url":url})).await);
+    let mut approved = json!({"backend":backend,"action":"snapshot"});
+    tool.prepare(&mut approved, &cx).await.unwrap();
+    assert_eq!(approved["tab_id"], fresh);
+
+    // 临时 tabs、驾驶权与页面版本均在审批前绑定。
+    let second = ok(call(
+        json!({"action":"open_tab","url":format!("{url}profile?session_id=FAKE_SESSION&key=FAKE_KEY&code=FAKE_CODE")}),
+    )
+    .await);
+    let second = serde_json::from_str::<Value>(&second).unwrap()["tab_id"].as_u64().unwrap();
+    let pinned = ok(tool.execute(approved, cx.clone()).await);
+    assert_eq!(serde_json::from_str::<Value>(&pinned).unwrap()["tab_id"], fresh);
+    let snap = ok(call(json!({"action":"snapshot","tab_id":second,"full":true})).await);
+    for fake in ["FAKE_SESSION", "FAKE_KEY", "FAKE_CODE"] {
+        assert!(!snap.contains(fake));
+    }
+    let mut stale = json!({"backend":backend,"action":"click","tab_id":fresh,"selector":"#submit"});
+    tool.prepare(&mut stale, &cx).await.unwrap();
+    use crate::browser::ExternalControl;
+    tool.host.control_external(cx.session.id.clone(), backend, ExternalControl::Handoff(fresh)).await.unwrap();
+    tool.host.control_external(cx.session.id.clone(), backend, ExternalControl::Resume(fresh)).await.unwrap();
+    ok(call(json!({"action":"snapshot","tab_id":fresh,"full":true})).await);
+    assert!(tool.execute(stale, cx.clone()).await.is_error);
+    assert_eq!(submitted.load(Ordering::SeqCst), 2);
+    let mut stale_batch = json!({"action":"batch","backend":backend,"steps":[
+        {"action":"snapshot","tab_id":fresh},
+        {"action":"snapshot","tab_id":second},
+        {"action":"click","tab_id":second,"selector":"#submit"}
+    ]});
+    tool.prepare(&mut stale_batch, &cx).await.unwrap();
+    ok(call(json!({"action":"navigate","tab_id":second,"url":url})).await);
+    let result = tool.execute(stale_batch, cx.clone()).await;
+    assert!(result.is_error && result.text.contains("[Step 2"), "{}", result.text);
+    assert_eq!(submitted.load(Ordering::SeqCst), 2);
+    let popup = call(json!({"action":"click","selector":"#new","tab_id":fresh})).await;
+    assert!(popup.is_error && popup.text.contains("open_tab"), "{}", popup.text);
+
+    // 跨标签的失败复核包含真正提交过的页面，等待中的实例也不会挡住另一个对话。
+    let failed = call(json!({"action":"batch","steps":[
+        {"action":"click","tab_id":fresh,"selector":"#submit"},
+        {"action":"wait_for","tab_id":second,"selector":"#missing","timeout_ms":300}
+    ]}))
+    .await;
+    assert!(failed.is_error);
+    let recovered: Value = serde_json::from_str(&ok(call(json!({"action":"recover"})).await)).unwrap();
+    assert_eq!(recovered["observations"].as_array().unwrap().len(), 2);
+    assert!(recovered["observations"][0]["observation"]["text"].as_str().unwrap().contains("Saved"));
+    assert_eq!(submitted.load(Ordering::SeqCst), 3);
+    ok(call(json!({"action":"click","tab_id":fresh,"selector":"#item"})).await);
+    let records = crate::tools::automation_checkpoints(config.paths(), &cx.session.id).unwrap();
+    assert!(records.iter().any(|r| r.state == "dispatched" && r.tab_id == Some(fresh)));
+    let pending = call(json!({"action":"wait_for","selector":"#absent","timeout_ms":1700}));
+    let (out, other) = tokio::join!(pending, async {
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        tokio::time::timeout(std::time::Duration::from_millis(650), isolated(json!({"action":"list_tabs"}))).await
+    });
+    assert!(out.is_error);
+    assert_eq!(ok(other.expect("separate conversations must not queue together")), "[]");
+    assert!(crate::browser::identity::set_persistent(&dir, &cx.session.id, backend, false).is_err());
     // 删除对话时实例仍在运行。管道收到删除标记后应关闭实例并移除当前身份。
     crate::browser::session_data::retire(config.paths(), &cx.session.id).unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -244,8 +304,15 @@ async fn run(backend: &str) {
     assert!(crate::tools::automation_checkpoints(config.paths(), &cx.session.id).unwrap().is_empty());
     let stale = call(json!({"action":"click","tab_id":tab,"selector":"#submit"})).await;
     assert!(stale.is_error);
-    assert_eq!(submitted.load(Ordering::SeqCst), 2);
+    assert_eq!(submitted.load(Ordering::SeqCst), 3);
     crate::browser::identity::set_persistent(&dir, &cx.session.id, backend, false).unwrap();
     assert!(!crate::browser::identity::enabled(&dir, &cx.session.id, backend).unwrap());
+    let isolated_sid = other_session.id.clone();
+    tool.host.control_external(isolated_sid.clone(), backend, ExternalControl::Open).await.unwrap();
+    let opened = tool.host.external_tab(&isolated_sid, backend).flatten().unwrap();
+    assert!(opened.manual);
+    assert!(tool.host.control_external(isolated_sid.clone(), backend, ExternalControl::End(0)).await.is_err());
+    tool.host.control_external(isolated_sid.clone(), backend, ExternalControl::End(opened.id)).await.unwrap();
+    assert_eq!(tool.host.external_tab(&isolated_sid, backend), Some(None));
     task.abort();
 }

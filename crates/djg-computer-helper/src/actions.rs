@@ -172,9 +172,11 @@ pub struct State {
     shot_pid: Option<i32>,
     front_pid: Option<i32>,
     window: Option<ax::WindowStamp>,
+    focus: Option<Ax>,
+    element_numbers: Vec<usize>,
     identities: Vec<(String, String)>,
     shot: Option<Shot>,
-    /// 最近一次界面快照里的元素，下标 + 1 就是对模型显示的编号。
+    /// 最近一次界面快照里的元素，编号不复用给别的控件。
     elements: Vec<Ax>,
 }
 
@@ -194,6 +196,7 @@ impl State {
             || !self.window.as_ref().zip(window.as_ref()).is_some_and(|(a, b)| a.matches(b, true))
         {
             self.elements.clear();
+            self.element_numbers.clear();
             self.identities.clear();
             self.element_pid = None;
             self.shot = None;
@@ -201,14 +204,54 @@ impl State {
         }
         self.front_pid = Some(pid);
         self.window = window;
+        self.refresh_focus();
+    }
+
+    fn refresh_focus(&mut self) {
+        self.focus = apps::frontmost().filter(|app| Some(app.pid) == self.front_pid).and_then(|app| ax::focused(&app));
+    }
+
+    fn verify_batch_window(&self, cancelled: &dyn Fn() -> bool) -> Res<()> {
+        check_active(cancelled)?;
+        let app = apps::frontmost().filter(|app| Some(app.pid) == self.front_pid).ok_or_else(changed_target)?;
+        if !same_window(self.window.as_ref(), ax::window(app.pid).as_ref()) {
+            return Err(changed_target());
+        }
+        Ok(())
+    }
+
+    fn verify_focus(&self) -> Res<()> {
+        if let Some(expected) = &self.focus {
+            let current =
+                apps::frontmost().filter(|app| Some(app.pid) == self.front_pid).and_then(|app| ax::focused(&app));
+            if current.as_ref() != Some(expected) {
+                return Err(blocked(::djg_l10n::t!("无法确认键盘焦点，请重新读取界面并选中目标。")));
+            }
+        }
+        Ok(())
     }
 
     fn record_snapshot(&mut self, pid: i32, snap: ax::Snapshot) -> String {
         self.record_window(pid, snap.window);
         self.element_pid = Some(pid);
+        self.element_numbers = snap
+            .elements
+            .iter()
+            .zip(&snap.identities)
+            .map(|(element, identity)| {
+                self.elements
+                    .iter()
+                    .zip(&self.identities)
+                    .zip(&self.element_numbers)
+                    .find_map(|((old, old_identity), number)| {
+                        (old_identity == identity && old == element).then_some(*number)
+                    })
+                    .unwrap_or_else(next_element_number)
+            })
+            .collect();
         self.elements = snap.elements;
         self.identities = snap.identities;
-        snap.text
+        format_element_numbers(&snap.text, &self.element_numbers)
     }
 
     fn shot_display(&self) -> Option<(&Shot, Display)> {
@@ -227,6 +270,28 @@ impl State {
             _ => ::djg_l10n::t!("屏幕坐标 ({}, {})", gx.round() as i64, gy.round() as i64),
         }
     }
+}
+
+fn next_element_number() -> usize {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn format_element_numbers(raw: &str, numbers: &[usize]) -> String {
+    let mut text = String::with_capacity(raw.len());
+    for line in raw.split_inclusive('\n') {
+        let body = line.trim_start_matches(' ');
+        if let Some((number, rest)) = body.strip_prefix('[').and_then(|s| s.split_once(']'))
+            && let Ok(index) = number.parse::<usize>()
+            && let Some(number) = index.checked_sub(1).and_then(|i| numbers.get(i))
+        {
+            use std::fmt::Write;
+            let _ = write!(text, "{}[{number}]{rest}", &line[..line.len() - body.len()]);
+        } else {
+            text.push_str(line);
+        }
+    }
+    text
 }
 
 /// 动作之后给模型看什么。
@@ -275,6 +340,14 @@ pub fn run(state: &mut State, p: &Value, cancelled: &dyn Fn() -> bool) -> Res<Ru
     let action = trimmed(p, "action").ok_or_else(|| bad(::djg_l10n::t!("缺少 `action`")))?.to_lowercase();
     let want_image = p.get("want_image").and_then(Value::as_bool).unwrap_or(false);
     check_active(cancelled)?;
+    let continuing = p["_continue_batch"] == true;
+    if continuing
+        && state.front_pid.is_some()
+        && !matches!(action.as_str(), "open_app" | "focus_window" | "status" | "list_apps" | "list_windows")
+    {
+        state.verify_batch_window(cancelled)?;
+        state.verify_focus()?;
+    }
     let full_allowed = p.get("allow_full_screenshot").and_then(Value::as_bool).unwrap_or(false);
     let mode = Observe::from(p, want_image);
     let region = quad(p, "region")?;
@@ -375,6 +448,23 @@ pub fn run(state: &mut State, p: &Value, cancelled: &dyn Fn() -> bool) -> Res<Ru
         }
         _ => {
             text = act(state, &action, p, cancelled)?;
+            if matches!(
+                action.as_str(),
+                "left_click"
+                    | "right_click"
+                    | "middle_click"
+                    | "double_click"
+                    | "triple_click"
+                    | "key"
+                    | "type"
+                    | "set_value"
+            ) {
+                if state.verify_batch_window(cancelled).is_err() {
+                    text.push_str(&format!("\n{}", changed_target().message));
+                    return Ok(RunResult { text, image: None, observation_failed: true });
+                }
+                state.refresh_focus();
+            }
             (image, observation_failed) = observe(state, mode, &mut text, shot_request, cancelled);
         }
     }
@@ -384,6 +474,14 @@ pub fn run(state: &mut State, p: &Value, cancelled: &dyn Fn() -> bool) -> Res<Ru
 
 fn changed_target() -> ActionError {
     blocked(::djg_l10n::t!("目标窗口、控件或遮挡情况已变化，请重新读取界面。"))
+}
+
+fn same_window(expected: Option<&ax::WindowStamp>, actual: Option<&ax::WindowStamp>) -> bool {
+    match (expected, actual) {
+        (Some(expected), Some(actual)) => expected.window == actual.window,
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 fn guard_window(state: &State, coordinates: bool, cancelled: &dyn Fn() -> bool) -> Res<i32> {
@@ -426,6 +524,11 @@ fn wait_for(state: &mut State, p: &Value, cancelled: &dyn Fn() -> bool) -> Res<S
     }
     // 同一进程也可能切换文档。等待期间允许标题和布局更新，但不能换成另一扇窗口。
     let expected = ax::window(app.pid).ok_or_else(changed_target)?;
+    if state.front_pid.is_some()
+        && (state.front_pid != Some(app.pid) || !same_window(state.window.as_ref(), Some(&expected)))
+    {
+        return Err(changed_target());
+    }
     loop {
         check_active(cancelled)?;
         if let Some(current) = apps::frontmost().filter(|a| a.pid == app.pid) {
@@ -519,6 +622,7 @@ fn act(state: &mut State, action: &str, p: &Value, cancelled: &dyn Fn() -> bool)
             return Err(blocked(::djg_l10n::t!("前台应用与上次观察不符，请先切换到目标应用并重新读取界面。")));
         }
         guard_window(state, p.get("coordinate").is_some() || p.get("start_coordinate").is_some(), cancelled)?;
+        state.verify_focus()?;
     }
     match action {
         "left_click" => click(state, p, Button::Left, 1, cancelled),
@@ -571,6 +675,10 @@ fn observe(
         text.push_str(&format!("\n{}", e.message));
         return (None, true);
     }
+    if state.front_pid.is_some() && state.verify_batch_window(cancelled).and_then(|_| state.verify_focus()).is_err() {
+        text.push_str(&format!("\n{}", changed_target().message));
+        return (None, true);
+    }
     let front = apps::frontmost();
     if let Some(app) = front.as_ref().filter(|a| is_private(a)) {
         text.push_str("\n\n");
@@ -595,6 +703,12 @@ fn observe(
         match (require_ax(), front) {
             (Ok(()), Some(app)) => {
                 let snap = ax::snapshot(&app, 200, Duration::from_secs(3));
+                if apps::frontmost().is_none_or(|front| front.pid != app.pid)
+                    || !same_window(snap.window.as_ref(), ax::window(app.pid).as_ref())
+                {
+                    text.push_str(&format!("\n{}", changed_target().message));
+                    return (None, true);
+                }
                 snapshot_ok = true;
                 let tree = state.record_snapshot(app.pid, snap);
                 text.push_str(::djg_l10n::t!("\n\n操作之后的界面：\n"));
@@ -760,6 +874,9 @@ fn snapshot_text(state: &mut State, p: &Value, max: usize) -> Res<String> {
     if is_private(&app) {
         return Err(blocked(private_note(&app)));
     }
+    if p["_continue_batch"] == true && state.front_pid.is_some() && state.front_pid != Some(app.pid) {
+        return Err(changed_target());
+    }
     let snap = ax::snapshot(&app, max, Duration::from_secs(5));
     Ok(state.record_snapshot(app.pid, snap))
 }
@@ -792,16 +909,19 @@ struct Target {
 }
 
 fn element_at(state: &State, n: i64) -> Res<(usize, Ax)> {
-    let idx = usize::try_from(n).ok().filter(|i| *i >= 1);
-    if let Some(i) = idx
-        && let (Some(el), Some(identity)) = (state.elements.get(i - 1), state.identities.get(i - 1))
-        && !ax::same_element(el, identity)
-    {
-        return Err(changed_target());
+    let found = usize::try_from(n).ok().and_then(|n| {
+        let index = state.element_numbers.iter().position(|number| *number == n)?;
+        Some((n, state.elements.get(index)?, state.identities.get(index)))
+    });
+    if let Some((number, element, identity)) = found {
+        if identity.is_some_and(|identity| !ax::same_element(element, identity)) {
+            return Err(changed_target());
+        }
+        return Ok((number, element.clone()));
     }
-    idx.and_then(|i| state.elements.get(i - 1).map(|e| (i, e.clone()))).ok_or_else(|| {
-        bad(::djg_l10n::t!("没有编号为 {n} 的元素。元素编号只在最近一次 snapshot 里有效，请重新 snapshot 取一次"; n: n))
-    })
+    Err(bad(
+        ::djg_l10n::t!("没有编号为 {n} 的元素。元素编号只在最近一次 snapshot 里有效，请重新 snapshot 取一次"; n: n),
+    ))
 }
 
 fn center_of(el: &Ax, n: usize) -> Res<(f64, f64)> {
@@ -1004,20 +1124,14 @@ fn type_text(state: &mut State, p: &Value, cancelled: &dyn Fn() -> bool) -> Res<
         sleep(Duration::from_millis(120));
     }
     let pid = if target.is_some() { state.element_pid } else { state.front_pid };
-    let initial_focus = if target.is_none() {
-        Some(
-            apps::frontmost()
-                .filter(|app| Some(app.pid) == pid)
-                .and_then(|app| ax::focused(&app))
-                .ok_or_else(|| blocked(::djg_l10n::t!("无法确认键盘焦点，请重新读取界面并选中目标。")))?,
-        )
-    } else {
-        None
-    };
-    let expected = target.as_ref().map(|(_, el)| el).or(initial_focus.as_ref());
+    let expected = target
+        .as_ref()
+        .map(|(_, el)| el)
+        .or(state.focus.as_ref())
+        .ok_or_else(|| blocked(::djg_l10n::t!("无法确认键盘焦点，请重新读取界面并选中目标。")))?;
     input::type_text(text, || {
         guard_window(state, false, cancelled).map_err(|e| e.message)?;
-        guard_focus(pid, expected, cancelled).map_err(|e| e.message)
+        guard_focus(pid, Some(expected), cancelled).map_err(|e| e.message)
     })
     .map_err(failed)?;
     Ok(::djg_l10n::t!("输入了 {} 个字符", text.chars().count()))
@@ -1037,9 +1151,11 @@ fn key(state: &State, p: &Value, cancelled: &dyn Fn() -> bool) -> Res<String> {
     if let Some((c, why)) = chords.iter().find_map(|c| input::blocked_reason(c).map(|w| (c, w))) {
         return Err(blocked(::djg_l10n::t!("「{}」：{why}", c.label; why: why)));
     }
+    let expected =
+        state.focus.as_ref().ok_or_else(|| blocked(::djg_l10n::t!("无法确认键盘焦点，请重新读取界面并选中目标。")))?;
     for chord in &chords {
         guard_window(state, false, cancelled)?;
-        guard_focus(state.front_pid, None, cancelled)?;
+        guard_focus(state.front_pid, Some(expected), cancelled)?;
         input::press(chord).map_err(failed)?;
     }
     Ok(::djg_l10n::t!("按下了 {spec}"; spec: spec))
@@ -1281,6 +1397,7 @@ mod tests {
         // 仅创建指向本进程的 AX 代理对象（不发属性请求、不弹授权框），用于测试编号查表
         if let Some(el) = crate::ax::Ax::try_application(std::process::id() as i32) {
             state.elements.push(el);
+            state.element_numbers.push(1);
             assert_eq!(ok(element_at(&state, 1)).0, 1);
             assert_eq!(err_of(element_at(&state, 2)).code, code::BAD_REQUEST);
             // element 参数优先于 coordinate：element 非法时即便 coordinate 合法也报错
@@ -1351,6 +1468,18 @@ mod tests {
         for text in ["App", "Other", "Save As", "button", "enabled"] {
             assert!(!window_text_contains(tree, text));
         }
+    }
+
+    #[test]
+    fn 快照刷新后旧编号不会指向新控件() {
+        let old = next_element_number();
+        let new = next_element_number();
+        let raw = "App: Test\nWindow:\n  [1] Button\n";
+        assert!(format_element_numbers(raw, &[old]).contains(&format!("[{old}]")));
+        assert!(format_element_numbers(raw, &[new]).contains(&format!("[{new}]")));
+        assert_ne!(old, new);
+        let state = State { element_numbers: vec![new], ..Default::default() };
+        assert!(element_at(&state, old as i64).is_err());
     }
 
     #[test]

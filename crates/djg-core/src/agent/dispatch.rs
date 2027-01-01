@@ -299,7 +299,7 @@ impl Agent {
 
     async fn prepare_call(
         &self,
-        call: ToolCall,
+        mut call: ToolCall,
         cancel: &CancellationToken,
         expected: Option<Arc<crate::ToolDescriptor>>,
     ) -> Body {
@@ -334,6 +334,7 @@ impl Agent {
             return rejected(call.clone(), out, started);
         };
         let kind = tool.kind();
+        tool.redact_recorded_arguments(&mut recorded_call.arguments);
 
         if expected.as_ref().is_none_or(|d| d.identity != descriptor.identity) {
             session
@@ -406,6 +407,7 @@ impl Agent {
                 .and_then(|parent| parent.root_run_id)
                 .or_else(|| self.0.control.lock().run_id),
         };
+        let preparation = cancel.run_until_cancelled(tool.prepare(&mut call.arguments, &cx)).await;
         let intent = tool.intent(if concealed { &recorded_call.arguments } else { &call.arguments }, &cx);
         session
             .append_async_for_run(
@@ -426,6 +428,9 @@ impl Agent {
         };
         let pending = PendingToolCall { call: call.clone(), kind, intent };
 
+        if let Some(Err(reason)) = preparation {
+            return rejected(call, ToolOutput::err(reason), started);
+        }
         let mut denied: Option<String> = None;
         for hook in h.hooks() {
             let gate = cancel.run_until_cancelled(hook.pre_resolved_tool(&pending, &cx, &descriptor)).await;

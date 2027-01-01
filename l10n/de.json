@@ -1001,7 +1001,6 @@
  "域名 {host}": "Domain {host}",
  "需要联网访问 {host}": "Netzwerkzugriff auf {host} erforderlich",
  "规划模式下不能操作电脑。先完成调研和计划，再用 exit_plan_mode 提交给用户批准。": "Im Planungsmodus ist keine Computersteuerung möglich. Schließen Sie zuerst Recherche und Plan ab und reichen Sie ihn mit exit_plan_mode zur Genehmigung ein.",
- "要操作你的电脑：截屏、读取界面、移动鼠标、敲键盘": "Würde Ihren Computer steuern: Screenshots, Oberfläche auslesen, Maus bewegen, tippen",
  "操作这台电脑": "Diesen Computer steuern",
  "用户说明：{f}。": "Angabe des Benutzers: {f}.",
  "用户拒绝了这次操作。{extra}不要原样重试；请换一种方式，或先向用户确认你该怎么做。": "Der Benutzer hat diese Aktion abgelehnt. {extra}Nicht unverändert wiederholen; wählen Sie einen anderen Weg oder klären Sie zuerst mit dem Benutzer, wie Sie vorgehen sollen.",
@@ -3998,7 +3997,6 @@
  "没有可替换的组件：{}": "Keine zu ersetzende Komponente vorhanden: {}",
  "没有符合规则的数据": "Keine Daten entsprechen den Bereinigungsregeln",
  "浏览器前进": "Browser vorwärts",
- "浏览器身份": "Browser-Identitäten",
  "添加自定义目录…": "Benutzerdefinierten Ordner hinzufügen …",
  "清理失效": "Ungültige Einträge bereinigen",
  "清空记录": "Protokoll leeren",
@@ -5439,5 +5437,15 @@
  "对话还很短，没有可以压缩的内容。": "Die Sitzung ist noch zu kurz zum Komprimieren.",
  "已核对": "Geprüft",
  "标为已核对": "Als geprüft markieren",
- "操作断点已变化，请刷新后再核对。": "Der Wiederaufnahmepunkt hat sich geändert. Aktualisieren Sie ihn vor der Prüfung."
+ "操作断点已变化，请刷新后再核对。": "Der Wiederaufnahmepunkt hat sich geändert. Aktualisieren Sie ihn vor der Prüfung.",
+ "临时使用": "Temporär",
+ "保留登录": "Anmeldungen beibehalten",
+ "已执行，结果待核对": "Aktion ausgeführt · Ergebnis prüfen",
+ "操作已暂停，请核对已执行的步骤后继续。": "Automatisierung pausiert. Prüfe vor dem Fortfahren die bereits ausgeführten Schritte.",
+ "此链接会打开新标签。请核对链接地址后用 open_tab 打开，或接管浏览器完成操作。": "Dieser Link öffnet einen neuen Tab. Prüfe die Adresse und verwende open_tab oder übernimm den Browser.",
+ "浏览器目标或控制权已变化，请重新读取页面后发起操作。": "Browserziel oder Steuerung haben sich geändert. Lies die Seite vor der nächsten Aktion erneut.",
+ "结束浏览器实例": "Browserinstanz schließen",
+ "要操作你的电脑：读取界面、移动鼠标、敲键盘": "Computersteuerung: Oberfläche lesen, Maus bewegen und Text eingeben",
+ "请选择临时使用或保留登录，再打开独立浏览器。": "Wähle vor dem Öffnen eines separaten Browsers ein temporäres Profil oder speichere die Anmeldungen.",
+ "页面打开了独立浏览器未管理的新窗口。请接管浏览器查看结果，再决定是否继续。": "Die Seite hat ein Fenster außerhalb der verwalteten Tabs geöffnet. Übernimm den Browser und prüfe das Ergebnis vor dem Fortfahren."
 }

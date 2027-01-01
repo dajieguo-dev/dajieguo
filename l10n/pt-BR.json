@@ -1007,7 +1007,6 @@
  "域名 {host}": "Domínio {host}",
  "需要联网访问 {host}": "Precisa acessar {host} pela rede",
  "规划模式下不能操作电脑。先完成调研和计划，再用 exit_plan_mode 提交给用户批准。": "No modo de planejamento não se usa o computador. Conclua a investigação e o plano e envie-os com exit_plan_mode para aprovação do usuário.",
- "要操作你的电脑：截屏、读取界面、移动鼠标、敲键盘": "Uso do seu computador: capturar a tela, ler a interface, mover o mouse, digitar",
  "操作这台电脑": "Usar este computador",
  "用户说明：{f}。": "Justificativa do usuário: {f}.",
  "用户拒绝了这次操作。{extra}不要原样重试；请换一种方式，或先向用户确认你该怎么做。": "O usuário negou esta operação. {extra}Não repita igual; mude a abordagem ou confirme com o usuário o que fazer.",
@@ -3998,7 +3997,6 @@
  "没有可替换的组件：{}": "Nenhum componente para substituir: {}",
  "没有符合规则的数据": "Nenhum dado corresponde às regras de limpeza",
  "浏览器前进": "Avançar no navegador",
- "浏览器身份": "Identidades do navegador",
  "添加自定义目录…": "Adicionar diretório personalizado…",
  "清理失效": "Remover links quebrados",
  "清空记录": "Limpar registros",
@@ -5439,5 +5437,15 @@
  "对话还很短，没有可以压缩的内容。": "A conversa ainda é curta demais para compactar.",
  "已核对": "Verificado",
  "标为已核对": "Marcar como verificado",
- "操作断点已变化，请刷新后再核对。": "O ponto de recuperação mudou. Atualize-o antes de verificá-lo."
+ "操作断点已变化，请刷新后再核对。": "O ponto de recuperação mudou. Atualize-o antes de verificá-lo.",
+ "临时使用": "Uso temporário",
+ "保留登录": "Manter sessões",
+ "已执行，结果待核对": "Ação enviada · Verificar resultado",
+ "操作已暂停，请核对已执行的步骤后继续。": "Automação pausada. Confira as etapas já executadas antes de continuar.",
+ "此链接会打开新标签。请核对链接地址后用 open_tab 打开，或接管浏览器完成操作。": "Este link abre uma nova aba. Verifique o endereço e use open_tab ou assuma o controle do navegador.",
+ "浏览器目标或控制权已变化，请重新读取页面后发起操作。": "O destino ou o controle do navegador mudou. Leia a página novamente antes de solicitar outra ação.",
+ "结束浏览器实例": "Fechar instância do navegador",
+ "要操作你的电脑：读取界面、移动鼠标、敲键盘": "Controle do computador: ler a interface, mover o ponteiro e digitar",
+ "请选择临时使用或保留登录，再打开独立浏览器。": "Escolha um perfil temporário ou mantenha as sessões antes de abrir um navegador separado.",
+ "页面打开了独立浏览器未管理的新窗口。请接管浏览器查看结果，再决定是否继续。": "A página abriu uma janela fora das abas gerenciadas. Assuma o controle do navegador e verifique o resultado antes de continuar."
 }

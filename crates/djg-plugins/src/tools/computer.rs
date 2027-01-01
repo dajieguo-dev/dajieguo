@@ -32,7 +32,7 @@ custom-drawn controls.
 you need an image). For deterministic multi-step sequences (e.g. click field -> type text -> press Return -> wait), \
 prefer `action: \"batch\"` with `steps` (1..=6 actions): intermediate steps skip redundant observations and only the \
 final step returns a compact observation, stopping immediately if any step fails.
-4. A click or key dispatch alone does not confirm success. Check the visible result before retrying. If the user changes windows or takes control, stop. Never read login codes. After the user handles login, reobserve the intended window.
+4. Give keyboard input an explicit observed element when possible. Approve desktop control before observing the target, and return to the target app if approval changes focus. A click or key dispatch alone does not confirm success. Check the visible result before retrying. If the user changes windows or takes control, stop. Never read login codes. After the user handles login, reobserve the intended window.
 5. Prefer `open_app`, `menu` (\"File > Save As...\") and `key` shortcuts over hunting for buttons. Use `set_value` to \
 fill a text field directly and `type` when that does not work.
 
@@ -311,6 +311,13 @@ impl Tool for ComputerTool {
         intent
     }
 
+    async fn prepare(&self, args: &mut Value, _cx: &ToolContext) -> Result<(), String> {
+        if let Some(args) = args.as_object_mut() {
+            args.remove("_continue_batch");
+        }
+        Ok(())
+    }
+
     async fn execute(&self, args: Value, cx: ToolContext) -> ToolOutput {
         let Some(action_raw) = opt_str(&args, "action") else {
             return ToolOutput::err(::djg_l10n::t!("缺少必填参数 `action`（字符串）"));
@@ -359,6 +366,9 @@ impl ComputerTool {
         full: bool,
         cx: &ToolContext,
     ) -> ToolOutput {
+        if recovery::pause_requested(cx) {
+            return ToolOutput::err(::djg_l10n::t!("操作已暂停，请核对已执行的步骤后继续。"));
+        }
         let config = self.config.get();
         if !config.computer.enabled || config.permissions.deny.iter().any(|s| s.trim() == "computer:use") {
             return ToolOutput::err(::djg_l10n::t!("电脑操作已关闭或被禁止，请检查电脑操作和权限设置。"));
@@ -522,9 +532,16 @@ impl ComputerTool {
         let mut images = Vec::new();
         let mut failed = false;
         for (idx, step) in prepared.into_iter().enumerate() {
+            if recovery::pause_requested(cx) {
+                lines.push(::djg_l10n::t!("操作已暂停，请核对已执行的步骤后继续。").into());
+                failed = true;
+                break;
+            }
             let is_last = idx + 1 == steps.len();
             let sub_action = opt_str(&step, "action").unwrap_or_default().to_ascii_lowercase();
             cx.progress(format!("[{}/{}] ", idx + 1, steps.len()));
+            let mut step = step;
+            step["_continue_batch"] = json!(idx > 0);
             let res = journal.step(idx, self.execute_single(step, allow_full_screenshot, full && is_last, cx)).await;
             images.extend(res.images);
             if res.is_error {

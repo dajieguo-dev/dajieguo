@@ -59,15 +59,38 @@ pub trait BrowserBackend: Send + Sync {
     async fn run(&self, cmd: BrowserCommand) -> Result<BrowserReply, String>;
 }
 
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExternalTab {
+    pub id: u64,
+    pub manual: bool,
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+pub enum ExternalControl {
+    Open,
+    Handoff(u64),
+    Resume(u64),
+    End(u64),
+}
+
 /// 全局浏览器宿主句柄：保存持久化数据目录与当前挂载的后端。
 pub struct BrowserHost {
     data_dir: PathBuf,
     backend: RwLock<Option<Arc<dyn BrowserBackend>>>,
+    #[cfg(unix)]
+    pub(crate) external: std::sync::OnceLock<Arc<external::External>>,
 }
 
 impl BrowserHost {
     pub fn new(data_dir: PathBuf) -> Self {
-        Self { data_dir, backend: RwLock::new(None) }
+        Self {
+            data_dir,
+            backend: RwLock::new(None),
+            #[cfg(unix)]
+            external: Default::default(),
+        }
     }
 
     /// 浏览器 Cookie / localStorage / 缓存所在的持久化目录。
@@ -88,6 +111,58 @@ impl BrowserHost {
     /// 当前是否已挂载可用的桌面内置浏览器后端。
     pub fn is_attached(&self) -> bool {
         self.backend.read().is_some()
+    }
+
+    #[cfg(unix)]
+    pub fn external_tab(&self, session: &str, backend: &str) -> Option<Option<ExternalTab>> {
+        self.external.get()?.status(session, backend)
+    }
+
+    /// 用户在桌面面板上直接交还控制，作用范围只限所选实例和标签。
+    #[cfg(unix)]
+    pub async fn control_external(
+        &self,
+        session: String,
+        backend: &str,
+        control: ExternalControl,
+    ) -> Result<(), String> {
+        let external = self.external.get().ok_or_else(invalid_result)?;
+        if !matches!(backend, "chrome" | "edge") {
+            return Err(invalid_result());
+        }
+        let (action, id) = match control {
+            ExternalControl::Open => {
+                let opened = external
+                    .run(
+                        backend,
+                        BrowserCommand {
+                            session_id: session.clone(),
+                            action: "open_tab".into(),
+                            args: serde_json::json!({}),
+                            want_image: false,
+                        },
+                    )
+                    .await?;
+                let value: Value = serde_json::from_str(&opened.text).map_err(|_| invalid_result())?;
+                ("handoff", value["tab_id"].as_u64().ok_or_else(invalid_result)?)
+            }
+
+            ExternalControl::End(id) => return external.end(&session, backend, Some(id)).await,
+            ExternalControl::Handoff(id) => ("handoff", id),
+            ExternalControl::Resume(id) => ("resume", id),
+        };
+        external
+            .run(
+                backend,
+                BrowserCommand {
+                    session_id: session,
+                    action: action.into(),
+                    args: serde_json::json!({"tab_id":id}),
+                    want_image: false,
+                },
+            )
+            .await?;
+        Ok(())
     }
 
     /// 执行一条浏览器指令。
@@ -199,6 +274,10 @@ pub fn normalize_url(raw: &str) -> Result<String, String> {
     Ok(normalized)
 }
 
+pub(super) const SENSITIVE_PARAMETER_PARTS: &[&str] =
+    &["token", "secret", "signature", "password", "api_key", "apikey", "api-key", "session", "credential"];
+pub(super) const SENSITIVE_PARAMETER_NAMES: &[&str] = &["code", "auth", "key"];
+
 /// 标签状态和错误信息不应把登录回调中的授权码、令牌等直接回传。
 pub fn display_url(raw: &str) -> String {
     let Ok(mut url) = reqwest::Url::parse(raw) else { return String::new() };
@@ -213,11 +292,8 @@ pub fn display_url(raw: &str) -> String {
         out.clear();
         for (name, value) in &pairs {
             let key = name.to_ascii_lowercase();
-            let sensitive =
-                ["token", "secret", "signature", "password", "api_key", "apikey", "api-key", "session", "credential"]
-                    .iter()
-                    .any(|s| key.contains(s))
-                    || matches!(key.as_str(), "code" | "auth" | "key");
+            let sensitive = SENSITIVE_PARAMETER_PARTS.iter().any(|s| key.contains(s))
+                || SENSITIVE_PARAMETER_NAMES.contains(&key.as_str());
             out.append_pair(name, if sensitive { "REDACTED" } else { value });
         }
     }

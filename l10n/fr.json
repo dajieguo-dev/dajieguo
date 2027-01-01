@@ -1007,7 +1007,6 @@
  "域名 {host}": "Domaine {host}",
  "需要联网访问 {host}": "Accès réseau requis à {host}",
  "规划模式下不能操作电脑。先完成调研和计划，再用 exit_plan_mode 提交给用户批准。": "Impossible d'utiliser l'ordinateur en mode plan. Terminez d'abord l'étude et le plan, puis soumettez-les avec exit_plan_mode pour approbation.",
- "要操作你的电脑：截屏、读取界面、移动鼠标、敲键盘": "Utilisation de votre ordinateur : capture d'écran, lecture de l'interface, déplacement de la souris, frappe au clavier",
  "操作这台电脑": "Utiliser cet ordinateur",
  "用户说明：{f}。": "Explication de l'utilisateur : {f}.",
  "用户拒绝了这次操作。{extra}不要原样重试；请换一种方式，或先向用户确认你该怎么做。": "L'utilisateur a refusé cette action. {extra}Ne la réessayez pas telle quelle ; changez d'approche ou demandez d'abord à l'utilisateur comment procéder.",
@@ -3998,7 +3997,6 @@
  "没有可替换的组件：{}": "Aucun composant à remplacer : {}",
  "没有符合规则的数据": "Aucune donnée ne correspond aux règles",
  "浏览器前进": "Avancer dans le navigateur",
- "浏览器身份": "Identités du navigateur",
  "添加自定义目录…": "Ajouter un dossier personnalisé…",
  "清理失效": "Nettoyer les liens cassés",
  "清空记录": "Effacer les enregistrements",
@@ -5439,5 +5437,15 @@
  "对话还很短，没有可以压缩的内容。": "La conversation est encore trop courte pour compacter le contexte.",
  "已核对": "Vérifié",
  "标为已核对": "Marquer comme vérifié",
- "操作断点已变化，请刷新后再核对。": "Le point de reprise a changé. Actualisez-le avant de le vérifier."
+ "操作断点已变化，请刷新后再核对。": "Le point de reprise a changé. Actualisez-le avant de le vérifier.",
+ "临时使用": "Utilisation temporaire",
+ "保留登录": "Conserver les connexions",
+ "已执行，结果待核对": "Action envoyée · Résultat à vérifier",
+ "操作已暂停，请核对已执行的步骤后继续。": "Automatisation en pause. Vérifiez les étapes déjà exécutées avant de continuer.",
+ "此链接会打开新标签。请核对链接地址后用 open_tab 打开，或接管浏览器完成操作。": "Ce lien ouvre un nouvel onglet. Vérifiez son adresse et utilisez open_tab ou reprenez la main sur le navigateur.",
+ "浏览器目标或控制权已变化，请重新读取页面后发起操作。": "La cible ou le contrôle du navigateur a changé. Relisez la page avant de lancer une autre action.",
+ "结束浏览器实例": "Fermer cette instance du navigateur",
+ "要操作你的电脑：读取界面、移动鼠标、敲键盘": "Contrôle de l’ordinateur : lire l’interface, déplacer le pointeur et saisir du texte",
+ "请选择临时使用或保留登录，再打开独立浏览器。": "Choisissez un profil temporaire ou conservez les connexions avant d’ouvrir un navigateur séparé.",
+ "页面打开了独立浏览器未管理的新窗口。请接管浏览器查看结果，再决定是否继续。": "La page a ouvert une fenêtre hors des onglets gérés. Reprenez la main sur le navigateur et vérifiez le résultat avant de continuer."
 }

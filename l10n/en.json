@@ -2969,7 +2969,6 @@
   "要写清楚检查什么": "Say clearly what to check",
   "要在给出的选项里选": "Pick one of the given options",
   "要导出的对话": "Chats to export",
-  "要操作你的电脑：截屏、读取界面、移动鼠标、敲键盘": "It will control your computer: take screenshots, read the UI, move the mouse, and type",
   "要比较 {min} 到 {max} 个模型。": "Compare {min} to {max} models.",
   "要比较的消息": "Message to compare",
   "要访问本机或内网地址：{host}": "accesses a local or internal address: {host}",
@@ -5428,7 +5427,6 @@
   "操作进度 · {} 项待核对": "Automation progress · {} to review",
   "无法访问此对话的浏览器身份，请检查数据目录权限。": "Could not access the browser identity for this conversation. Check the data folder permissions.",
   "此对话还没有浏览器或电脑操作记录。": "No browser or computer actions recorded for this conversation.",
-  "浏览器身份": "Browser identities",
   "清除 {} 身份": "Clear {} identity",
   "清除浏览器身份": "Clear browser identity",
   "请使用 browser 的 recover 复核 {} 浏览器断点 {}。只核对进度和实际结果，等我确认后再继续操作。": "Use browser recover for the {} backend and checkpoint {}. Verify progress and the actual outcome, then wait for my confirmation.",
@@ -5439,5 +5437,15 @@
   "对话还很短，没有可以压缩的内容。": "The conversation is still too short to compact.",
   "已核对": "Reviewed",
   "标为已核对": "Mark reviewed",
-  "操作断点已变化，请刷新后再核对。": "The checkpoint has changed. Refresh it before reviewing."
+  "操作断点已变化，请刷新后再核对。": "The checkpoint has changed. Refresh it before reviewing.",
+  "临时使用": "Temporary",
+  "保留登录": "Keep sign-ins",
+  "已执行，结果待核对": "Action sent · Verify outcome",
+  "操作已暂停，请核对已执行的步骤后继续。": "Automation paused. Check the steps already sent before continuing.",
+  "此链接会打开新标签。请核对链接地址后用 open_tab 打开，或接管浏览器完成操作。": "This link opens a new tab. Verify its address and use open_tab, or take over the browser to continue.",
+  "浏览器目标或控制权已变化，请重新读取页面后发起操作。": "The browser target or control changed. Read the page again before issuing another action.",
+  "结束浏览器实例": "Close browser instance",
+  "要操作你的电脑：读取界面、移动鼠标、敲键盘": "Computer control: read the interface, move the pointer, and type",
+  "请选择临时使用或保留登录，再打开独立浏览器。": "Choose a temporary profile or keep sign-ins before opening a separate browser.",
+  "页面打开了独立浏览器未管理的新窗口。请接管浏览器查看结果，再决定是否继续。": "The page opened a window outside managed browser tabs. Take over the browser to check the result before continuing."
 }

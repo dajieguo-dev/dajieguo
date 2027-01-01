@@ -6,6 +6,15 @@ use djg_core::{ToolContext, ToolOutput};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+pub(super) fn pause_requested(cx: &ToolContext) -> bool {
+    cx.root_run_id.is_some_and(|id| {
+        cx.harness.run_snapshot(&cx.session.id).is_some_and(|run| {
+            run.run_id == id
+                && matches!(run.control, djg_core::RunControl::PauseRequested | djg_core::RunControl::Paused)
+        })
+    })
+}
+
 static INSTANCE: LazyLock<String> = LazyLock::new(|| uuid::Uuid::new_v4().to_string());
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,6 +31,10 @@ pub struct Record {
     pub completed: usize,
     pub state: String,
     pub tab_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub step_tabs: Vec<Option<u64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reviewed_at: Option<i64>,
 }
@@ -35,6 +48,26 @@ impl Record {
         (matches!(self.state.as_str(), "in_flight" | "unconfirmed") && self.completed < self.actions.len())
             .then_some(self.completed + 1)
     }
+}
+
+fn requires_confirmation(action: &str) -> bool {
+    matches!(
+        action,
+        "click"
+            | "type"
+            | "select"
+            | "press_key"
+            | "eval_js"
+            | "set_value"
+            | "key"
+            | "menu"
+            | "left_click"
+            | "right_click"
+            | "middle_click"
+            | "double_click"
+            | "triple_click"
+            | "left_click_drag"
+    )
 }
 
 const HISTORY_LIMIT: usize = 24;
@@ -238,6 +271,8 @@ impl Journal {
                 completed: 0,
                 state: String::new(),
                 tab_id: None,
+                step_tabs: vec![None; steps.len()],
+                origin: None,
                 reviewed_at: None,
             },
         }
@@ -269,6 +304,23 @@ impl Journal {
         crate::atomic::write_private_atomic(path, &data).map_err(|_| storage_error())
     }
 
+    pub fn set_origin(&mut self, origin: Option<String>) {
+        self.record.origin = origin;
+    }
+
+    fn results_need_confirmation(&self) -> bool {
+        let mut pending = Vec::new();
+        for (index, action) in self.record.actions.iter().enumerate().take(self.record.completed) {
+            let target = self.record.step_tabs[index];
+            if requires_confirmation(action) {
+                pending.push(target);
+            } else if action == "wait_for" {
+                pending.retain(|tab| *tab != target);
+            }
+        }
+        !pending.is_empty()
+    }
+
     pub fn set_step_target(&mut self, index: usize, tab: Option<u64>) {
         self.targets[index] = tab;
     }
@@ -283,6 +335,7 @@ impl Journal {
         if self.targets[index].is_some() || matches!(self.record.actions[index].as_str(), "open_tab" | "navigate") {
             self.record.tab_id = self.targets[index];
         }
+        self.record.step_tabs[index] = self.targets[index];
         if let Err(e) = self.save("in_flight") {
             return ToolOutput::err(e);
         }
@@ -295,11 +348,18 @@ impl Journal {
                 && let Some(tab) = result["tab_id"].as_u64()
             {
                 self.record.tab_id = Some(tab);
+                self.record.step_tabs[index] = Some(tab);
             }
             if self.record.actions[index] == "close_tab" {
                 self.record.tab_id = None;
             }
-            if self.record.completed == self.record.actions.len() { "completed" } else { "between_steps" }
+            if self.record.completed != self.record.actions.len() {
+                "between_steps"
+            } else if self.results_need_confirmation() {
+                "dispatched"
+            } else {
+                "completed"
+            }
         };
         if let Err(e) = self.save(state) {
             output.is_error = true;
@@ -360,19 +420,35 @@ fn render_record(record: Record, backend: &str) -> Result<Value, String> {
         || record.completed > record.actions.len()
         || !matches!(
             record.state.as_str(),
-            "in_flight" | "unconfirmed" | "completed" | "between_steps" | "observation_failed"
+            "in_flight" | "unconfirmed" | "completed" | "between_steps" | "observation_failed" | "dispatched"
         )
     {
         return Err(storage_error());
     }
     let same = record.instance == *INSTANCE;
+    let mut review_tabs = Vec::new();
+    if same {
+        for (index, action) in record.actions.iter().enumerate().take(record.completed) {
+            if requires_confirmation(action)
+                && let Some(Some(tab)) = record.step_tabs.get(index)
+                && !review_tabs.contains(tab)
+            {
+                review_tabs.push(*tab);
+            }
+        }
+        if let Some(tab) = record.tab_id
+            && !review_tabs.contains(&tab)
+        {
+            review_tabs.push(tab);
+        }
+    }
     let uncertain = matches!(record.state.as_str(), "in_flight" | "unconfirmed");
     Ok(json!({
         "backend":backend,"checkpoint":record.id,"state":record.state,"updated_at":record.updated_at,
         "actions":record.actions,"completed_steps":record.completed,"reviewed_at":record.reviewed_at,
         "review_step": record.review_step(),
         "first_not_started":(record.completed+usize::from(uncertain)<record.actions.len()).then_some(record.completed+1+usize::from(uncertain)),
-        "same_process":same,"tab_id":record.tab_id.filter(|_|same),
+        "same_process":same,"tab_id":record.tab_id.filter(|_|same),"review_tabs":review_tabs,
         "replayed":false,"guidance":"Check the current result before continuing. Never automatically repeat an uncertain step. Use fresh targets and new actions for the remaining work."
     }))
 }

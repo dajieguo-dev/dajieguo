@@ -430,6 +430,11 @@ pub trait Tool: Send + Sync + 'static {
     fn lists_tree(&self) -> bool {
         false
     }
+    /// 在审批前解析目标。实现只能读取本地状态，不能执行待批准的动作。
+    async fn prepare(&self, _args: &mut Value, _cx: &ToolContext) -> Result<(), String> {
+        Ok(())
+    }
+    fn redact_recorded_arguments(&self, _args: &mut Value) {}
     async fn execute(&self, args: Value, cx: ToolContext) -> ToolOutput;
 }
 

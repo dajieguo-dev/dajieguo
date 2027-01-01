@@ -1007,7 +1007,6 @@
  "域名 {host}": "Dominio {host}",
  "需要联网访问 {host}": "Requiere acceso de red a {host}",
  "规划模式下不能操作电脑。先完成调研和计划，再用 exit_plan_mode 提交给用户批准。": "En modo plan no se puede usar el equipo. Termina la investigación y el plan y entrégalo con exit_plan_mode para que el usuario lo apruebe.",
- "要操作你的电脑：截屏、读取界面、移动鼠标、敲键盘": "Usar tu equipo: capturar pantalla, leer la interfaz, mover el ratón, teclear",
  "操作这台电脑": "Manejar este equipo",
  "用户说明：{f}。": "Indicación del usuario: {f}.",
  "用户拒绝了这次操作。{extra}不要原样重试；请换一种方式，或先向用户确认你该怎么做。": "El usuario rechazó esta acción. {extra}No la repitas tal cual; cambia de enfoque o pregunta antes al usuario qué hacer.",
@@ -3998,7 +3997,6 @@
  "没有可替换的组件：{}": "No hay ningún componente que reemplazar: {}",
  "没有符合规则的数据": "No hay datos que cumplan las reglas",
  "浏览器前进": "Avance del navegador",
- "浏览器身份": "Identidades del navegador",
  "添加自定义目录…": "Añadir directorio personalizado…",
  "清理失效": "Eliminar enlaces rotos",
  "清空记录": "Borrar registros",
@@ -5439,5 +5437,15 @@
  "对话还很短，没有可以压缩的内容。": "La conversación todavía es demasiado corta para compactar.",
  "已核对": "Revisado",
  "标为已核对": "Marcar como revisado",
- "操作断点已变化，请刷新后再核对。": "El punto de recuperación ha cambiado. Actualízalo antes de revisarlo."
+ "操作断点已变化，请刷新后再核对。": "El punto de recuperación ha cambiado. Actualízalo antes de revisarlo.",
+ "临时使用": "Uso temporal",
+ "保留登录": "Conservar sesiones",
+ "已执行，结果待核对": "Acción enviada · Revisar resultado",
+ "操作已暂停，请核对已执行的步骤后继续。": "Automatización en pausa. Revisa los pasos ya ejecutados antes de continuar.",
+ "此链接会打开新标签。请核对链接地址后用 open_tab 打开，或接管浏览器完成操作。": "Este enlace abre una pestaña nueva. Verifica la dirección y usa open_tab o toma el control del navegador.",
+ "浏览器目标或控制权已变化，请重新读取页面后发起操作。": "El destino o el control del navegador ha cambiado. Vuelve a leer la página antes de actuar.",
+ "结束浏览器实例": "Cerrar instancia del navegador",
+ "要操作你的电脑：读取界面、移动鼠标、敲键盘": "Control del ordenador: leer la interfaz, mover el puntero y escribir",
+ "请选择临时使用或保留登录，再打开独立浏览器。": "Elige un perfil temporal o conserva las sesiones antes de abrir un navegador separado.",
+ "页面打开了独立浏览器未管理的新窗口。请接管浏览器查看结果，再决定是否继续。": "La página abrió una ventana fuera de las pestañas gestionadas. Toma el control del navegador y revisa el resultado antes de continuar."
 }

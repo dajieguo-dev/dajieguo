@@ -34,10 +34,12 @@ fn blocked(url: &str) -> String {
 
 pub(crate) struct External {
     config: Arc<ConfigStore>,
-    instances: Mutex<HashMap<(String, String), Browser>>,
+    instances: parking_lot::Mutex<HashMap<(String, String), BrowserSlot>>,
     #[cfg(test)]
-    pub(crate) headless: bool,
+    pub(crate) headless: std::sync::atomic::AtomicBool,
 }
+
+type BrowserSlot = Arc<Mutex<Option<Browser>>>;
 
 struct Browser {
     pipe: Pipe,
@@ -57,32 +59,58 @@ impl External {
     pub fn new(config: Arc<ConfigStore>) -> Self {
         Self {
             config,
-            instances: Mutex::new(HashMap::new()),
+            instances: Default::default(),
             #[cfg(test)]
-            headless: false,
+            headless: Default::default(),
         }
+    }
+
+    fn instance(&self, session: &str, backend: &str) -> BrowserSlot {
+        let mut slots = self.instances.lock();
+        slots.retain(|_, slot| {
+            Arc::strong_count(slot) > 1
+                || slot.try_lock().map_or(true, |browser| browser.as_ref().is_some_and(|b| !b.pipe.closed()))
+        });
+        slots.entry((session.into(), backend.into())).or_default().clone()
+    }
+
+    pub fn status(&self, session: &str, backend: &str) -> Option<Option<super::ExternalTab>> {
+        let slot = self.instances.lock().get(&(session.into(), backend.into())).cloned();
+        let Some(slot) = slot else {
+            return Some(None);
+        };
+        let browser = slot.try_lock().ok()?;
+        Some(browser.as_ref().filter(|b| !b.pipe.closed()).and_then(|browser| {
+            let id = browser.current.or_else(|| browser.tabs.keys().next().copied())?;
+            let tab = browser.tabs.get(&id)?;
+            Some(super::ExternalTab { id, manual: tab.manual })
+        }))
+    }
+
+    pub async fn end(&self, session: &str, backend: &str, expected: Option<u64>) -> Result<(), String> {
+        let slot = self.instance(session, backend);
+        let mut entry = slot.lock().await;
+        if let Some(id) = expected
+            && entry.as_ref().is_some_and(|browser| !browser.tabs.contains_key(&id))
+        {
+            return Err(missing());
+        }
+        if let Some(browser) = entry.take() {
+            browser.pipe.shutdown().await;
+        }
+        Ok(())
     }
 
     #[cfg(test)]
     pub(crate) async fn disconnect_for_test(&self, session: &str, backend: &str) {
-        let mut instances = self.instances.lock().await;
-        let browser = instances.get_mut(&(session.to_owned(), backend.to_owned())).unwrap();
-        let _ = browser.pipe.call(None, "Browser.close", json!({})).await;
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while !browser.pipe.closed() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .unwrap();
-        let browser = instances.remove(&(session.to_owned(), backend.to_owned())).unwrap();
-        browser.pipe.shutdown().await;
+        self.end(session, backend, None).await.unwrap();
     }
 
     #[cfg(test)]
     pub(crate) async fn close_as_user(&self, session: &str, backend: &str, tab: u64) {
-        let mut instances = self.instances.lock().await;
-        let browser = instances.get_mut(&(session.to_owned(), backend.to_owned())).unwrap();
+        let slot = self.instance(session, backend);
+        let mut entry = slot.lock().await;
+        let browser = entry.as_mut().unwrap();
         let target = browser.tabs[&tab].target.clone();
         browser.pipe.call(None, "Target.closeTarget", json!({"targetId":target})).await.unwrap();
     }
@@ -93,15 +121,17 @@ impl External {
         {
             return Err(disconnected());
         }
-        let key = (cmd.session_id.clone(), backend.to_owned());
-        let mut instances = self.instances.lock().await;
-        instances.retain(|_, v| !v.pipe.closed());
         if let Some(url) = cmd.args["url"].as_str()
             && !allowed(url, &self.config)
         {
             return Err(blocked(url));
         }
-        if !instances.contains_key(&key) {
+        let slot = self.instance(&cmd.session_id, backend);
+        let mut entry = slot.lock().await;
+        if entry.as_ref().is_some_and(|browser| browser.pipe.closed()) {
+            *entry = None;
+        }
+        if entry.is_none() {
             if cmd.action == "list_tabs" {
                 return Ok(BrowserReply::text("[]"));
             }
@@ -109,19 +139,19 @@ impl External {
                 return Err(missing());
             }
             #[cfg(test)]
-            let headless = self.headless;
+            let headless = self.headless.load(std::sync::atomic::Ordering::Relaxed);
             #[cfg(not(test))]
             let headless = false;
             let mut pipe = Pipe::start(self.config.clone(), &cmd.session_id, backend, headless)?;
             pipe.call(None, "Browser.setDownloadBehavior", json!({"behavior":"deny"})).await?;
-            instances.insert(key.clone(), Browser { pipe, tabs: BTreeMap::new(), current: None });
+            *entry = Some(Browser { pipe, tabs: BTreeMap::new(), current: None });
         }
-        let browser = instances.get_mut(&key).ok_or_else(missing)?;
+        let browser = entry.as_mut().ok_or_else(missing)?;
         let result = tokio::time::timeout(Duration::from_secs(30), browser.execute(cmd, &self.config))
             .await
             .unwrap_or_else(|_| Err(disconnected()));
         if browser.tabs.is_empty()
-            && let Some(browser) = instances.remove(&key)
+            && let Some(browser) = entry.take()
         {
             browser.pipe.shutdown().await;
         }
@@ -192,13 +222,16 @@ impl Browser {
             }
         }
         let requested = args["tab_id"].as_u64();
-        let id = if action == "open_tab" || (action == "navigate" && requested.or(self.current).is_none()) {
+        let id = if action == "open_tab"
+            || args["_new_tab"] == true
+            || (action == "navigate" && requested.or(self.current).is_none())
+        {
             self.open().await?
         } else {
             requested.or(self.current).ok_or_else(missing)?
         };
         let tab = self.tabs.get(&id).ok_or_else(missing)?.clone();
-        if tab.manual && action != "resume" {
+        if tab.manual && !matches!(action, "resume" | "_target") {
             return Err(
                 ::djg_l10n::t!("独立浏览器标签已交给用户。请等用户完成操作后用 resume 恢复，再重新读取页面。").into()
             );
@@ -207,6 +240,25 @@ impl Browser {
             return Err(::djg_l10n::t!("交还控制后请先用 snapshot 重新读取页面，旧元素编号已失效。").into());
         }
         let sid = Some(tab.session.as_str());
+        if action == "_target" || !args["_target"].is_null() {
+            let live = self.pipe.call(sid, "Page.getFrameTree", json!({})).await?;
+            let frame = &live["frameTree"]["frame"];
+            let url = frame["url"].as_str().ok_or_else(disconnected)?;
+            let stamp = json!({"control":tab.generation,"document":frame["loaderId"],
+                "location":djg_core::tool::content_digest(url.as_bytes())});
+            if action == "_target" {
+                if !allowed(url, config) {
+                    return Err(blocked(url));
+                }
+                return Ok(BrowserReply::text(
+                    json!({"stamp":stamp,"url":if tab.manual { String::new() } else { display_url(url) }}).to_string(),
+                ));
+            }
+            let expected = &args["_target"];
+            if expected["control"] != stamp["control"] || (expected.get("document").is_some() && *expected != stamp) {
+                return Err(::djg_l10n::t!("浏览器目标或控制权已变化，请重新读取页面后发起操作。").into());
+            }
+        }
         match action {
             "close_tab" => {
                 let response = self.pipe.call(None, "Target.closeTarget", json!({"targetId":tab.target})).await?;
@@ -228,12 +280,15 @@ impl Browser {
                 self.pipe.call(sid, "Page.setInterceptFileChooserDialog", json!({"enabled":!manual})).await?;
                 let target = self.tabs.get_mut(&id).ok_or_else(missing)?;
                 target.manual = manual;
+                target.generation = target.generation.wrapping_add(1);
                 if !manual {
                     // 交还后换一套独立执行环境，让此前即使仍存在于 DOM 中的引用也失效。
-                    target.generation = target.generation.wrapping_add(1);
                     target.needs_snapshot = true;
                 }
                 self.current = Some(id);
+                if manual {
+                    let _ = self.pipe.call(None, "Target.activateTarget", json!({"targetId":tab.target})).await;
+                }
                 return Ok(BrowserReply::text(
                     json!({"tab_id":id,"manual":manual,"refresh_snapshot":!manual}).to_string(),
                 ));
@@ -269,6 +324,13 @@ impl Browser {
             let frame = self.pipe.call(sid, "Page.getFrameTree", json!({})).await?;
             let frame = &frame["frameTree"]["frame"];
             let url = frame["url"].as_str().ok_or_else(disconnected)?;
+            if !matches!(action, "navigate" | "open_tab")
+                && let Some(document) = args["_target"].get("document")
+                && (&frame["loaderId"] != document
+                    || args["_target"]["location"] != djg_core::tool::content_digest(url.as_bytes()))
+            {
+                return Err(::djg_l10n::t!("浏览器目标或控制权已变化，请重新读取页面后发起操作。").into());
+            }
             if !allowed(url, config) || frame.get("unreachableUrl").is_some() {
                 return Err(blocked(url));
             }
@@ -322,7 +384,7 @@ impl Browser {
                 ));
             }
             let action = if action == "screenshot" { "snapshot" } else { action };
-            let mut params = json!({"action":action});
+            let mut params = json!({"action":action,"managed_external":true});
             for key in [
                 "ref",
                 "selector",
@@ -340,7 +402,10 @@ impl Browser {
                     params[key] = value.clone();
                 }
             }
-            let expression = format!("{INIT_SCRIPT}\nwindow.__djg_action({params})");
+            let expression = format!(
+                "{}\nlocation.href === {expected} ? window.__djg_action({params}) : null",
+                INIT_SCRIPT.as_str()
+            );
             let response = self
                 .pipe
                 .call(
@@ -353,12 +418,33 @@ impl Browser {
             if !data.is_object() || !allowed(url, config) {
                 return Err(disconnected());
             }
+            if data["opens_new_tab"] == true {
+                return Err(::djg_l10n::t!(
+                    "此链接会打开新标签。请核对链接地址后用 open_tab 打开，或接管浏览器完成操作。"
+                )
+                .into());
+            }
             if data["ok"] == false {
                 return Err(data["error"].as_str().map(str::to_owned).unwrap_or_else(disconnected));
             }
             if wait && data["matched"] != true {
                 tokio::time::sleep(Duration::from_millis(125)).await;
                 continue;
+            }
+            if matches!(action, "click" | "press_key" | "type") {
+                let targets = self.pipe.call(None, "Target.getTargets", json!({})).await?;
+                if targets["targetInfos"].as_array().is_some_and(|rows| {
+                    rows.iter().any(|row| {
+                        row["type"] == "page"
+                            && row["openerId"] == tab.target
+                            && !self.tabs.values().any(|known| row["targetId"] == known.target)
+                    })
+                }) {
+                    return Err(::djg_l10n::t!(
+                        "页面打开了独立浏览器未管理的新窗口。请接管浏览器查看结果，再决定是否继续。"
+                    )
+                    .into());
+                }
             }
             data["tab_id"] = json!(id);
             let text = data.to_string();

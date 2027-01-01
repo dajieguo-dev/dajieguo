@@ -232,6 +232,8 @@ pub struct BrowserView {
     agent_busy: bool,
     downloads: downloads::Downloads,
     control_epoch: u64,
+    document_epoch: u64,
+    needs_snapshot: bool,
     last_error: Option<String>,
     pending_url: Option<String>,
     webview: Option<WebView>,
@@ -305,6 +307,8 @@ impl BrowserView {
             agent_busy: false,
             downloads: downloads::Downloads::default(),
             control_epoch: 0,
+            document_epoch: 0,
+            needs_snapshot: false,
             last_error: None,
             pending_url: Some(start_url),
             webview: None,
@@ -340,6 +344,7 @@ impl BrowserView {
         let session = shared.model.read(cx).selected().map(str::to_owned);
         let shared = cx.global_mut::<SharedWebContext>();
         self.control_epoch = self.control_epoch.wrapping_add(1);
+        self.needs_snapshot = true;
         self.downloads.revoke();
         self.agent_busy = false;
         if shared.owners.remove(&self.tab_id).is_some() {
@@ -359,6 +364,7 @@ impl BrowserView {
 
     /// 无窗口引用时（Agent 工具调用）更新目标 URL，由下一次挂载/渲染或已有 webview 直接加载。
     pub fn navigate_headless(&mut self, url: String, cx: &mut Context<Self>) -> Result<(), String> {
+        self.document_epoch = self.document_epoch.wrapping_add(1);
         self.awaiting_history = self.current_url.split('#').next() == url.split('#').next() && self.current_url != url;
         self.current_url = url.clone();
         self.last_error = None;
@@ -386,6 +392,7 @@ impl BrowserView {
             _ => return Err(::djg_l10n::t!("没有可前进或后退的页面。").into()),
         };
         result.map_err(|e| e.to_string())?;
+        self.document_epoch = self.document_epoch.wrapping_add(1);
         self.awaiting_history = action != "reload";
         self.last_error = None;
         self.loading = true;
@@ -453,6 +460,9 @@ impl BrowserView {
                     && let Some(url) = self.webview.as_ref().and_then(|wv| wv.url().ok())
                     && normalize_url(&url).is_ok()
                 {
+                    if self.current_url != url {
+                        self.document_epoch = self.document_epoch.wrapping_add(1);
+                    }
                     self.current_url = url.clone();
                     self.url_input.update(cx, |s, cx| s.set_value(url, window, cx));
                     self.loading = false;
@@ -479,6 +489,7 @@ impl BrowserView {
                 }
             }
             ViewEvent::LoadStarted(url) => {
+                self.document_epoch = self.document_epoch.wrapping_add(1);
                 self.downloads.revoke();
                 self.awaiting_history = false;
                 self.last_error = None;
@@ -549,7 +560,7 @@ impl BrowserView {
             WebViewBuilder::new_with_web_context(&mut shared.context)
                 .with_url(&initial)
                 .with_bounds(rect)
-                .with_initialization_script(INIT_SCRIPT)
+                .with_initialization_script(INIT_SCRIPT.as_str())
                 .with_ipc_handler(move |request| {
                     if request.body() == "djg-location" {
                         let _ = tx_location.try_send(ViewEvent::SameDocument);
@@ -623,6 +634,7 @@ impl BrowserView {
 
     /// 窗口关闭时释放原生 WebView，保留当前地址以便窗口重开时重新挂载。
     pub fn detach_webview(&mut self) {
+        self.document_epoch = self.document_epoch.wrapping_add(1);
         if let Some(wv) = self.webview.take() {
             #[cfg(target_os = "linux")]
             if let Some(win) = &self.popup {
@@ -895,20 +907,21 @@ fn select_tab(model: &Entity<Model>, cmd: &BrowserCommand, cx: &mut App) -> Resu
         shared.targets.get(&cmd.session_id).copied()
     };
     let url = cmd.args.get("url").and_then(Value::as_str).map(str::to_owned);
-    let (id, n, created) = if cmd.action == "open_tab" || (cmd.action == "navigate" && target.is_none()) {
-        let (id, n) = model.update(cx, |m, cx| m.open_browser(url, cx));
-        (id, n, true)
-    } else {
-        let id = target.ok_or_else(missing_tab)?;
-        if !shared.owners.contains_key(&id) {
-            return Err(manual_tab());
-        }
-        if shared.owners.get(&id).is_some_and(|owner| owner != &cmd.session_id) {
-            return Err(missing_tab());
-        }
-        let TabKind::Browser(n) = tabs.get(id).ok_or_else(missing_tab)?.kind else { return Err(missing_tab()) };
-        (id, n, false)
-    };
+    let (id, n, created) =
+        if cmd.action == "open_tab" || cmd.args["_new_tab"] == true || (cmd.action == "navigate" && target.is_none()) {
+            let (id, n) = model.update(cx, |m, cx| m.open_browser(url, cx));
+            (id, n, true)
+        } else {
+            let id = target.ok_or_else(missing_tab)?;
+            if !shared.owners.contains_key(&id) {
+                return Err(manual_tab());
+            }
+            if shared.owners.get(&id).is_some_and(|owner| owner != &cmd.session_id) {
+                return Err(missing_tab());
+            }
+            let TabKind::Browser(n) = tabs.get(id).ok_or_else(missing_tab)?.kind else { return Err(missing_tab()) };
+            (id, n, false)
+        };
     // 复核只读已挂载的目标标签，不改变可见标签或后续动作的默认目标。
     if cmd.action == "snapshot" && cmd.args["review_only"] == true {
         if workbench::browser_entity(id, cx).is_none() {
@@ -982,6 +995,27 @@ async fn ready(
     }
 }
 
+fn target_stamp(view: &BrowserView) -> Value {
+    let url = view.webview.as_ref().and_then(|wv| wv.url().ok()).unwrap_or_else(|| view.current_url.clone());
+    json!({"control":view.control_epoch,"document":view.document_epoch,
+           "location":djg_core::tool::content_digest(url.as_bytes())})
+}
+
+fn check_target(view: &BrowserView, expected: &Value) -> Result<(), String> {
+    if expected.is_null() {
+        return Ok(());
+    }
+    let actual = target_stamp(view);
+    if actual["control"] != expected["control"] || (expected.get("document").is_some() && actual != *expected) {
+        return Err(target_changed());
+    }
+    Ok(())
+}
+
+fn target_changed() -> String {
+    ::djg_l10n::t!("浏览器目标或控制权已变化，请重新读取页面后发起操作。").into()
+}
+
 async fn dispatch(model: &Entity<Model>, mut cmd: BrowserCommand, cx: &mut AsyncApp) -> Result<BrowserReply, String> {
     if cmd.action == "list_tabs" {
         return Ok(cx.update(|cx| {
@@ -1013,7 +1047,29 @@ async fn dispatch(model: &Entity<Model>, mut cmd: BrowserCommand, cx: &mut Async
             BrowserReply::text(json!(rows).to_string())
         }));
     }
-    let (id, n, created) = cx.update(|cx| select_tab(model, &cmd, cx))?;
+    if cmd.action == "_target" {
+        return cx.update(|cx| {
+            let n = cmd.args["tab_id"].as_u64().ok_or_else(missing_tab)?;
+            let id = model.read(cx).tabs.find(&TabKind::Browser(n)).ok_or_else(missing_tab)?;
+            if cx.global::<SharedWebContext>().owners.get(&id) != Some(&cmd.session_id) {
+                return Err(manual_tab());
+            }
+            let view = workbench::browser_entity(id, cx).ok_or_else(unavailable)?;
+            let view = view.read(cx);
+            Ok(BrowserReply::text(
+                json!({"stamp":target_stamp(view),"url":display_url(view.current_url())}).to_string(),
+            ))
+        });
+    }
+    let (id, n, created) = cx.update(|cx| {
+        if !cmd.args["_target"].is_null() {
+            let number = cmd.args["tab_id"].as_u64().ok_or_else(target_changed)?;
+            let id = model.read(cx).tabs.find(&TabKind::Browser(number)).ok_or_else(target_changed)?;
+            let view = workbench::browser_entity(id, cx).ok_or_else(target_changed)?;
+            check_target(view.read(cx), &cmd.args["_target"])?;
+        }
+        select_tab(model, &cmd, cx)
+    })?;
     if cmd.action == "close_tab" {
         cx.update(|cx| {
             model.update(cx, |m, cx| m.close_tabs(vec![id], cx));
@@ -1059,6 +1115,11 @@ async fn dispatch(model: &Entity<Model>, mut cmd: BrowserCommand, cx: &mut Async
     // 加载期间也可能先接管再交还，同一会话重新取得控制权不应恢复旧动作。
     let epoch = cx.update(|cx| workbench::browser_entity(id, cx).map_or(0, |view| view.read(cx).control_epoch));
     let view = ready(model, id, &cmd.session_id, epoch, cx).await?;
+    if matches!(cmd.action.as_str(), "click" | "type" | "select" | "press_key" | "hover" | "scroll" | "eval_js")
+        && cx.update(|cx| view.read(cx).needs_snapshot)
+    {
+        return Err(::djg_l10n::t!("交还控制后请先用 snapshot 重新读取页面，旧元素编号已失效。").into());
+    }
     let verify = |cx: &App| -> Result<(), String> {
         if model.read(cx).tabs.get(id).is_none() {
             return Err(missing_tab());
@@ -1085,13 +1146,21 @@ async fn dispatch(model: &Entity<Model>, mut cmd: BrowserCommand, cx: &mut Async
     }
     if cmd.action == "screenshot" && cmd.want_image {
         let (tx, rx) = oneshot::channel();
-        cx.update(|cx| capture::start(view.read(cx).webview.as_ref().ok_or_else(unavailable)?, tx))?;
+        cx.update(|cx| {
+            verify(cx)?;
+            let view = view.read(cx);
+            check_target(view, &cmd.args["_target"])?;
+            capture::start(view.webview.as_ref().ok_or_else(unavailable)?, tx)
+        })?;
         let data = tokio::select! {
             r = rx => r.map_err(|_|unavailable())??,
             _ = cx.background_executor().timer(Duration::from_secs(10)) => return Err(unavailable()),
         };
         let image = cx.background_executor().spawn(async move { capture::encode(data) }).await?;
-        cx.update(|cx| verify(cx))?;
+        cx.update(|cx| {
+            verify(cx)?;
+            check_target(view.read(cx), &cmd.args["_target"])
+        })?;
         return Ok(BrowserReply::with_image(format!("Tab #{n}, {}×{} px", image.width, image.height), image));
     }
     if cmd.action == "screenshot" {
@@ -1100,10 +1169,10 @@ async fn dispatch(model: &Entity<Model>, mut cmd: BrowserCommand, cx: &mut Async
     let wait = cmd.action == "wait_for";
     let timeout = if wait { cmd.args["timeout_ms"].as_u64().unwrap_or(5000) } else { 10000 };
     let deadline = Instant::now() + Duration::from_millis(timeout);
-    let script = if cmd.action == "eval_js" {
+    let mut script = if cmd.action == "eval_js" {
         cmd.args["script"].as_str().ok_or_else(unavailable)?.to_owned()
     } else {
-        let mut args = json!({"action":cmd.action});
+        let mut args = json!({"action":cmd.action,"control_epoch":epoch});
         for key in [
             "ref",
             "selector",
@@ -1124,6 +1193,16 @@ async fn dispatch(model: &Entity<Model>, mut cmd: BrowserCommand, cx: &mut Async
         }
         format!("window.__djg_action ? window.__djg_action({args}) : ({{ok:false,error:'Browser helper missing'}})")
     };
+    if !cmd.args["_target"]["document"].is_null() {
+        let expected_url = cx.update(|cx| {
+            let v = view.read(cx);
+            check_target(v, &cmd.args["_target"])?;
+            v.webview.as_ref().and_then(|wv| wv.url().ok()).ok_or_else(unavailable)
+        })?;
+        let expected_url = json!(expected_url);
+        // 在 WebView 端再次核对地址，防止异步派发期间加载了另一个页面。
+        script = format!("if (location.href !== {expected_url}) throw Error('Browser document changed');\n{script}");
+    }
     let interaction = matches!(cmd.action.as_str(), "hover" | "click" | "type" | "select" | "press_key");
     let unconfirmed = |err: String| {
         if interaction || cmd.action == "eval_js" {
@@ -1147,6 +1226,7 @@ async fn dispatch(model: &Entity<Model>, mut cmd: BrowserCommand, cx: &mut Async
         let (tx, rx) = oneshot::channel();
         cx.update(|cx| {
             verify(cx)?;
+            check_target(view.read(cx), &cmd.args["_target"])?;
             view.read(cx).eval_js(&script, tx);
             Ok::<(), String>(())
         })?;
@@ -1188,13 +1268,45 @@ async fn dispatch(model: &Entity<Model>, mut cmd: BrowserCommand, cx: &mut Async
         }
         let text = data.to_string();
         djg_plugins::browser::check_action_payload(&cmd.action, &text)?;
+        if cmd.action == "snapshot" {
+            cx.update(|cx| view.update(cx, |v, _| v.needs_snapshot = false));
+        }
         return Ok(BrowserReply::text(text));
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Bounds, BrowserView, LogicalPosition, LogicalSize, Model, SharedWebContext, check_target, point, px, size,
+        target_stamp, to_wry_rect,
+    };
+    use gpui_kit::AppContext as _;
+
+    #[::gpui_kit::test]
+    fn approval_target_rejects_old_document_and_reshared_tab(cx: &mut gpui_kit::TestAppContext) {
+        use crate::testkit::{boot, open};
+        let (rig, core) = boot(&[]);
+        cx.update(gpui_kit::init);
+        let model = cx.update(|cx| cx.new(|cx| Model::new(core, cx)));
+        let session = model.read_with(cx, |m, _| m.core.harness.new_session(rig.dir.clone()).unwrap());
+        model.update(cx, |m, cx| m.select(Some(session.id.clone()), cx));
+        cx.update(|cx| cx.set_global(SharedWebContext::new(model.clone(), rig.dir.join("browser"))));
+        let (id, tab) = model.update(cx, |m, cx| m.open_browser(None, cx));
+        let (_, view) = open(cx, |window, cx| cx.new(|cx| BrowserView::new(model.clone(), id, tab, None, window, cx)));
+        view.update(cx, |v, cx| v.toggle_control(cx));
+        let stamp = view.read_with(cx, |v, _| target_stamp(v));
+        view.update(cx, |v, cx| {
+            assert!(check_target(v, &stamp).is_ok());
+            v.navigate_headless("https://example.test/next".into(), cx).unwrap();
+            assert!(check_target(v, &stamp).is_err());
+            let stamp = target_stamp(v);
+            v.toggle_control(cx);
+            v.toggle_control(cx);
+            assert!(check_target(v, &stamp).is_err());
+            assert!(v.needs_snapshot);
+        });
+    }
 
     #[::core::prelude::v1::test]
     fn to_wry_rect_对齐像素边界且钳制负值() {

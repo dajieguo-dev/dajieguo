@@ -163,6 +163,12 @@ impl ApprovalCard {
     }
 }
 
+fn approval_scopes(req: &ApprovalRequest) -> (bool, bool) {
+    let high = req.risk == Risk::High;
+    let labeled = req.scope_label.is_some();
+    (labeled && (!high || req.tool_kind == djg_core::ToolKind::Computer), labeled && !high)
+}
+
 impl Render for ApprovalCard {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
@@ -190,7 +196,7 @@ impl Render for ApprovalCard {
                 .child(body)
         });
 
-        let (allow_session, allow_always) = (req.scope_label.is_some() && !high, req.scope_label.is_some() && !high);
+        let (allow_session, allow_always) = approval_scopes(req);
 
         frame(if high { Tone::Bad } else { Tone::Warn }, cx)
             .track_focus(&self.focus)
@@ -248,7 +254,14 @@ impl Render for ApprovalCard {
                 this.child(if forecast.is_eligible() { line } else { line.text_color(theme.warning) })
             })
             .when_some(req.scope_label.clone().filter(|_| allow_session), |this, label| {
-                this.child(note(::djg_l10n::t!("「本会话允许」「始终允许」适用于：{label}"; label: label), cx))
+                this.child(note(
+                    if allow_always {
+                        ::djg_l10n::t!("「本会话允许」「始终允许」适用于：{label}"; label: label)
+                    } else {
+                        label
+                    },
+                    cx,
+                ))
             })
             .child(if self.denying {
                 v_flex()
@@ -567,6 +580,13 @@ mod tests {
             policy_revision: 0,
             restore: None,
         };
+        assert_eq!(super::approval_scopes(&req), (true, true));
+        let mut desktop = req.clone();
+        desktop.tool_kind = ToolKind::Computer;
+        desktop.risk = Risk::High;
+        assert_eq!(super::approval_scopes(&desktop), (true, false));
+        desktop.scope_label = None;
+        assert_eq!(super::approval_scopes(&desktop), (false, false));
         let (w_app, card) = open(cx, |window, cx| cx.new(|cx| ApprovalCard::new(model.clone(), req, window, cx)));
         draw(cx, w_app);
         card.update(cx, |c, cx| {

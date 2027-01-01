@@ -6,7 +6,19 @@
 
 /// 页面文档开始加载前注入的初始化脚本（幂等）。
 // l10n:ignore
-pub const INIT_SCRIPT: &str = r##"(function() {
+pub static INIT_SCRIPT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    SOURCE.replace(
+        "/* DJG_SENSITIVE_PARAMETERS */",
+        &format!(
+            "const sensitiveParts = {}; const sensitiveNames = {};",
+            serde_json::json!(super::SENSITIVE_PARAMETER_PARTS),
+            serde_json::json!(super::SENSITIVE_PARAMETER_NAMES),
+        ),
+    )
+});
+
+// l10n:ignore
+const SOURCE: &str = r##"(function() {
   if (window.__djg_browser_installed) return;
   window.__djg_browser_installed = true;
 
@@ -15,8 +27,16 @@ pub const INIT_SCRIPT: &str = r##"(function() {
     window.addEventListener('popstate', changed);
     window.addEventListener('hashchange', changed);
   }
+  /* DJG_SENSITIVE_PARAMETERS */
   function scrub(s) {
-    return String(s).replace(/((?:[?&#]|^)(?:[\w-]*(?:token|secret|signature|password|api[_-]?key)|code|session|auth)=)[^&#\s]*/gi, '$1[redacted]')
+    return String(s)
+      .replace(/(https?:\/\/)[^\s/@]+@/gi, '$1')
+      .replace(/((?:[?&#]|^)([^?&#=\s"'<>]+)=)[^&#\s"'<>]*/g, (all, prefix, encoded) => {
+        let key = encoded.toLowerCase();
+        try { key = decodeURIComponent(key); } catch (_) {}
+        return sensitiveNames.includes(key) || sensitiveParts.some(part => key.includes(part))
+          ? prefix + '[redacted]' : all;
+      })
       .replace(/\b(bearer\s+)[^\s"',]+/gi, '$1[redacted]');
   }
   var MAX_LOGS = 100;
@@ -49,8 +69,8 @@ pub const INIT_SCRIPT: &str = r##"(function() {
   });
 
   // 编号绑定文档和节点，不写入页面属性。重新排序不改号，删除、换页后旧编号失效。
-  const prefix = 'e' + Math.random().toString(36).slice(2, 8) + '-';
-  const ids = new WeakMap();
+  const newPrefix = () => 'e' + Math.random().toString(36).slice(2, 8) + '-';
+  let prefix = newPrefix(), ids = new WeakMap(), epoch;
   let serial = 0, refs = new Map();
   const controls = 'a[href],iframe,button,input,textarea,select,summary,[tabindex],[contenteditable]:not([contenteditable=false]),[role]';
   function clean(s, n = 100) { return String(s || '').replace(/\s+/g, ' ').trim().slice(0, n); }
@@ -58,9 +78,9 @@ pub const INIT_SCRIPT: &str = r##"(function() {
     if (password(el)) return 'Sensitive field';
     const labelled = (el.getAttribute('aria-labelledby') || '').split(/\s+/)
       .map(id => id && el.getRootNode().getElementById(id)?.textContent).join(' ').trim();
-    return clean(el.getAttribute('aria-label') || labelled || el.labels?.[0]?.innerText ||
+    return clean(scrub(el.getAttribute('aria-label') || labelled || el.labels?.[0]?.innerText ||
       (el.matches('input,textarea,select') ? el.placeholder : el.innerText) ||
-      el.title || el.alt || el.name || el.id);
+      el.title || el.alt || el.name || el.id || ""));
   }
   function visible(el) {
     if (!el?.isConnected || !el.ownerDocument.defaultView || el.closest('[hidden],[inert]')) return false;
@@ -168,7 +188,7 @@ pub const INIT_SCRIPT: &str = r##"(function() {
         if (el.localName === 'iframe') line += el.contentDocument ? ' (same-origin)' : ' (cross-origin, manual control)';
         if (password(el)) line += ' value=<redacted>';
         else if (el.matches('input[type=checkbox],input[type=radio]')) line += ' checked=' + el.checked;
-        else if (el.matches('input,textarea,select') && el.value) line += ' value="' + clean(el.value) + '"';
+        else if (el.matches('input,textarea,select') && el.value) line += ' value="' + clean(scrub(el.value)) + '"';
         if (!password(el) && el.options && el.localName === 'select') line += ' options=' + JSON.stringify(Array.from(el.options).slice(0,25).map(o => [clean(o.label,40),clean(o.value,40)]));
         if (el.localName === 'a') line += ' href="' + clean(scrub(el.getAttribute('href')),150) + '"';
         for (const name of ['expanded','checked','selected','pressed','invalid','required']) {
@@ -188,6 +208,13 @@ pub const INIT_SCRIPT: &str = r##"(function() {
   };
   window.__djg_action = function(a) {
     try {
+      if (a.control_epoch !== epoch) {
+        epoch = a.control_epoch;
+        prefix = newPrefix();
+        ids = new WeakMap();
+        refs = new Map();
+        serial = 0;
+      }
       if (a.action === 'snapshot') return window.__djg_snapshot(a.offset);
       if (a.action === 'console_logs') {
         const out = logs.slice();
@@ -221,6 +248,7 @@ pub const INIT_SCRIPT: &str = r##"(function() {
         if (el.localName === 'iframe' || el.matches('input[type=file]')) throw Error('Hand control to the user.');
         if (disabled(el)) throw Error('Element is disabled');
         if (password(el)) checkField(el);
+        if (a.managed_external && key === 'Enter' && opensNewTab(el)) return {ok:false, opens_new_tab:true};
         const before = identity(el);
         const plan = key === 'Enter' && el.localName === 'input' && el.form ? submission(el) : null;
         const opts = {key,code:key,bubbles:true,cancelable:true,composed:true};
@@ -255,6 +283,7 @@ pub const INIT_SCRIPT: &str = r##"(function() {
       }
       const before = identity(el), plan = a.submit ? submission(el) : null;
       if (a.action === 'click') {
+        if (a.managed_external && opensNewTab(el)) return {ok:false, opens_new_tab:true};
         el.focus?.({preventScroll:true});
         assertTarget(el,before);
         el.click();
@@ -298,6 +327,12 @@ pub const INIT_SCRIPT: &str = r##"(function() {
       return {ok:true,updated:el.localName,submit_requested:!!a.submit,verify_result:true};
     } catch (e) { return {ok:false,error:String(e)}; }
   };
+  function opensNewTab(el) {
+    const link = el.closest('a[href],area[href]');
+    if (!link) return false;
+    const target = (link.target || link.ownerDocument.querySelector('base[target]')?.target || '').toLowerCase();
+    return target !== '' && !['_self','_parent','_top'].includes(target);
+  }
   function submission(el) {
     const form = el.form || el.closest('form');
     if (!form) return {form};

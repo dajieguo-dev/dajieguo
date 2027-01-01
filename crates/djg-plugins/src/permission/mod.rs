@@ -633,7 +633,7 @@ impl PermissionHook {
             return Decision::Allow;
         }
         Decision::Ask(Ask {
-            reason: ::djg_l10n::t!("要操作你的电脑：截屏、读取界面、移动鼠标、敲键盘").to_string(),
+            reason: ::djg_l10n::t!("要操作你的电脑：读取界面、移动鼠标、敲键盘").to_string(),
             risk: Risk::High,
             rule: Some(Rule {
                 texts: vec![COMPUTER_RULE.to_string()],
@@ -782,7 +782,7 @@ impl PermissionHook {
                         }
                         ApprovalOutcome::AllowedSession
                     }
-                    (AllowScope::Always, Some(rule)) => {
+                    (AllowScope::Always, Some(rule)) if call.kind != ToolKind::Computer => {
                         // MCP 与全局配置落盘涉及跨进程文件锁和 sync_all，卸载到阻塞线程池避免阻塞 Tokio worker。
                         let (mcp, texts): (Vec<String>, Vec<String>) =
                             rule.texts.iter().cloned().partition(|text| text.starts_with("mcp:"));
