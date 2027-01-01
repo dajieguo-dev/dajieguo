@@ -58,20 +58,80 @@ pub fn automation_history(dir: &Path, session: &str) -> Result<Vec<Record>, Stri
     load(&path)
 }
 
-/// 用户在核对实际结果后确认。只有界面读取的那个版本仍然存在时才写入确认。
-pub fn acknowledge_checkpoint(dir: &Path, session: &str, expected: &Record) -> Result<(), String> {
-    let path = timeline_file(dir, session).ok_or_else(storage_error)?;
-    let _lock = lock_timeline(&path)?;
-    let mut history = load(&path)?;
-    let record = history.iter_mut().find(|record| record.id == expected.id);
-    match record {
-        Some(record) if record == expected && record.needs_review() => {
-            record.reviewed_at = Some(chrono::Utc::now().timestamp());
-            write_timeline(&path, &history)
+/// 旧版本每个后端只留下最后一条记录，兼容显示并允许逐条复核。
+pub fn automation_checkpoints(paths: &crate::AppPaths, session: &str) -> Result<Vec<Record>, String> {
+    let browser = paths.browser_dir();
+    let mut history = automation_history(&browser, session)?;
+    if crate::browser::session_data::retired_marker(&browser, session).exists() {
+        return Ok(history);
+    }
+    for backend in ["builtin", "chrome", "edge", "computer"] {
+        let root = if backend == "computer" { paths.computer_dir() } else { browser.clone() };
+        if let Ok(Some(record)) = legacy_record(&root, session, backend)
+            && !history.iter().any(|saved| saved.id == record.id)
+        {
+            history.push(record);
         }
-        // 同一个断点已被确认时，重复点击不再写入。
-        Some(record) if record.reviewed_at.is_some() => Ok(()),
-        _ => Err(::djg_l10n::t!("操作断点已变化，请刷新后再核对。").into()),
+    }
+    history.sort_by_key(|record| record.updated_at);
+    Ok(history)
+}
+
+/// 用户在核对实际结果后确认。只有界面读取的那个版本仍然存在时才写入确认。
+pub fn acknowledge_checkpoint(paths: &crate::AppPaths, session: &str, expected: &Record) -> Result<(), String> {
+    let browser = paths.browser_dir();
+    let path = timeline_file(&browser, session).ok_or_else(storage_error)?;
+    let _lock = lock_timeline(&path)?;
+    if path.with_extension("retired").exists() {
+        return Err(storage_error());
+    }
+    if expected.id.starts_with("legacy-") {
+        let root = if expected.backend == "computer" { paths.computer_dir() } else { browser };
+        let mut record = legacy_record(&root, session, &expected.backend)?.ok_or_else(stale_checkpoint)?;
+        if mark_reviewed(&mut record, expected)? {
+            let file = file(&root, session, &expected.backend).ok_or_else(storage_error)?;
+            let data = serde_json::to_vec(&record).map_err(|_| storage_error())?;
+            crate::atomic::write_private_atomic(&file, &data).map_err(|_| storage_error())?;
+        }
+        return Ok(());
+    }
+    let mut history = load(&path)?;
+    let record = history.iter_mut().find(|record| record.id == expected.id).ok_or_else(stale_checkpoint)?;
+    if mark_reviewed(record, expected)? {
+        write_timeline(&path, &history)?;
+    }
+    Ok(())
+}
+
+fn stale_checkpoint() -> String {
+    ::djg_l10n::t!("操作断点已变化，请刷新后再核对。").into()
+}
+
+fn mark_reviewed(record: &mut Record, expected: &Record) -> Result<bool, String> {
+    if record.id == expected.id && record.reviewed_at.is_some() {
+        return Ok(false);
+    }
+    if record != expected || !record.needs_review() {
+        return Err(stale_checkpoint());
+    }
+    record.reviewed_at = Some(chrono::Utc::now().timestamp());
+    Ok(true)
+}
+
+pub(crate) fn retire_timeline(path: &Path, marker: &Path) -> std::io::Result<()> {
+    let _lock = lock_timeline(path).map_err(std::io::Error::other)?;
+    crate::atomic::write_private_atomic(marker, b"")?;
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+pub(crate) fn reactivate_timeline(path: &Path, marker: &Path) -> std::io::Result<()> {
+    let _lock = lock_timeline(path).map_err(std::io::Error::other)?;
+    match std::fs::remove_file(marker) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
     }
 }
 
@@ -193,6 +253,9 @@ impl Journal {
         if let Some(timeline) = &self.timeline {
             // 执行和人工确认共用文件锁，避免并发覆盖。
             let _lock = lock_timeline(timeline)?;
+            if timeline.with_extension("retired").exists() {
+                return Err(storage_error());
+            }
             let mut history = load(timeline)?;
             if let Some(saved) = history.iter_mut().find(|record| record.id == self.record.id) {
                 saved.clone_from(&self.record);
@@ -262,28 +325,33 @@ pub(super) fn recover(
     backend: &str,
     checkpoint: Option<&str>,
 ) -> Result<Value, String> {
+    if crate::browser::session_data::retired_marker(dir, session).exists() {
+        return Err(::djg_l10n::t!("当前对话在此操作环境下没有恢复记录。").into());
+    }
     let record = automation_history(dir, session)?
         .into_iter()
         .rev()
         .find(|r| r.backend == backend && checkpoint.is_none_or(|id| id == r.id));
     let record = match record {
         Some(record) => record,
-        None if checkpoint.is_some() => return Err(::djg_l10n::t!("当前对话在此操作环境下没有恢复记录。").into()),
-        None => legacy_record(legacy, session, backend)?,
+        None => legacy_record(legacy, session, backend)?
+            .filter(|record| checkpoint.is_none_or(|id| id == record.id))
+            .ok_or_else(|| ::djg_l10n::t!("当前对话在此操作环境下没有恢复记录。").to_string())?,
     };
     render_record(record, backend)
 }
 
-fn legacy_record(dir: &Path, session: &str, backend: &str) -> Result<Record, String> {
+fn legacy_record(dir: &Path, session: &str, backend: &str) -> Result<Option<Record>, String> {
     let path = file(dir, session, backend).ok_or_else(storage_error)?;
-    let bytes = std::fs::read(path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            ::djg_l10n::t!("当前对话在此操作环境下没有恢复记录。").to_string()
-        } else {
-            storage_error()
-        }
-    })?;
-    serde_json::from_slice(&bytes).map_err(|_| storage_error())
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(storage_error()),
+    };
+    let mut record: Record = serde_json::from_slice(&bytes).map_err(|_| storage_error())?;
+    record.backend = backend.to_owned();
+    record.id = format!("legacy-{backend}-{}", record.updated_at);
+    Ok(Some(record))
 }
 
 fn render_record(record: Record, backend: &str) -> Result<Value, String> {
@@ -363,7 +431,8 @@ mod tests {
     }
     #[tokio::test]
     async fn 已核对状态持久化且历史优先保留待核对记录() {
-        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let paths = crate::AppPaths::at(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()));
+        let dir = paths.browser_dir();
         let mut pending = Journal::new(&dir, "one", "chrome", &[json!({"action":"click"})]);
         pending.timeline = timeline_file(&dir, "one");
         let _ = pending.step(0, async { ToolOutput::err("uncertain") }).await;
@@ -378,15 +447,42 @@ mod tests {
         assert_eq!(history.first(), Some(&first));
         let mut stale = first.clone();
         stale.state = "in_flight".into();
-        assert!(acknowledge_checkpoint(&dir, "one", &stale).is_err());
-        assert!(acknowledge_checkpoint(&dir, "other", &first).is_err());
-        acknowledge_checkpoint(&dir, "one", &first).unwrap();
-        acknowledge_checkpoint(&dir, "one", &first).unwrap();
+        assert!(acknowledge_checkpoint(&paths, "one", &stale).is_err());
+        assert!(acknowledge_checkpoint(&paths, "other", &first).is_err());
+        acknowledge_checkpoint(&paths, "one", &first).unwrap();
+        acknowledge_checkpoint(&paths, "one", &first).unwrap();
         let reviewed = recover(&dir, &dir, "one", "chrome", Some(&first.id)).unwrap();
         assert_eq!(reviewed["state"], "unconfirmed");
         assert_eq!(reviewed["completed_steps"], 0);
         assert!(reviewed["reviewed_at"].is_number());
         assert!(!automation_history(&dir, "one").unwrap()[0].needs_review());
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(paths.home).unwrap();
+    }
+    #[tokio::test]
+    async fn 旧断点可以从界面复核并在删除会话时清理() {
+        let paths = crate::AppPaths::at(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()));
+        let browser = paths.browser_dir();
+        let computer = paths.computer_dir();
+        let mut old = Journal::new(&computer, "one", "computer", &[json!({"action":"key"})]);
+        let _ = old.step(0, async { ToolOutput::err("uncertain") }).await;
+        let record = automation_checkpoints(&paths, "one").unwrap().pop().unwrap();
+        assert!(record.id.starts_with("legacy-computer-"));
+        let recovered = recover(&browser, &computer, "one", "computer", Some(&record.id)).unwrap();
+        assert_eq!(recovered["review_step"], 1);
+        acknowledge_checkpoint(&paths, "one", &record).unwrap();
+        let records = automation_checkpoints(&paths, "one").unwrap();
+        assert_eq!(records.len(), 1);
+        assert!(!records[0].needs_review());
+
+        crate::browser::session_data::retire(&paths, "one").unwrap();
+        assert!(automation_checkpoints(&paths, "one").unwrap().is_empty());
+        assert!(!old.path.unwrap().exists());
+        assert!(recover(&browser, &computer, "one", "computer", None).is_err());
+        let mut next = Journal::new(&browser, "one", "chrome", &[json!({"action":"click"})]);
+        next.timeline = timeline_file(&browser, "one");
+        assert!(next.step(0, async { panic!("retired sessions must not issue input") }).await.is_error);
+        crate::browser::session_data::reactivate(&paths, "one").unwrap();
+        assert!(!next.step(0, async { ToolOutput::ok("new session") }).await.is_error);
+        std::fs::remove_dir_all(paths.home).unwrap();
     }
 }

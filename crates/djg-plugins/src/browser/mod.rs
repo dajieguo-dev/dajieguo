@@ -7,6 +7,7 @@
 pub(crate) mod external;
 #[cfg(unix)]
 pub mod identity;
+pub(crate) mod session_data;
 pub mod snapshot_js;
 
 use std::path::PathBuf;

@@ -61,6 +61,11 @@ pub fn boot_with_plugins(paths: AppPaths, rt: tokio::runtime::Handle, plugins: A
     if let Err(e) = paths.ensure() {
         log::warn!("无法创建数据目录 {}：{e}", paths.home.display());
     }
+    #[cfg(unix)]
+    {
+        let paths = paths.clone();
+        rt.spawn_blocking(move || crate::browser::session_data::finish_retirements(&paths));
+    }
     let config = ConfigStore::open(paths.clone());
     let workbench = crate::workbench::Workbench::open(&paths);
     let mcp = crate::mcp::McpHost::new(config.clone(), workbench.clone(), paths.clone(), rt.clone());

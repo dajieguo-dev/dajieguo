@@ -759,7 +759,7 @@ mod tests {
         assert!(out.text.contains("Step 1 `type` FAILED"));
         assert!(out.text.contains("Element not found: e1"));
         assert!(out.text.contains("Current page state after failure"));
-        let records = crate::tools::automation_history(&dir.join("browser"), &session_id).unwrap();
+        let records = crate::tools::automation_checkpoints(&crate::AppPaths::at(dir.clone()), &session_id).unwrap();
         assert_eq!(records.last().unwrap().tab_id, Some(42));
         assert_eq!(records.last().unwrap().state, "unconfirmed");
         let actions = backend.seen_actions.lock().clone();

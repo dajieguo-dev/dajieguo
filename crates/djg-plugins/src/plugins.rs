@@ -39,7 +39,7 @@ pub fn default_plugins() -> AppPlugins {
     let mut set = AppPlugins::default();
     let mut add = |p| set.add(p).expect("duplicate built-in plugin");
     add(AppPlugin::new("sessions", |b, s| match crate::store_jsonl::JsonlStore::new(s.paths.sessions_dir()) {
-        Ok(store) => Ok(b.store(Arc::new(store))),
+        Ok(store) => Ok(b.store(Arc::new(store.with_automation_cleanup(s.paths.clone())))),
         Err(e) => {
             log::error!("无法打开会话存储，本次运行的会话不会被保存：{e}");
             Ok(b.store(Arc::new(djg_core::store::MemoryStore::default())))

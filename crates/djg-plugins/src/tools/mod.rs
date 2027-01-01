@@ -24,7 +24,8 @@ mod memory;
 mod misc;
 mod office;
 mod recovery;
-pub use recovery::{Record as AutomationRecord, acknowledge_checkpoint, automation_history};
+pub use recovery::{Record as AutomationRecord, acknowledge_checkpoint, automation_checkpoints};
+pub(crate) use recovery::{reactivate_timeline, retire_timeline};
 #[cfg(test)]
 mod role_tests;
 mod search;

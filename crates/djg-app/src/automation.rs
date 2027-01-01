@@ -1,5 +1,5 @@
 //! 对话内的浏览器身份和操作进度。复核操作从现有输入框提交，沿用会话的权限和模型确认流程。
-use djg_plugins::tools::{AutomationRecord, acknowledge_checkpoint, automation_history};
+use djg_plugins::tools::{AutomationRecord, acknowledge_checkpoint, automation_checkpoints};
 
 use crate::composer::Composer;
 use crate::kit::{self, tag};
@@ -47,15 +47,16 @@ impl AutomationPanel {
                 (session, changed || run_changed || panel.expanded || busy)
             }) {
                 if let Some(session) = session.filter(|_| refresh) {
-                    let dir = cx.update(|cx| polling_model.read(cx).core.paths.browser_dir());
+                    let paths = cx.update(|cx| polling_model.read(cx).core.paths.clone());
                     let selection = session.clone();
                     let loaded = cx
                         .background_executor()
                         .spawn(async move {
-                            let records = automation_history(&dir, &selection);
+                            let records = automation_checkpoints(&paths, &selection);
                             #[cfg(unix)]
-                            let profiles = ["chrome", "edge"]
-                                .map(|name| djg_plugins::browser::identity::enabled(&dir, &selection, name).ok());
+                            let profiles = ["chrome", "edge"].map(|name| {
+                                djg_plugins::browser::identity::enabled(&paths.browser_dir(), &selection, name).ok()
+                            });
                             (
                                 records,
                                 #[cfg(unix)]
@@ -149,8 +150,8 @@ impl AutomationPanel {
         if model.current_busy() {
             return;
         }
-        let dir = model.core.paths.browser_dir();
-        let work = cx.background_executor().spawn(async move { acknowledge_checkpoint(&dir, &session, &expected) });
+        let paths = model.core.paths.clone();
+        let work = cx.background_executor().spawn(async move { acknowledge_checkpoint(&paths, &session, &expected) });
         cx.spawn_in(window, async move |_, cx| {
             if let Err(error) = work.await {
                 let _ = cx.update(|window, cx| kit::fail(window, cx, error));

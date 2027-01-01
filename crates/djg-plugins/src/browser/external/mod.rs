@@ -79,7 +79,20 @@ impl External {
         browser.pipe.shutdown().await;
     }
 
+    #[cfg(test)]
+    pub(crate) async fn close_as_user(&self, session: &str, backend: &str, tab: u64) {
+        let mut instances = self.instances.lock().await;
+        let browser = instances.get_mut(&(session.to_owned(), backend.to_owned())).unwrap();
+        let target = browser.tabs[&tab].target.clone();
+        browser.pipe.call(None, "Target.closeTarget", json!({"targetId":target})).await.unwrap();
+    }
+
     pub async fn run(&self, backend: &str, cmd: BrowserCommand) -> Result<BrowserReply, String> {
+        if !super::session_data::valid_session(&cmd.session_id)
+            || super::session_data::retired_marker(&self.config.paths().browser_dir(), &cmd.session_id).exists()
+        {
+            return Err(disconnected());
+        }
         let key = (cmd.session_id.clone(), backend.to_owned());
         let mut instances = self.instances.lock().await;
         instances.retain(|_, v| !v.pipe.closed());

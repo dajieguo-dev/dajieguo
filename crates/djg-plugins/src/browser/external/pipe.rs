@@ -11,7 +11,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
 use super::{allowed, disconnected};
-use crate::browser::identity;
+use crate::browser::{identity, session_data::retired_marker};
 use crate::config::ConfigStore;
 
 fn executable(backend: &str) -> Option<&'static str> {
@@ -36,12 +36,13 @@ fn executable(backend: &str) -> Option<&'static str> {
 struct Profile {
     path: PathBuf,
     temporary: bool,
+    retirement: PathBuf,
     _lease: std::fs::File,
 }
 
 impl Drop for Profile {
     fn drop(&mut self) {
-        if self.temporary {
+        if self.temporary || self.retirement.exists() {
             let _ = std::fs::remove_dir_all(&self.path);
         }
     }
@@ -70,6 +71,10 @@ impl Pipe {
         let failure = |_| ::djg_l10n::t!("无法启动独立浏览器，请检查安装和临时目录权限。").to_string();
         let dir = config.paths().browser_dir();
         let (persistent, lease) = identity::lock(&dir, session, backend)?;
+        let retirement = retired_marker(&dir, session);
+        if retirement.exists() {
+            return Err(disconnected());
+        }
         let temporary = !identity::enabled(&dir, session, backend)?;
         let path = if temporary {
             let path = std::env::temp_dir().join(format!("djg-browser-{}", uuid::Uuid::new_v4()));
@@ -78,7 +83,7 @@ impl Pipe {
         } else {
             persistent
         };
-        let profile = Profile { path, temporary, _lease: lease };
+        let profile = Profile { path, temporary, retirement, _lease: lease };
         let (parent, child) = UnixStream::pair().map_err(failure)?;
         parent.set_nonblocking(true).map_err(failure)?;
         let socket = tokio::net::UnixStream::from_std(parent).map_err(failure)?;
@@ -123,11 +128,16 @@ impl Pipe {
             let mut bytes = Vec::new();
             let idle = tokio::time::sleep(Duration::from_secs(1800));
             tokio::pin!(idle);
+            let mut retirement_check = tokio::time::interval(Duration::from_millis(500));
             loop {
                 // 取消调用时仍收完当前帧，晚到的应答由序号过滤，绝不重发。
                 let mut bounded = (&mut reader).take((16 * 1024 * 1024 - bytes.len()) as u64);
                 let packet = tokio::select! {
                     _ = &mut idle => break,
+                    _ = retirement_check.tick() => {
+                        if profile.retirement.exists() { break; }
+                        continue;
+                    }
                     command = commands.recv() => {
                         let Some(command) = command else {break};
                         idle.as_mut().reset(tokio::time::Instant::now()+Duration::from_secs(1800));
@@ -152,6 +162,9 @@ impl Pipe {
                         }
                     }
                 };
+                if profile.retirement.exists() {
+                    break;
+                }
                 let mut data = packet.to_string().into_bytes();
                 data.push(0);
                 if !matches!(tokio::time::timeout(Duration::from_secs(5), write.write_all(&data)).await, Ok(Ok(()))) {

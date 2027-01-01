@@ -74,12 +74,18 @@ pub struct JsonlStore {
     states: Mutex<HashMap<String, Arc<SessionEntry>>>,
     /// 写锁被占着时再等多久（测试里改，别的地方一律是 `LOCK_GRACE`）。
     lock_grace: Duration,
+    automation_paths: Option<crate::AppPaths>,
 }
 
 impl JsonlStore {
     pub fn new(dir: PathBuf) -> io::Result<Self> {
         std::fs::create_dir_all(&dir)?;
-        Ok(Self { dir, states: Default::default(), lock_grace: LOCK_GRACE })
+        Ok(Self { dir, states: Default::default(), lock_grace: LOCK_GRACE, automation_paths: None })
+    }
+
+    pub(crate) fn with_automation_cleanup(mut self, paths: crate::AppPaths) -> Self {
+        self.automation_paths = Some(paths);
+        self
     }
 
     fn entry(&self, id: &str) -> Arc<SessionEntry> {
@@ -338,6 +344,11 @@ impl SessionStore for JsonlStore {
 
     fn create(&self, meta: &SessionMeta) -> io::Result<()> {
         let _writer = self.claim(&meta.id)?;
+        if let Some(paths) = &self.automation_paths
+            && !self.meta_path(&meta.id).try_exists()?
+        {
+            crate::browser::session_data::reactivate(paths, &meta.id)?;
+        }
         File::create_new(self.log_path(&meta.id))?;
         self.save_meta(meta)
     }
@@ -499,6 +510,9 @@ impl SessionStore for JsonlStore {
         if state.deleted {
             return Ok(());
         }
+        if let Some(paths) = &self.automation_paths {
+            crate::browser::session_data::retire(paths, id)?;
+        }
         let artifacts = self.artifact_dir(id);
         remove_session_path(&artifacts)?;
         // 最后删元数据；前面的操作如果失败，列表仍能找到这个会话并重试。
@@ -560,6 +574,11 @@ impl SessionStore for JsonlStore {
             drop(lock_file);
             let _ = std::fs::remove_file(&lock_path);
         }
+        if let Some(paths) = &self.automation_paths
+            && let Err(error) = crate::browser::session_data::retire(paths, id)
+        {
+            log::warn!("强制删除会话 {id} 的浏览器和操作数据失败：{error}");
+        }
         let artifacts = self.artifact_dir(id);
         if artifacts.exists()
             && let Err(e) = std::fs::remove_dir_all(&artifacts)
@@ -609,6 +628,11 @@ impl SessionStore for JsonlStore {
                 }
             }
         };
+        if let Some(paths) = &self.automation_paths
+            && !self.meta_path(id).try_exists()?
+        {
+            crate::browser::session_data::reactivate(paths, id)?;
+        }
         let mut state = entry.state.lock();
 
         // 持锁状态下重新核对磁盘版本：如果其他窗口/进程已经更新过该会话，拒绝覆盖，避免丢失新消息。

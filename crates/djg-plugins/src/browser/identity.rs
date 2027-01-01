@@ -2,9 +2,7 @@
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 
-pub fn valid_session(id: &str) -> bool {
-    !id.is_empty() && id.len() <= 160 && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-}
+use super::session_data::{retired_marker, valid_session};
 
 fn base(dir: &Path, session: &str, backend: &str) -> Result<PathBuf, String> {
     if !valid_session(session) || !matches!(backend, "chrome" | "edge") {
@@ -58,9 +56,24 @@ pub fn enabled(dir: &Path, session: &str, backend: &str) -> Result<bool, String>
 pub fn set_persistent(dir: &Path, session: &str, backend: &str, save: bool) -> Result<(), String> {
     let (path, _lock) = lock(dir, session, backend)?;
     if save {
+        if retired_marker(dir, session).exists() {
+            return Err(unavailable());
+        }
         return private_dir(&path).map_err(|_| unavailable());
     }
     if enabled(dir, session, backend)? {
+        std::fs::remove_dir_all(path).map_err(|_| unavailable())?;
+    }
+    Ok(())
+}
+
+/// 启动补清和删除会话共用，持锁复查删除标记，避免误删重新导入后的新身份。
+pub(super) fn clean_retired(dir: &Path, session: &str, backend: &str) -> Result<(), String> {
+    if !enabled(dir, session, backend)? {
+        return Ok(());
+    }
+    let (path, _lease) = lock(dir, session, backend)?;
+    if retired_marker(dir, session).exists() && enabled(dir, session, backend)? {
         std::fs::remove_dir_all(path).map_err(|_| unavailable())?;
     }
     Ok(())

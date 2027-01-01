@@ -184,7 +184,7 @@ async fn run(backend: &str) {
     let second = ok(call(json!({"action":"open_tab","url":url})).await);
     let other = serde_json::from_str::<Value>(&second).unwrap()["tab_id"].as_u64().unwrap();
     assert_ne!(tab, other);
-    let history = crate::tools::automation_history(&dir, &cx.session.id).unwrap();
+    let history = crate::tools::automation_checkpoints(config.paths(), &cx.session.id).unwrap();
     assert!(history.iter().any(|record| record.id == checkpoint && record.needs_review()));
     let prior = ok(call(json!({"action":"recover","checkpoint":checkpoint})).await);
     let prior: Value = serde_json::from_str(&prior).unwrap();
@@ -202,7 +202,12 @@ async fn run(backend: &str) {
     config.update(|c| c.permissions.deny.push("fetch:localhost".into())).unwrap();
     assert!(call(json!({"action":"navigate","url":format!("{url}redirect"),"tab_id":other})).await.is_error);
     assert_eq!(submitted.load(Ordering::SeqCst), 2);
-    for id in [other, tab] {
+    tool.external.close_as_user(&cx.session.id, backend, other).await;
+    assert!(call(json!({"action":"snapshot","tab_id":other})).await.is_error);
+    let reopened = ok(call(json!({"action":"navigate","url":url})).await);
+    let replacement = serde_json::from_str::<Value>(&reopened).unwrap()["tab_id"].as_u64().unwrap();
+    assert_ne!(replacement, other);
+    for id in [replacement, tab] {
         ok(call(json!({"action":"close_tab","tab_id":id})).await);
     }
     assert_eq!(ok(call(json!({"action":"list_tabs"})).await), "[]");
@@ -227,7 +232,16 @@ async fn run(backend: &str) {
     let fresh = serde_json::from_str::<Value>(&reopened).unwrap()["tab_id"].as_u64().unwrap();
     assert_ne!(old, fresh);
     assert!(call(json!({"action":"click","tab_id":old,"selector":"#submit"})).await.is_error);
-    ok(call(json!({"action":"close_tab","tab_id":fresh})).await);
+    // 删除对话时实例仍在运行。管道收到删除标记后应关闭实例并移除当前身份。
+    crate::browser::session_data::retire(config.paths(), &cx.session.id).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while crate::browser::identity::enabled(&dir, &cx.session.id, backend).unwrap() {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(crate::tools::automation_checkpoints(config.paths(), &cx.session.id).unwrap().is_empty());
     let stale = call(json!({"action":"click","tab_id":tab,"selector":"#submit"})).await;
     assert!(stale.is_error);
     assert_eq!(submitted.load(Ordering::SeqCst), 2);
