@@ -125,6 +125,21 @@ impl Browser {
             .as_str()
             .ok_or_else(disconnected)?
             .to_owned();
+        let session = match self.attach(&target).await {
+            Ok(session) => session,
+            Err(error) => {
+                let _ = self.pipe.call(None, "Target.closeTarget", json!({"targetId":target})).await;
+                return Err(error);
+            }
+        };
+        // 标签编号在独立进程重启后也不能意外指向新建的页面，保持在 JavaScript 安全整数范围内。
+        let id = (uuid::Uuid::new_v4().as_u128() as u64 & ((1 << 52) - 1)) + 1;
+        self.tabs.insert(id, Tab { target, session, manual: false, generation: 0, needs_snapshot: false });
+        self.current = Some(id);
+        Ok(id)
+    }
+
+    async fn attach(&mut self, target: &str) -> Result<String, String> {
         let attached = self.pipe.call(None, "Target.attachToTarget", json!({"targetId":target,"flatten":true})).await?;
         let session = attached["sessionId"].as_str().ok_or_else(disconnected)?.to_owned();
         self.pipe
@@ -135,17 +150,13 @@ impl Browser {
             )
             .await?;
         self.pipe.call(Some(&session), "Page.setInterceptFileChooserDialog", json!({"enabled":true})).await?;
-        // 标签编号在独立进程重启后也不能意外指向新建的页面，保持在 JavaScript 安全整数范围内。
-        let id = (uuid::Uuid::new_v4().as_u128() as u64 & ((1 << 52) - 1)) + 1;
-        self.tabs.insert(id, Tab { target, session, manual: false, generation: 0, needs_snapshot: false });
-        self.current = Some(id);
-        Ok(id)
+        Ok(session)
     }
 
     async fn execute(&mut self, cmd: BrowserCommand, config: &ConfigStore) -> Result<BrowserReply, String> {
         let action = cmd.action.as_str();
         let args = &cmd.args;
-        if action == "list_tabs" {
+        if action == "list_tabs" || (action == "navigate" && args["tab_id"].is_null()) {
             let targets = self.pipe.call(None, "Target.getTargets", json!({})).await?;
             let targets = targets["targetInfos"].as_array().ok_or_else(disconnected)?;
             let mut rows = Vec::new();
@@ -163,7 +174,9 @@ impl Browser {
             if self.current.is_some_and(|id| !self.tabs.contains_key(&id)) {
                 self.current = None;
             }
-            return Ok(BrowserReply::text(json!(rows).to_string()));
+            if action == "list_tabs" {
+                return Ok(BrowserReply::text(json!(rows).to_string()));
+            }
         }
         let requested = args["tab_id"].as_u64();
         let id = if action == "open_tab" || (action == "navigate" && requested.or(self.current).is_none()) {
@@ -183,7 +196,10 @@ impl Browser {
         let sid = Some(tab.session.as_str());
         match action {
             "close_tab" => {
-                self.pipe.call(None, "Target.closeTarget", json!({"targetId":tab.target})).await?;
+                let response = self.pipe.call(None, "Target.closeTarget", json!({"targetId":tab.target})).await?;
+                if response["success"] == false {
+                    return Err(disconnected());
+                }
                 self.tabs.remove(&id);
                 if self.current == Some(id) {
                     self.current = None;

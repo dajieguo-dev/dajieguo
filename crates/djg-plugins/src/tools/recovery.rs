@@ -206,6 +206,10 @@ impl Journal {
         crate::atomic::write_private_atomic(path, &data).map_err(|_| storage_error())
     }
 
+    pub fn set_step_target(&mut self, index: usize, tab: Option<u64>) {
+        self.targets[index] = tab;
+    }
+
     pub async fn step(&mut self, index: usize, action: impl Future<Output = ToolOutput>) -> ToolOutput {
         if self.cancel.as_ref().is_some_and(|token| token.is_cancelled()) {
             return ToolOutput::err(::djg_l10n::t!("任务已中断。"));

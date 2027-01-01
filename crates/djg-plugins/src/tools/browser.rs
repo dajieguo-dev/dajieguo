@@ -191,6 +191,10 @@ fn validate_backend(args: &Value, action: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn missing_target() -> String {
+    ::djg_l10n::t!("找不到可操作的浏览器标签，请用 list_tabs 核对编号或用 open_tab 新建。").into()
+}
+
 fn validate_step(args: &Value) -> Result<(), String> {
     let action = opt_str(args, "action").unwrap_or_default().to_ascii_lowercase();
     validate_backend(args, &action)?;
@@ -390,12 +394,55 @@ impl Tool for BrowserTool {
         if let Err(e) = validate_step(&args) {
             return ToolOutput::err(e);
         }
+        let mut args = args;
+        if args["tab_id"].is_null() && !matches!(action.as_str(), "open_tab" | "list_tabs") {
+            match self.current_tab(backend(&args), &cx).await {
+                Ok(Some(id)) => args["tab_id"] = json!(id),
+                Ok(None) if action == "navigate" => {}
+                Ok(None) => return ToolOutput::err(missing_target()),
+                Err(err) => return ToolOutput::err(err),
+            }
+        }
         let mut journal = Journal::for_tool(self.host.data_dir(), backend(&args), std::slice::from_ref(&args), &cx);
         journal.step(0, self.execute_single(action, args, want_image, full, &cx)).await
     }
 }
 
 impl BrowserTool {
+    async fn dispatch(
+        &self,
+        selected: &str,
+        cmd: BrowserCommand,
+        cx: &ToolContext,
+    ) -> Result<crate::browser::BrowserReply, String> {
+        tokio::select! {
+            biased;
+            _ = cx.cancel.cancelled() => Err(::djg_l10n::t!("任务已中断。").into()),
+            result = async {
+                #[cfg(unix)]
+                if selected != "builtin" {
+                    return self.external.run(selected,cmd).await;
+                }
+                #[cfg(not(unix))]
+                let _ = selected;
+                self.host.run(cmd).await
+            } => result,
+        }
+    }
+
+    async fn current_tab(&self, selected: &str, cx: &ToolContext) -> Result<Option<u64>, String> {
+        let cmd = BrowserCommand {
+            session_id: cx.session.id.clone(),
+            action: "list_tabs".into(),
+            args: json!({}),
+            want_image: false,
+        };
+        let reply = self.dispatch(selected, cmd, cx).await?;
+        let tabs: Vec<Value> = serde_json::from_str(&reply.text)
+            .map_err(|_| ::djg_l10n::t!("浏览器没有返回有效结果，请先重新读取页面状态。").to_string())?;
+        Ok(tabs.into_iter().find(|row| row["target"] == true).and_then(|row| row["tab_id"].as_u64()))
+    }
+
     async fn execute_single(
         &self,
         action: String,
@@ -428,17 +475,7 @@ impl BrowserTool {
         let cmd = BrowserCommand { session_id: cx.session.id.clone(), action: action.clone(), args, want_image };
         // 新一轮任务可能已经压缩掉旧观测，首张图和快照必须重新提供。
         let baseline = format!("{}:{:?}:{}", cx.session.id, cx.root_run_id, selected);
-        let run_result = tokio::select! {
-            biased;
-            _ = cx.cancel.cancelled() => return ToolOutput::err(::djg_l10n::t!("任务已中断。")),
-            res = async {
-                #[cfg(unix)]
-                if selected!="builtin" {
-                    return self.external.run(&selected,cmd).await;
-                }
-                self.host.run(cmd).await
-            } => res,
-        };
+        let run_result = self.dispatch(&selected, cmd, cx).await;
         match run_result {
             Ok(reply) => {
                 let payload = if action == "screenshot" && reply.image.is_none() { "snapshot" } else { &action };
@@ -494,7 +531,7 @@ impl BrowserTool {
                 return ToolOutput::err(::djg_l10n::t!("批量操作只能在顶层指定浏览器。恢复控制请单独执行。"));
             }
             step["backend"] = json!(backend(args));
-            if step.is_object()
+            if !opt_str(&step, "action").is_some_and(|action| action.eq_ignore_ascii_case("open_tab"))
                 && step.get("tab_id").is_none()
                 && let Some(tab) = args.get("tab_id")
             {
@@ -514,11 +551,37 @@ impl BrowserTool {
         let mut last_action = String::new();
         let mut last_tab = None;
         let mut failed = false;
+        let mut default_tab = None;
+        let mut default_known = false;
 
-        for (idx, step) in prepared.into_iter().enumerate() {
+        for (idx, mut step) in prepared.into_iter().enumerate() {
             let sub_action = opt_str(&step, "action").unwrap_or_default().to_ascii_lowercase();
             last_action = sub_action.clone();
-            last_tab = step.get("tab_id").cloned().filter(|_| sub_action != "open_tab");
+            last_tab = None;
+            if !matches!(sub_action.as_str(), "list_tabs" | "open_tab") && step["tab_id"].is_null() {
+                if !default_known {
+                    match self.current_tab(backend(args), cx).await {
+                        Ok(tab) => {
+                            default_tab = tab;
+                            default_known = true;
+                        }
+                        Err(err) => {
+                            lines.push(format!("[Step {} `{sub_action}` FAILED] {err}", idx + 1));
+                            failed = true;
+                            break;
+                        }
+                    }
+                }
+                if let Some(id) = default_tab {
+                    step["tab_id"] = json!(id);
+                } else if sub_action != "navigate" {
+                    lines.push(format!("[Step {} `{sub_action}` FAILED] {}", idx + 1, missing_target()));
+                    failed = true;
+                    break;
+                }
+            }
+            last_tab = step["tab_id"].as_u64().filter(|_| !matches!(sub_action.as_str(), "open_tab" | "list_tabs"));
+            journal.set_step_target(idx, last_tab);
             cx.progress(format!("[{}/{}] ", idx + 1, steps.len()));
             let step_full = full && idx + 1 == steps.len();
             let res = journal.step(idx, self.execute_single(sub_action.clone(), step, want_image, step_full, cx)).await;
@@ -527,6 +590,14 @@ impl BrowserTool {
                 lines.push(format!("[Step {} `{sub_action}` FAILED] {}", idx + 1, res.text));
                 failed = true;
                 break;
+            }
+            if !matches!(sub_action.as_str(), "list_tabs") {
+                if last_tab.is_none() {
+                    last_tab = serde_json::from_str::<Value>(&res.text).ok().and_then(|data| data["tab_id"].as_u64());
+                }
+                // 截图后的快照可能是文本，但调用前已确定默认标签。关闭后必须明确选择下一个标签。
+                default_tab = if sub_action == "close_tab" { None } else { last_tab };
+                default_known = true;
             }
             lines.push(format!("[Step {} `{sub_action}` ok] {}", idx + 1, res.text));
         }
@@ -538,11 +609,9 @@ impl BrowserTool {
                 last_action.as_str(),
                 "snapshot" | "screenshot" | "close_tab" | "list_tabs" | "handoff" | "download_status"
             )
+            && let Some(tab) = last_tab
         {
-            let mut snap_args = json!({ "action": "snapshot", "backend":backend(args) });
-            if let Some(tab) = last_tab {
-                snap_args["tab_id"] = tab;
-            }
+            let snap_args = json!({"action":"snapshot","backend":backend(args),"tab_id":tab,"review_only":true});
             let snap = self.execute_single("snapshot".into(), snap_args, false, full, cx).await;
             if snap.is_error {
                 if !failed && let Err(err) = journal.observation_failed() {
@@ -589,6 +658,7 @@ mod tests {
         async fn run(&self, cmd: BrowserCommand) -> Result<BrowserReply, String> {
             self.seen_actions.lock().push(cmd.action.clone());
             match cmd.action.as_str() {
+                "list_tabs" => Ok(BrowserReply::text(r#"[{"tab_id":42,"target":true}]"#)),
                 "type" => Ok(BrowserReply::text(r#"{"ok":false,"error":"Element not found: e1"}"#)),
                 "click" => Ok(BrowserReply::text(r#"{"ok":true,"target":"e2"}"#)),
                 "snapshot" => Ok(BrowserReply::text(
@@ -671,6 +741,7 @@ mod tests {
             tool.execute_batch(&json!({"steps":[{"action":"snapshot","full":true}]}), false, false, &cx).await;
         assert!(snapshot.text.contains("END_OF_PAGE"));
         backend.seen_actions.lock().clear();
+        let session_id = cx.session.id.clone();
         let out = tool
             .execute(
                 json!({
@@ -688,8 +759,15 @@ mod tests {
         assert!(out.text.contains("Step 1 `type` FAILED"));
         assert!(out.text.contains("Element not found: e1"));
         assert!(out.text.contains("Current page state after failure"));
+        let records = crate::tools::automation_history(&dir.join("browser"), &session_id).unwrap();
+        assert_eq!(records.last().unwrap().tab_id, Some(42));
+        assert_eq!(records.last().unwrap().state, "unconfirmed");
         let actions = backend.seen_actions.lock().clone();
-        assert_eq!(actions, vec!["type".to_string(), "snapshot".to_string()], "后续 click 绝不能执行");
+        assert_eq!(
+            actions,
+            vec!["list_tabs".to_string(), "type".to_string(), "snapshot".to_string()],
+            "后续 click 绝不能执行"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
