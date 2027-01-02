@@ -92,6 +92,18 @@ def run_checked(cmd, env, cwd, timeout, marker=None, label="command"):
     return proc.stdout, proc.stderr
 
 
+def step_build_djg_cli(ctx):
+    if not ctx["no_build"]:
+        run_checked(
+            ["cargo", "build", "--locked", "-p", "djg-cli"],
+            ctx["env"]("build-home-cli"), ROOT, CARGO_TIMEOUT, label="build djg-cli for fast smoke",
+        )
+    binary = ctx["target"] / "debug" / f"djg{EXE_SUFFIX}"
+    if not binary.is_file():
+        raise StepFailure(f"djg binary not found after build: {binary}")
+    return f"djg debug binary ready: {binary.name}"
+
+
 def step_model_offline(ctx):
     if not ctx["no_build"]:
         run_checked(
@@ -763,7 +775,9 @@ def main():
         ("bindings-handshake", step_bindings_handshake),
     ]
     if args.fast:
-        steps = [item for item in steps if item[0] in ("sdk-stdio", "bindings-handshake")]
+        steps = [("build-djg-cli", step_build_djg_cli)] + [
+            item for item in steps if item[0] in ("sdk-stdio", "bindings-handshake")
+        ]
     if args.with_bindings_sdk:
         steps.append(("bindings-sdk", step_bindings_sdk))
 
