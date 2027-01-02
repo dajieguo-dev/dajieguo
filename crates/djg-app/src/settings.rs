@@ -19,7 +19,7 @@ use djg_core::{
 use djg_plugins::config::{
     AppMode, Config, KeySource, PROTOCOL_ANTHROPIC, PROTOCOL_GEMINI, PROTOCOL_OPENAI_CHAT, PROTOCOL_OPENAI_RESPONSES,
     ProviderEntry, ProviderPreset, guess_model_info, normalize_website_url, output_limit, preset_entry,
-    preset_website_url, presets, protocol_label, protocol_short, protocols,
+    preset_website_url, presets, protocol_label, protocols,
 };
 use djg_plugins::credentials::CredentialStatus;
 use gpui_kit::component::ActiveTheme;
@@ -39,11 +39,13 @@ use crate::theme::{self, Appearance, Tone};
 use crate::updates;
 
 mod account;
+mod balance;
 mod community;
 mod gateway;
 mod mcp;
 mod mcp_form;
 mod pricing;
+mod protocol;
 mod skills;
 mod storage;
 
@@ -192,6 +194,8 @@ pub struct SettingsView {
     /// 每个 Provider 一个「添加模型」输入框。
     model_inputs: HashMap<String, Entity<InputState>>,
     probes: HashMap<String, Probe>,
+    balance: balance::BalancePanel,
+    protocol_panel: protocol::ProtocolPanel,
     probe_gen: HashMap<String, u64>,
     /// 环境里检测到、但用户还没添加的预设服务商密钥（只知道存在，不读值）。
     detected_keys: Vec<ProviderPreset>,
@@ -279,6 +283,8 @@ impl SettingsView {
         let sync_watch = account::watch(&model, cx);
         let initial_account_url = model.read(cx).core.sync.custom_server_url();
         let mut view = Self {
+            balance: balance::BalancePanel::new(model.clone(), cx),
+            protocol_panel: protocol::ProtocolPanel::new(model.clone()),
             model,
             tab: SettingsTab::Models,
             panel: ComputerPanel::default(),
@@ -652,7 +658,7 @@ impl SettingsView {
                     .items_center()
                     .child(div().text_base().font_semibold().child(p.name.clone()))
                     .child(key_tag)
-                    .child(tag(Tone::Quiet, protocol_short(&p.protocol).to_string(), cx))
+                    .child(self.protocol_panel.protocol_button(&p.protocol, &id, &this, cx))
                     .child(div().flex_1())
                     .when_some(website_for_btn, |row, url| {
                         let tip = SharedString::from(url.clone());
@@ -688,6 +694,7 @@ impl SettingsView {
                                 this.update(cx, |this, cx| this.probe(&id, true, window, cx))
                             })
                     })
+                    .child(self.balance.button(&id, &this))
                     .when_some(p.models.first().map(|model| ModelRef::new(id.clone(), model.id.clone())), |row, test| {
                         let this = this.clone();
                         row.child(Button::new(SharedString::from(format!("test-model-{id}"))).small().outline()
@@ -744,6 +751,7 @@ impl SettingsView {
                     .child(Icon::new(IconName::Globe).size_3p5().text_color(theme.muted_foreground))
                     .child(mono(p.base_url.clone(), cx).text_xs().text_color(theme.muted_foreground))
                     .child(div().flex_1())
+                    .child(self.protocol_panel.detect_button(&id, &this))
                     .child({
                         let (model, id, name) = (model.clone(), id.clone(), name_for_web);
                         match website_for_edit {
@@ -790,6 +798,8 @@ impl SettingsView {
                 None => div().into_any_element(),
             })
             .children(probe_line)
+            .children(self.protocol_panel.render_status(&p.id, cx))
+            .children(self.balance.render_status(&p.id, &this, cx))
             .child(self.model_chips(p, cx))
             .into_any_element()
     }
@@ -3496,6 +3506,8 @@ struct AddProvider {
     key_env: Entity<InputState>,
     key: Entity<InputState>,
     busy: bool,
+    proto_busy: bool,
+    proto_status: Option<Result<String, String>>,
 }
 
 pub fn add_provider_dialog(model: Entity<Model>, window: &mut Window, cx: &mut App) {
@@ -3542,6 +3554,8 @@ impl AddProvider {
             key_env,
             key,
             busy: false,
+            proto_busy: false,
+            proto_status: None,
         };
         form.apply_preset(default_ix, window, cx);
         form
@@ -3549,6 +3563,7 @@ impl AddProvider {
 
     fn apply_preset(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.preset = ix;
+        self.proto_status = None;
         let Some(preset) = add_presets().into_iter().nth(ix) else { return };
         self.protocol = preset.protocol.to_string();
         let (name, url, site, env) = if preset.id == "custom" {
@@ -3566,6 +3581,82 @@ impl AddProvider {
         self.website.update(cx, |i, cx| i.set_value(site, window, cx));
         self.key_env.update(cx, |i, cx| i.set_value(env, window, cx));
         cx.notify();
+    }
+
+    fn detect_protocol(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.proto_busy {
+            return;
+        }
+        let url = self.base_url.read(cx).value().trim().trim_end_matches('/').to_string();
+        if url.is_empty() {
+            kit::warn(window, cx, ::djg_l10n::t!("先填写接口地址"));
+            return;
+        }
+        let key = self.key.read(cx).value().trim().to_string();
+        let local = djg_plugins::is_local_model_url(&url);
+        let p = ProviderConfig {
+            id: "detect-protocol".to_string(),
+            name: self.name.read(cx).value().trim().to_string(),
+            protocol: self.protocol.clone(),
+            base_url: url,
+            api_key: (!key.is_empty()).then_some(key),
+            api_key_env: None,
+            headers: Default::default(),
+            model_headers: Default::default(),
+            keys: Vec::new(),
+            models: Vec::new(),
+            quirks: Default::default(),
+            local,
+        };
+        let (config, runtime) = {
+            let m = self.model.read(cx);
+            (m.core.config.clone(), m.core.harness.runtime().clone())
+        };
+        self.proto_busy = true;
+        self.proto_status = None;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let out =
+                cx.background_executor()
+                    .spawn(async move {
+                        runtime.block_on(djg_plugins::protocol_detect::detect_provider_protocols(config, &p))
+                    })
+                    .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.proto_busy = false;
+                this.proto_status = match out {
+                    Ok(det) => {
+                        let installed = this.model.read(cx).core.harness.protocols();
+                        let det = protocol::filter_installed(det, &installed);
+                        let cur = this.protocol.clone();
+                        match det.preferred(&cur).cloned() {
+                            Some(pref) => {
+                                let names = protocol::supported_names(&det.protocol_ids());
+                                let chosen = protocol_label(&pref.protocol).to_string();
+                                this.protocol = pref.protocol.clone();
+                                let cur_url = this.base_url.read(cx).value().trim().trim_end_matches('/').to_string();
+                                if pref.base_url != cur_url {
+                                    let nb = pref.base_url.clone();
+                                    this.base_url.update(cx, |i, cx| i.set_value(nb, window, cx));
+                                }
+                                Some(Ok(::djg_l10n::t!(
+                                    "支持：{supported}；已选 {chosen}";
+                                    supported: names,
+                                    chosen: chosen
+                                )))
+                            }
+                            None => {
+                                Some(Err(::djg_l10n::t!("未检测到支持的推理协议，请检查接口地址、密钥权限或模型分组")
+                                    .to_string()))
+                            }
+                        }
+                    }
+                    Err(e) => Some(Err(e)),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3742,7 +3833,24 @@ impl Render for AddProvider {
         v_flex()
             .gap_3()
             .child(field(::djg_l10n::t!("预设"), preset_pick))
-            .child(field(::djg_l10n::t!("接口协议"), protocol_pick))
+            .child(field(
+                ::djg_l10n::t!("接口协议"),
+                v_flex()
+                    .gap_2()
+                    .child(h_flex().gap_2().child(div().flex_1().child(protocol_pick)).child({
+                        let this = this.clone();
+                        Button::new("detect-add-protocol")
+                            .outline()
+                            .label(::djg_l10n::t!("检测协议"))
+                            .loading(self.proto_busy)
+                            .disabled(self.proto_busy)
+                            .on_click(move |_, window, cx| this.update(cx, |this, cx| this.detect_protocol(window, cx)))
+                    }))
+                    .children(self.proto_status.as_ref().map(|r| match r {
+                        Ok(text) => div().text_xs().text_color(cx.theme().muted_foreground).child(text.clone()),
+                        Err(text) => div().text_xs().text_color(cx.theme().danger).child(text.clone()),
+                    })),
+            ))
             .child(field(::djg_l10n::t!("名称"), Input::new(&self.name)))
             .child(field(::djg_l10n::t!("接口地址（{}）", protocol_hint(&self.protocol)), Input::new(&self.base_url)))
             .child(field(::djg_l10n::t!("官网地址（可选）"), Input::new(&self.website)))

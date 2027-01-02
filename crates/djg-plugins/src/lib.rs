@@ -4,6 +4,7 @@
 pub mod anthropic;
 pub(crate) mod atomic;
 pub mod auditlog;
+pub mod balance;
 pub mod billing;
 pub mod boot;
 pub mod browser;
@@ -26,6 +27,7 @@ pub mod paths;
 pub mod permission;
 pub mod plugins;
 pub mod pricing;
+pub mod protocol_detect;
 pub mod prompts;
 pub mod review;
 pub mod sandbox;
