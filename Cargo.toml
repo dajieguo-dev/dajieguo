@@ -4,7 +4,7 @@ members = ["crates/djg-protocol", "crates/djg-l10n", "crates/djg-core", "crates/
 default-members = ["crates/djg-app", "crates/djg-cli", "crates/djg-computer-helper"]
 
 [workspace.package]
-version = "0.25.12"
+version = "0.25.13"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
