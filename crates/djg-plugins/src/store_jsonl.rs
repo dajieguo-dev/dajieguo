@@ -334,7 +334,7 @@ fn rollback_batch_len(f: &File, path: &Path, previous_len: u64) -> io::Result<()
         let _ = f;
         // Windows 上 append(true) 句柄只有 FILE_APPEND_DATA，调用 set_len 会被拒绝；另开 write 句柄回滚。
         let rw = OpenOptions::new().write(true).open(path)?;
-        return rw.set_len(previous_len);
+        rw.set_len(previous_len)
     }
     #[cfg(not(windows))]
     {
