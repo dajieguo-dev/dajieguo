@@ -19,6 +19,14 @@ on:
         required: false
         type: boolean
         default: false
+      profile:
+        description: "CI 档位：daily=快速档（跳过 macOS/Windows/SDK 重测试）；major=全量 CI（推 main / PR 始终全量）"
+        required: false
+        type: choice
+        options:
+          - daily
+          - major
+        default: daily
 
 permissions:
   contents: read
@@ -101,6 +109,7 @@ jobs:
 
   macos:
     name: macOS (arm64 测试 + x64 类型检查)
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.profile == 'major' }}
     runs-on: macos-latest
     timeout-minutes: 75
     steps:
@@ -138,6 +147,7 @@ jobs:
 
   windows:
     name: Windows (x64)
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.profile == 'major' }}
     runs-on: windows-latest
     timeout-minutes: 90
     defaults:
@@ -228,6 +238,7 @@ jobs:
 
   sdk:
     name: SDK 客户端真实子进程 (${{ matrix.os }})
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.profile == 'major' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75
     defaults:

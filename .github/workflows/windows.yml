@@ -8,7 +8,18 @@ name: Windows 版
 
 on:
   workflow_dispatch:
+    inputs:
+      run_tests:
+        description: "是否运行工作区单元测试（默认运行）"
+        required: false
+        type: boolean
+        default: true
   workflow_call:
+    inputs:
+      run_tests:
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -50,6 +61,7 @@ jobs:
         run: cargo build --release --locked -p djg-app -p djg-cli
 
       - name: 单元测试
+        if: ${{ inputs.run_tests }}
         # 失败就整个运行失败、不发布：Windows 上失败的测试，要么是代码在 Windows 上有问题，要么是测试自己假设了 Unix
         env:
           RUST_BACKTRACE: "1"

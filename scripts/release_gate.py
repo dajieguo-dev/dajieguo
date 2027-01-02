@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""发布前置门禁：同提交 CI 检查、凭据 preflight、tag 与草稿 Release 防覆盖保护。
+"""发布前置门禁：同提交 CI 检查（major 全量 / daily 日常子集）、凭据 preflight、tag 与草稿 Release 防覆盖保护。
 
 仅使用 Python 标准库。GitHub API 与 sleep/时钟均可注入，便于离线单测。
 """
@@ -36,6 +36,15 @@ REQUIRED_CI_JOB_PREFIXES: tuple[str, ...] = (
     "SDK 客户端真实子进程 (macos-",
     "SDK 客户端真实子进程 (windows-",
 )
+
+# 日常快速发版（level=daily）必需的非跳过 job：基础检查 + Linux x64/arm64 clippy（跳过 macOS/Windows/SDK 重测试）
+DAILY_REQUIRED_CI_JOB_PREFIXES: tuple[str, ...] = (
+    "基础检查与开源合规",
+    "Linux (x64,",
+    "Linux (arm64,",
+)
+
+RELEASE_LEVELS: tuple[str, ...] = ("daily", "major")
 
 
 class GateError(Exception):
@@ -128,22 +137,30 @@ def check_required_secrets(channel: str, env: Dict[str, str], root: Path = ROOT,
             raise GateError("SPARKLE_PRIVATE_KEY 与仓库 packaging/macos/sparkle-public-key.txt 公钥不匹配")
 
 
-def jobs_satisfy_ci(run: Dict[str, Any], jobs: List[Dict[str, Any]]) -> tuple[bool, str]:
+def jobs_satisfy_ci(run: Dict[str, Any], jobs: List[Dict[str, Any]], level: str = "major") -> tuple[bool, str]:
+    if level not in RELEASE_LEVELS:
+        raise GateError(f"未知发版档位 level={level!r}（可选 {RELEASE_LEVELS}）")
     if run.get("status") != "completed" or run.get("conclusion") != "success":
         return False, f"run status={run.get('status')} conclusion={run.get('conclusion')}"
     if not jobs:
         return False, "run 没有任何 job"
+    checked_jobs = (
+        [j for j in jobs if j.get("conclusion") != "skipped"] if level == "daily" else list(jobs)
+    )
+    if not checked_jobs:
+        return False, "run 内没有实际执行的非跳过 job"
     bad = [
         f"{job.get('name', '?')}({job.get('status')}/{job.get('conclusion')})"
-        for job in jobs
+        for job in checked_jobs
         if job.get("status") != "completed" or job.get("conclusion") != "success"
     ]
     if bad:
         return False, "存在未成功 job：" + "、".join(bad[:8])
-    names = [str(job.get("name") or "") for job in jobs]
-    for prefix in REQUIRED_CI_JOB_PREFIXES:
+    names = [str(job.get("name") or "") for job in checked_jobs]
+    prefixes = DAILY_REQUIRED_CI_JOB_PREFIXES if level == "daily" else REQUIRED_CI_JOB_PREFIXES
+    for prefix in prefixes:
         if not any(name.startswith(prefix) for name in names):
-            return False, f"缺少必需 CI job（含 Windows/Linux 矩阵核对）：{prefix}"
+            return False, f"缺少必需 CI job（level={level}）：{prefix}"
     return True, ""
 
 
@@ -255,7 +272,11 @@ def check_ci_gate(
     interval_seconds: float = 30.0,
     sleep_fn: Callable[[float], None] = time.sleep,
     monotonic: Callable[[], float] = time.monotonic,
+    level: str = "major",
+    event: Optional[str] = None,
 ) -> dict:
+    if level not in RELEASE_LEVELS:
+        raise GateError(f"未知发版档位 level={level!r}")
     sha = sha.strip().lower()
     if not SHA_RE.match(sha):
         raise GateError(f"目标提交不是完整 Git SHA（40 或 64 位十六进制）：{sha!r}")
@@ -266,16 +287,19 @@ def check_ci_gate(
     last_reason = "尚无该提交的同 SHA CI run（不会用旧提交或其它提交的绿灯顶替）"
     while True:
         runs = client.list_workflow_runs(workflow, sha)
-        matching = [r for r in runs if str(r.get("head_sha") or "").lower() == sha]
+        matching = [
+            r for r in runs
+            if str(r.get("head_sha") or "").lower() == sha and (event is None or r.get("event") == event)
+        ]
         matching.sort(key=lambda r: int(r.get("id") or 0), reverse=True)
 
         invalid_success: List[str] = []
         for run in matching:
             if run.get("status") == "completed" and run.get("conclusion") == "success":
                 jobs = client.list_run_jobs(int(run["id"]))
-                ok, reason = jobs_satisfy_ci(run, jobs)
+                ok, reason = jobs_satisfy_ci(run, jobs, level=level)
                 if ok:
-                    print(f"同提交 CI 门禁通过：sha={sha} run_id={run['id']}（已核对含 Windows 在内的全部必需 job）", file=sys.stderr)
+                    print(f"同提交 CI 门禁通过（level={level}）：sha={sha} run_id={run['id']}", file=sys.stderr)
                     return run
                 invalid_success.append(f"run {run.get('id')}: {reason}")
 
@@ -454,6 +478,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_ci.add_argument("--workflow", default="ci.yml")
     p_ci.add_argument("--timeout-seconds", type=float, default=3600.0)
     p_ci.add_argument("--interval-seconds", type=float, default=30.0)
+    p_ci.add_argument("--level", choices=list(RELEASE_LEVELS), default="major", help="CI 档位：major=全量 8 job；daily=基础检查+Linux clippy")
+    p_ci.add_argument("--event", default="", help="只匹配指定 event 的 run（如 workflow_dispatch）；留空不限")
 
     p_pre = sub.add_parser("preflight", help="凭据、tag 与 Release 防覆盖 preflight")
     p_pre.add_argument("--version", required=True)
@@ -486,6 +512,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 workflow=args.workflow,
                 timeout_seconds=args.timeout_seconds,
                 interval_seconds=args.interval_seconds,
+                level=args.level,
+                event=args.event or None,
             )
         elif args.command == "preflight":
             preflight(

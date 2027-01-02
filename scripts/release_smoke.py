@@ -724,6 +724,7 @@ def main():
         help="bindings-handshake 串行真子进程握手轮数（默认 5，压测可传 20-50），另含并发批次与模拟异常握手",
     )
     parser.add_argument("--keep", action="store_true", help="keep temporary directories for debugging instead of cleaning")
+    parser.add_argument("--fast", action="store_true", help="精简冒烟：只跑 sdk-stdio 与 bindings-handshake（日常快速发版用）")
     parser.add_argument(
         "--with-bindings-sdk", action="store_true",
         help="also run full python3 -B bindings/test_sdk.py (off by default to keep smoke lightweight)",
@@ -761,6 +762,8 @@ def main():
         ("sdk-stdio", step_sdk_stdio),
         ("bindings-handshake", step_bindings_handshake),
     ]
+    if args.fast:
+        steps = [item for item in steps if item[0] in ("sdk-stdio", "bindings-handshake")]
     if args.with_bindings_sdk:
         steps.append(("bindings-sdk", step_bindings_sdk))
 

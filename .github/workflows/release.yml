@@ -1,5 +1,7 @@
 # 多平台发版流水线：推送 v* tag（强制 release 渠道）或手动触发（channel=release|manual，默认 manual）。
-#   - 前置门禁：同提交 ci.yml（含 Windows）全绿、正式发行签名/公证/Sparkle 凭据齐全、tag 与 Release 防覆盖。
+#   - 发版档位 level：daily（默认，日常快速 CI + 不在打包阶段重复单测）/ major（全量 CI 与重复单测全跑）。
+#     推 v* tag 默认 daily；提交信息含 [major-release] / [full-ci] / `Release-Level: major` 时自动走 major。
+#   - 前置门禁：按档位核对同提交 CI（major=全量 8 job，daily=基础检查+Linux clippy）、正式发行签名/公证/Sparkle 凭据、tag 与 Release 防覆盖。
 #   - 五平台构建：macOS release 强制 --sparkle + Developer ID 签名/公证 + edSignature；manual 允许无凭据降级为手动安装包。
 #   - 发布：所有资产先传草稿，回下载验收全部一致后才发布 draft；manual 只发 Pre-release，不上传正式 JSON/appcast。
 name: 发布
@@ -28,6 +30,14 @@ on:
         required: false
         type: boolean
         default: false
+      level:
+        description: "发版档位：daily=日常快速（少量 CI、不重复跑单测）；major=重大全量 CI"
+        required: false
+        type: choice
+        options:
+          - daily
+          - major
+        default: daily
 
 permissions:
   contents: read
@@ -47,7 +57,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     permissions:
-      actions: read
+      actions: write
       contents: read
     outputs:
       version: ${{ steps.meta.outputs.version }}
@@ -55,6 +65,7 @@ jobs:
       channel: ${{ steps.meta.outputs.channel }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
       sha: ${{ steps.meta.outputs.sha }}
+      level: ${{ steps.meta.outputs.level }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -66,6 +77,7 @@ jobs:
         env:
           INPUT_TAG: ${{ inputs.tag }}
           INPUT_CHANNEL: ${{ inputs.channel }}
+          INPUT_LEVEL: ${{ inputs.level }}
         run: |
           set -euo pipefail
           version="$(bash scripts/version.sh get)"
@@ -100,14 +112,28 @@ jobs:
             prerelease="true"
           fi
 
+          level="${INPUT_LEVEL:-}"
+          if [ -z "$level" ]; then
+            if git log -1 --format=%B | grep -Eq '\[(major-release|full-ci)\]|Release-Level:[[:space:]]*major'; then
+              level="major"
+            else
+              level="daily"
+            fi
+          fi
+          if [ "$level" != "daily" ] && [ "$level" != "major" ]; then
+            echo "error: level 只能是 daily 或 major（当前 ${level}）" >&2
+            exit 1
+          fi
+
           {
             echo "version=${version}"
             echo "tag=${tag}"
             echo "channel=${channel}"
             echo "prerelease=${prerelease}"
             echo "sha=${sha}"
+            echo "level=${level}"
           } >> "$GITHUB_OUTPUT"
-          echo "准备发布：version=${version} tag=${tag} channel=${channel} prerelease=${prerelease} sha=${sha}"
+          echo "准备发布：version=${version} tag=${tag} channel=${channel} level=${level} prerelease=${prerelease} sha=${sha}"
 
       - name: 正式发行凭据与 tag/Release 防覆盖 preflight
         env:
@@ -130,13 +156,30 @@ jobs:
           python3 -B scripts/release_gate.py preflight \
             --version "$VERSION" --tag "$TAG" --sha "$SHA" --channel "$CHANNEL"
 
-      - name: 同提交 CI 门禁（遍历同 head_sha 全部 run，核对 Windows 等全部 job）
+      - name: 触发日常快速 CI（仅 daily 档位，在发布 ref 上独立并发组执行）
+        if: steps.meta.outputs.level == 'daily'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DISPATCH_REF: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh workflow run ci.yml --ref "$DISPATCH_REF" -f profile=daily -f run_linux_tests=false
+          echo "已触发 profile=daily 快速 CI（ref=$DISPATCH_REF）"
+
+      - name: 同提交 CI 门禁（major=全量 8 job，daily=基础检查+Linux clippy）
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ steps.meta.outputs.sha }}
+          LEVEL: ${{ steps.meta.outputs.level }}
         run: |
-          python3 -B scripts/release_gate.py ci \
-            --sha "$SHA" --workflow ci.yml --timeout-seconds 3600 --interval-seconds 30
+          if [ "$LEVEL" = "daily" ]; then
+            python3 -B scripts/release_gate.py ci \
+              --sha "$SHA" --workflow ci.yml --level daily --event workflow_dispatch \
+              --timeout-seconds 1200 --interval-seconds 15
+          else
+            python3 -B scripts/release_gate.py ci \
+              --sha "$SHA" --workflow ci.yml --level major --timeout-seconds 3600 --interval-seconds 30
+          fi
 
       - name: 安装 Rust
         run: |
@@ -185,7 +228,7 @@ jobs:
           cache-on-failure: true
 
       - name: 单元测试
-        if: matrix.arch == 'arm64'
+        if: matrix.arch == 'arm64' && needs.preflight.outputs.level == 'major'
         env:
           RUST_BACKTRACE: "1"
         run: |
@@ -200,7 +243,12 @@ jobs:
 
       - name: 发布功能冒烟
         if: matrix.arch == 'arm64'
-        run: python3 -B scripts/release_smoke.py
+        run: |
+          if [ "${{ needs.preflight.outputs.level }}" = "major" ]; then
+            python3 -B scripts/release_smoke.py
+          else
+            python3 -B scripts/release_smoke.py --fast
+          fi
 
       - name: 编译发布版
         run: bash scripts/macos/build.sh --arch "${{ matrix.arch }}"
@@ -374,6 +422,8 @@ jobs:
     name: Windows (x64)
     needs: preflight
     uses: ./.github/workflows/windows.yml
+    with:
+      run_tests: ${{ needs.preflight.outputs.level == 'major' }}
 
   publish:
     name: 草稿汇总验收后发布

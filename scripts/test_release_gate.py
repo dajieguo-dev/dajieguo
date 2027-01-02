@@ -175,6 +175,58 @@ class CiGateTests(unittest.TestCase):
         with self.assertRaises(rg.GateError):
             rg.check_ci_gate(client, SHA_A, timeout_seconds=0)
 
+    def test_daily_level_accepts_skipped_heavy_jobs_and_requires_linux_and_checks(self) -> None:
+        jobs = make_jobs()
+        for j in jobs:
+            if not any(j["name"].startswith(p) for p in rg.DAILY_REQUIRED_CI_JOB_PREFIXES):
+                j["conclusion"] = "skipped"
+        run = run_item(40, SHA_A, "success")
+        run["event"] = "workflow_dispatch"
+        client = FakeClient([run], {40: jobs})
+        chosen = rg.check_ci_gate(
+            client, SHA_A, timeout_seconds=0, level="daily", event="workflow_dispatch"
+        )
+        self.assertEqual(chosen["id"], 40)
+        # 同样 fixture 按 major 全量门禁必须拒绝
+        with self.assertRaises(rg.GateError):
+            rg.check_ci_gate(
+                FakeClient([run], {40: jobs}), SHA_A, timeout_seconds=0, level="major"
+            )
+
+    def test_daily_event_filter_ignores_failed_push_run_while_dispatch_running(self) -> None:
+        failed_push = run_item(50, SHA_A, "failure")
+        failed_push["event"] = "push"
+        dispatch_run = run_item(51, SHA_A, None, status="queued")
+        dispatch_run["event"] = "workflow_dispatch"
+
+        class TurnClient(FakeClient):
+            def list_workflow_runs(self, workflow: str, head_sha: str) -> list[dict]:
+                self.calls += 1
+                if self.calls == 1:
+                    return [failed_push, dispatch_run]
+                ok_run = run_item(51, SHA_A, "success")
+                ok_run["event"] = "workflow_dispatch"
+                return [failed_push, ok_run]
+
+        jobs = [j for j in make_jobs() if j["name"].startswith(rg.DAILY_REQUIRED_CI_JOB_PREFIXES)]
+        clock = FakeClock()
+        chosen = rg.check_ci_gate(
+            TurnClient([], {51: jobs}),
+            SHA_A,
+            timeout_seconds=60,
+            interval_seconds=10,
+            sleep_fn=clock.sleep,
+            monotonic=clock.monotonic,
+            level="daily",
+            event="workflow_dispatch",
+        )
+        self.assertEqual(chosen["id"], 51)
+        self.assertEqual(clock.sleeps, [10])
+
+    def test_invalid_level_rejected(self) -> None:
+        with self.assertRaises(rg.GateError):
+            rg.check_ci_gate(FakeClient([]), SHA_A, level="bogus")
+
     def test_cli_fixture_roundtrip(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             fixture = Path(tmp) / "ci.json"

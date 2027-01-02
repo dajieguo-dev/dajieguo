@@ -118,6 +118,11 @@ git tag v0.8.0 && git push origin v0.8.0
 
 ### 正式发行（`channel=release`）与手动安装构建（`channel=manual`）
 
+- **发版档位 `level`（日常快速 / 重大全量）**：为缩短发版耗时新增两档（不影响产物的草稿原子验收、SHA-256/Ed25519 验签与线上验收）：
+  - **日常档 `daily`（默认）**：推 `v*` tag 或手动触发时 `level` 未指定即为 `daily`。`preflight` 自动在发布 ref 上 dispatch 一次 `ci.yml`（`profile=daily`），在独立并发组里只跑 `基础检查与开源合规` + `Linux x64/arm64 clippy`（约 4 分钟，不占 `main` 串行队列、不占 macOS/Windows runner），门禁命令为 `release_gate.py ci --level daily --event workflow_dispatch`（核对非跳过 job 全绿且包含这三个前缀，超时 20 分钟）。构建阶段不再在 release job 内重复跑 `cargo test --workspace`（macOS arm64 与 Windows 单测日常档跳过），macOS 冒烟改跑 `release_smoke.py --fast`（仅 `sdk-stdio` 与 `bindings-handshake` 秒级项），Windows 仍跑打包与装机冒烟。整体日常发版预计由约 1.5–2 小时缩至约 45–55 分钟。
+  - **重大档 `major`**：用 `workflow_dispatch` 选 `level=major`，或在打 tag 的提交信息里写 `[major-release]` / `[full-ci]` / `Release-Level: major`（推 tag 自动识别为 `major`）。门禁为原完整 `ci.yml` 8 个必需 job 全绿（推 `main` 已跑出的全量 CI 绿灯可直接复用），且 release 构建阶段保留 macOS/Windows 全量 `cargo test` 与完整 `release_smoke.py`。大版本、协议/存储格式/网关重大改动或需要全量把关时用这一档。
+  - 注意：`ci.yml` 本身的 `push` / `pull_request` 触发仍是全量 CI（日常少跑 CI 只体现在发版门禁与发版构建阶段，日常分支提交照常全量检查）；手动 `gh workflow run ci.yml -f profile=daily` 才会跑快速子集。`preflight` job 为 dispatch CI 声明了 `permissions.actions: write`（仅限本 workflow 内 GITHUB_TOKEN）。
+
 - **触发与渠道**：推 `v*` tag 一律按 `release` 处理，tag 必须严格等于 `v<根 Cargo.toml 版本>` 且版本号只能是 `X.Y.Z`（不支持 `vX.Y.Z-rc.1` 后缀 tag）。`workflow_dispatch` 新增 `channel` 选择（`release` / `manual`，默认 `manual`），保持推 tag 为正式 release 不变。
 - **正式发行 Secrets（全部必需，缺任何一个在构建前 preflight 直接失败，绝不降级 ad-hoc）**：
   - Apple 签名：`APPLE_CERTIFICATE` + `APPLE_CERTIFICATE_PASSWORD`（`APPLE_SIGNING_IDENTITY` 可选，默认选临时钥匙串的 Developer ID Application）。
