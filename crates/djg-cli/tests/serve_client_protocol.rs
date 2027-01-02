@@ -280,6 +280,8 @@ fn model_conn(
     done_text: &str,
     usage: bool,
 ) {
+    // Windows 会把监听套接字的非阻塞属性继承给 accept 的连接，先切回阻塞再设超时。
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
     let req = read_http_request(&mut stream);
