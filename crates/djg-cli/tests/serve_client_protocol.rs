@@ -5,7 +5,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -114,6 +114,8 @@ fn result_queries_survive_client_eviction_and_report_expired_and_unknown() {
         let done = s.wait_finished(&rid);
         assert_eq!(done["status"], "failed");
         assert!(done["request_count"].is_u64());
+        assert_eq!(done["model_request_count"], 0);
+        assert_eq!(done["failed_request_count"], 0);
         assert!(done["input_tokens"].is_u64());
         run_ids.push(rid);
     }
@@ -222,6 +224,7 @@ struct ModelServer {
     port: u16,
     stop: Arc<AtomicBool>,
     aborted: Arc<AtomicBool>,
+    retry_requests: Arc<AtomicUsize>,
 }
 
 impl Drop for ModelServer {
@@ -269,11 +272,22 @@ fn write_sse(stream: &mut TcpStream, body: &Value) -> bool {
     stream.write_all(chunk.as_bytes()).is_ok()
 }
 
-fn model_conn(mut stream: TcpStream, stop: &AtomicBool, aborted: &AtomicBool, done_text: &str, usage: bool) {
+fn model_conn(
+    mut stream: TcpStream,
+    stop: &AtomicBool,
+    aborted: &AtomicBool,
+    retry_requests: &AtomicUsize,
+    done_text: &str,
+    usage: bool,
+) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
     let req = read_http_request(&mut stream);
     if !req.starts_with("POST") {
+        return;
+    }
+    if req.contains("retry_once") && retry_requests.fetch_add(1, Ordering::SeqCst) == 0 {
+        let _ = stream.write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nConnection: close\r\n\r\nbusy");
         return;
     }
     let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
@@ -345,16 +359,21 @@ fn start_model_server(done_text: &'static str, usage: bool) -> (ModelServer, Str
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
-    let server =
-        ModelServer { port, stop: Arc::new(AtomicBool::new(false)), aborted: Arc::new(AtomicBool::new(false)) };
+    let server = ModelServer {
+        port,
+        stop: Arc::new(AtomicBool::new(false)),
+        aborted: Arc::new(AtomicBool::new(false)),
+        retry_requests: Arc::new(AtomicUsize::new(0)),
+    };
     let stop = server.stop.clone();
     let aborted = server.aborted.clone();
+    let retry_requests = server.retry_requests.clone();
     std::thread::spawn(move || {
         while !stop.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((stream, _)) => {
-                    let (stop, aborted) = (stop.clone(), aborted.clone());
-                    std::thread::spawn(move || model_conn(stream, &stop, &aborted, done_text, usage));
+                    let (stop, aborted, retry_requests) = (stop.clone(), aborted.clone(), retry_requests.clone());
+                    std::thread::spawn(move || model_conn(stream, &stop, &aborted, &retry_requests, done_text, usage));
                 }
                 Err(_) => {
                     std::thread::sleep(Duration::from_millis(5));
@@ -420,6 +439,153 @@ fn streaming_subscription_and_usage_fields_match_loopback_run() {
 }
 
 #[test]
+fn request_counts_distinguish_rate_limit_retry_and_model_reply() {
+    let base = std::env::temp_dir().join(format!("djg-retry-count-{}", djg_core::new_id()));
+    let (model, config_toml) = start_model_server("ok", true);
+    let home = base.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("config.toml"), &config_toml).unwrap();
+    let mut child = StdioChild::spawn(&base, &[]);
+    let created = child.request("session/create", json!({"workspace": "."}));
+    let sid = created["result"]["session_id"].as_str().unwrap();
+    let started = child.request("run/start", json!({"session_id":sid,"text":"retry_once"}));
+    let rid = started["result"]["target"]["run_id"].as_str().unwrap();
+    let done = child.wait_finished(rid);
+    assert_eq!(done["status"], "done");
+    assert_eq!(model.retry_requests.load(Ordering::SeqCst), 2);
+    assert_eq!(done["request_count"], 1);
+    assert_eq!(done["model_reply_count"], 1);
+    assert_eq!(done["model_request_count"], 2);
+    assert_eq!(done["retry_count"], 1);
+    assert_eq!(done["failed_request_count"], 1);
+    let result = child.request("run/result", json!({"session_id":sid,"run_id":rid}));
+    assert_eq!(result["result"], done);
+    child.close();
+    let ledger = djg_plugins::workbench::Workbench::open(&djg_plugins::AppPaths::at(home));
+    let counts = ledger.run_request_counts(rid).unwrap().unwrap();
+    assert_eq!((counts.dispatched, counts.retried, counts.failed), (2, 1, 1));
+    drop(ledger);
+
+    let cli_home = base.join("cli-home");
+    std::fs::create_dir_all(&cli_home).unwrap();
+    std::fs::write(cli_home.join("config.toml"), config_toml).unwrap();
+    model.retry_requests.store(0, Ordering::SeqCst);
+    let result = Command::new(env!("CARGO_BIN_EXE_djg"))
+        .env_clear()
+        .envs(std::env::vars_os().filter(|(key, _)| {
+            ["PATH", "SystemRoot", "TEMP", "TMP", "TMPDIR", "PATHEXT", "COMSPEC"].iter().any(|name| key == *name)
+        }))
+        .env("HOME", &base)
+        .env("USERPROFILE", &base)
+        .env("DAJIEGUO_HOME", &cli_home)
+        .current_dir(&base)
+        .args(["run", "--no-tools", "--json", "retry_once"])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let stdout = String::from_utf8(result.stdout).unwrap();
+    let result: Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+    for key in ["model_reply_count", "model_request_count", "retry_count", "failed_request_count"] {
+        assert_eq!(result[key], done[key], "{key}");
+    }
+    drop(model);
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn replay_reports_truncation_pages_history_and_hands_off_to_live_events() {
+    let base = std::env::temp_dir().join(format!("djg-replay-{}", djg_core::new_id()));
+    let (model, config_toml) = start_model_server("ok", true);
+    std::fs::create_dir_all(base.join("home")).unwrap();
+    std::fs::write(base.join("home").join("config.toml"), config_toml).unwrap();
+    let mut child = StdioChild::spawn(&base, &[]);
+    let created = child.request("session/create", json!({"workspace": "."}));
+    let sid = created["result"]["session_id"].as_str().unwrap();
+    let mut runs = Vec::new();
+    for _ in 0..335 {
+        let started = child.request("run/start", json!({"session_id": sid, "text": "test"}));
+        let run = started["result"]["target"]["run_id"].as_str().unwrap().to_owned();
+        assert_eq!(child.wait_finished(&run)["status"], "done");
+        runs.push(run);
+    }
+    let history = |child: &mut StdioChild, params: Value| {
+        let ack = child.request("event/subscribe", params);
+        let result = ack["result"].clone();
+        let count = result["replay"]["count"].as_u64().unwrap();
+        let mut events = Vec::new();
+        for _ in 0..count {
+            let frame = child.read_line();
+            assert_eq!(frame["method"], "session/event");
+            assert_eq!(frame["params"]["subscription_id"], result["subscription_id"]);
+            events.push(frame["params"].clone());
+        }
+        (result, events)
+    };
+    let (latest, tail) = history(&mut child, json!({"session_id":sid,"after_seq":"0","subscription_id":"live"}));
+    assert_eq!(tail.len(), 1000);
+    assert_eq!(latest["replay"]["truncated"], true);
+    assert_eq!(latest["replay"]["first_seq"], tail[0]["seq"]);
+    let until = (tail[0]["seq"].as_str().unwrap().parse::<u64>().unwrap() - 1).to_string();
+    let (_, head) = history(
+        &mut child,
+        json!({"session_id":sid,"after_seq":"0","replay_until_seq":until,"subscription_id":"live"}),
+    );
+    assert_eq!(head.len(), 5);
+    assert_eq!(head[0]["run_id"], runs[0]);
+    let bound = latest["watermark_seq"].clone();
+    let (first, page) = history(&mut child, json!({"session_id":sid,"after_seq":"0","replay_until_seq":bound}));
+    let (last, remainder) = history(
+        &mut child,
+        json!({"session_id":sid,"after_seq":first["replay"]["next_after_seq"],"replay_until_seq":bound}),
+    );
+    assert!(last["replay"]["next_after_seq"].is_null());
+    assert_eq!(
+        page.iter().chain(&remainder).map(|frame| frame["seq"].clone()).collect::<Vec<_>>(),
+        head.iter().chain(&tail).map(|frame| frame["seq"].clone()).collect::<Vec<_>>()
+    );
+    let (filtered, run) =
+        history(&mut child, json!({"session_id":sid,"after_seq":"0","run_id":runs[0],"replay_until_seq":bound}));
+    assert_eq!(run.len(), 3);
+    assert_eq!(filtered["replay"]["truncated"], false);
+    assert!(run.iter().all(|event| event["run_id"] == runs[0]));
+
+    let started = child.request("run/start", json!({"session_id":sid,"text":"test"}));
+    let rid = started["result"]["target"]["run_id"].as_str().unwrap();
+    let ack = child.request(
+        "event/subscribe",
+        json!({"session_id":sid,"after_seq":bound,"run_id":rid,"subscription_id":"handoff"}),
+    );
+    let watermark = ack["result"]["watermark_seq"].as_str().unwrap().parse::<u64>().unwrap();
+    let count = ack["result"]["replay"]["count"].as_u64().unwrap() as usize;
+    assert_eq!(child.wait_finished(rid)["status"], "done");
+    child.request("ping", json!({}));
+    let mut live_count = 0;
+    let mut seqs = Vec::new();
+    for frame in &child.notifications {
+        let params = &frame["params"];
+        if frame["method"] != "session/event" || params["run_id"] != rid {
+            continue;
+        }
+        let Some(seq) = params["seq"].as_str().map(|seq| seq.parse::<u64>().unwrap()) else { continue };
+        match params["subscription_id"].as_str() {
+            Some("handoff") => {
+                assert_eq!(seq <= watermark, seqs.len() < count);
+                seqs.push(seq);
+            }
+            Some("live") => live_count += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(seqs.len(), 3);
+    assert_eq!(live_count, 3);
+    assert!(seqs.windows(2).all(|pair| pair[0] < pair[1]));
+
+    drop(model);
+    child.close();
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn slow_stdout_consumer_does_not_block_run_cancel() {
     let base = std::env::temp_dir().join(format!("djg-d10-{}", djg_core::new_id()));
     let (model, config_toml) = start_model_server("unused", false);
@@ -456,6 +622,8 @@ fn slow_stdout_consumer_does_not_block_run_cancel() {
         }
         if frame["method"] == "run/finished" && frame["params"]["run_id"] == json!(rid2) {
             assert_eq!(frame["params"]["status"], "interrupted");
+            assert_eq!(frame["params"]["model_request_count"], 1);
+            assert_eq!(frame["params"]["failed_request_count"], 0);
             saw_interrupted = true;
         }
     }

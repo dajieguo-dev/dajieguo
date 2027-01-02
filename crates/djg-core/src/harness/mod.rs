@@ -2775,6 +2775,7 @@ pub(crate) struct UsageReceipt {
     usage: Option<Usage>,
     complete: bool,
     error: Option<LlmError>,
+    failed: bool,
     /// 已经收到过正文、思考或工具调用：此后的错误意味着服务商已经开始处理，不能当作被拒绝。
     content: bool,
     /// 已经释放预留（没有产生费用），析构时不再结算。
@@ -2787,6 +2788,9 @@ impl Drop for UsageReceipt {
     fn drop(&mut self) {
         if self.released {
             return;
+        }
+        if self.failed || self.error.is_some() {
+            self.handle.record_failure();
         }
         // 流一开头就被服务商拒绝（限流、认证、参数错误）且没有任何用量：没有产生费用。
         if self.usage.is_none()
@@ -2830,6 +2834,7 @@ impl UsageReceipt {
             usage: None,
             complete: false,
             error: None,
+            failed: false,
             content: false,
             released: false,
             started: std::time::Instant::now(),
@@ -2840,8 +2845,11 @@ impl UsageReceipt {
     /// 请求发出后被服务商明确拒绝：释放预留；其他错误保留预留等用量核对。
     pub(crate) fn rejected_by(&mut self, e: &LlmError) {
         if rejected(e) {
+            self.handle.record_failure();
             self.released = true;
             self.handle.release(failure_code(e));
+        } else {
+            self.failed = true;
         }
     }
 
@@ -2855,6 +2863,7 @@ impl UsageReceipt {
         match chunk {
             Ok(StreamChunk::Usage(usage)) => self.usage = Some(*usage),
             Ok(StreamChunk::Finish(reason)) => {
+                self.failed |= *reason == crate::FinishReason::Error;
                 self.complete = !matches!(
                     reason,
                     crate::FinishReason::Interrupted | crate::FinishReason::Error | crate::FinishReason::LoopAborted

@@ -269,7 +269,12 @@ fn 旧数据库升级后项目工作区保留原有位置和记忆() {
     };
     let conn = rusqlite::Connection::open(paths.workbench_db()).unwrap();
     // 还原独立工作区之前的数据库列和版本，保留已落盘的记录。
-    conn.execute_batch("ALTER TABLE workspaces DROP COLUMN independent; PRAGMA user_version=14;").unwrap();
+    conn.execute_batch(
+        "ALTER TABLE workspaces DROP COLUMN independent;
+         ALTER TABLE model_requests DROP COLUMN dispatch_state;
+         PRAGMA user_version=14;",
+    )
+    .unwrap();
     drop(conn);
     let wb = Workbench::open(&paths);
     let legacy = wb.workspace_by_id(&id).unwrap();

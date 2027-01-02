@@ -730,6 +730,7 @@ async fn run(app: App, args: RunArgs) -> Result<i32> {
     let interactive = std::io::stdin().is_terminal();
     let root = session.id.clone();
     let mut streamed_text = false;
+    let mut finished_run = None;
 
     while let Ok(ev) = rx.recv().await {
         match ev {
@@ -737,6 +738,9 @@ async fn run(app: App, args: RunArgs) -> Result<i32> {
                 let depth = session_depth(&h, &session_id, &root);
                 let Some(depth) = depth else { continue };
                 if args.json {
+                    if depth == 0 && matches!(event.kind, EventKind::TurnFinished { .. }) {
+                        finished_run = event.run_id;
+                    }
                     let line = serde_json::json!({ "session_id": session_id, "event": &*event });
                     println!("{line}");
                     continue;
@@ -863,7 +867,17 @@ async fn run(app: App, args: RunArgs) -> Result<i32> {
     }
     let (status, message) = session.run_outcome();
     if args.json {
-        println!("{}", serde_json::json!({"type": "run_finished", "status": status, "message": message}));
+        let mut result = serde_json::json!({"type": "run_finished", "status": status, "message": message});
+        if let Some(run_id) = finished_run {
+            let replies = session.with_events(|events| djg_core::runstate::digest(run_id, events).steps);
+            result["model_reply_count"] = serde_json::json!(replies);
+            if let Some(counts) = h.run_request_counts(run_id) {
+                result["model_request_count"] = serde_json::json!(counts.dispatched);
+                result["retry_count"] = serde_json::json!(counts.retried);
+                result["failed_request_count"] = serde_json::json!(counts.failed);
+            }
+        }
+        println!("{result}");
     }
     if let Some(error) = h.storage_warning() {
         bail!("{error}");

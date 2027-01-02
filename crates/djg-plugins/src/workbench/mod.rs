@@ -40,7 +40,7 @@ pub use project::{Project, canonical};
 pub use worktree::{WorktreeRecord, WorktreeState};
 
 /// 当前库结构的版本。只增不减：新版本只追加迁移，老程序遇到更新的库只读不写。
-const SCHEMA_VERSION: i64 = 15;
+const SCHEMA_VERSION: i64 = 16;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE projects (
@@ -357,9 +357,14 @@ const SCHEMA_V15: &str = "
 ALTER TABLE workspaces ADD COLUMN independent INTEGER NOT NULL DEFAULT 0 CHECK (independent IN (0, 1));
 ";
 
-const MIGRATIONS: [&str; 15] = [
+// 独立记录请求是否已派发、是否收到明确失败。旧行保留未知状态。
+const SCHEMA_V16: &str = "
+ALTER TABLE model_requests ADD COLUMN dispatch_state TEXT CHECK (dispatch_state IN ('pending', 'sent', 'failed'));
+";
+
+const MIGRATIONS: [&str; 16] = [
     SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6, SCHEMA_V7, SCHEMA_V8, SCHEMA_V9, SCHEMA_V10,
-    SCHEMA_V11, SCHEMA_V12, SCHEMA_V13, SCHEMA_V14, SCHEMA_V15,
+    SCHEMA_V11, SCHEMA_V12, SCHEMA_V13, SCHEMA_V14, SCHEMA_V15, SCHEMA_V16,
 ];
 
 pub fn now_ms() -> i64 {

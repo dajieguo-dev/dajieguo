@@ -49,6 +49,10 @@ class RunFinished(_RunIdentity, total=False):
     finish_reason: str
     text: str
     request_count: int
+    model_reply_count: int
+    model_request_count: int
+    retry_count: int
+    failed_request_count: int
     input_tokens: int
     output_tokens: int
     total_tokens: int

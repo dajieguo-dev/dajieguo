@@ -21,6 +21,7 @@ pub struct SubscribeAck {
     pub session_id: String,
     pub watermark_seq: WireRevision,
     pub subscription_id: String,
+    pub window: Option<djg_protocol::client::ReplayWindow>,
     pub replay: Vec<String>,
 }
 
@@ -254,13 +255,14 @@ fn dispatch_client_request(
         ClientRequest::RunCancel { target } => b.run_cancel(&target).map(|result| {
             json!(ClientResponse::Control { result: json!(result).as_str().unwrap_or("unknown").into() })
         }),
-        ClientRequest::EventSubscribe { session_id, after_seq, run_id, subscription_id } => {
-            b.event_subscribe(&session_id, run_id.as_deref(), after_seq, subscription_id).map(|ack| {
+        ClientRequest::EventSubscribe { session_id, after_seq, replay_until_seq, run_id, subscription_id } => {
+            b.event_subscribe(&session_id, run_id.as_deref(), after_seq, replay_until_seq, subscription_id).map(|ack| {
                 extra.extend(ack.replay);
                 json!(ClientResponse::Subscribed {
                     session_id: ack.session_id,
                     watermark_seq: ack.watermark_seq,
                     subscription_id: Some(ack.subscription_id),
+                    replay: ack.window,
                 })
             })
         }
@@ -339,6 +341,7 @@ pub trait ServeBackend {
         session_id: &str,
         run_id: Option<&str>,
         after_seq: Option<WireRevision>,
+        replay_until_seq: Option<WireRevision>,
         subscription_id: Option<String>,
     ) -> BackendResult<SubscribeAck>;
     fn event_unsubscribe(&mut self, subscription_id: Option<&str>, session_id: Option<&str>) -> BackendResult<()>;
@@ -462,12 +465,14 @@ mod tests {
             session_id: &str,
             _run_id: Option<&str>,
             _after_seq: Option<WireRevision>,
+            _replay_until_seq: Option<WireRevision>,
             subscription_id: Option<String>,
         ) -> BackendResult<SubscribeAck> {
             Ok(SubscribeAck {
                 session_id: session_id.to_owned(),
                 watermark_seq: WireRevision(3),
                 subscription_id: subscription_id.unwrap_or_else(|| "sub-x".into()),
+                window: None,
                 replay: vec![json!({"jsonrpc":"2.0","method":"session/event","params":{"event":"live_text_delta","session_id":session_id,"delta":"hi"}}).to_string()],
             })
         }

@@ -123,6 +123,9 @@ pub enum ClientRequest {
         session_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         after_seq: Option<WireRevision>,
+        /// 仅回放到此序号（含），不创建或更改实时订阅。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replay_until_seq: Option<WireRevision>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         run_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -199,11 +202,25 @@ pub enum ClientResponse {
         watermark_seq: WireRevision,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         subscription_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replay: Option<ReplayWindow>,
     },
     Ok,
     Error {
         error: ClientError,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplayWindow {
+    pub count: usize,
+    /// 实时订阅保留最新一页时，较早的匹配事件是否需要另行补读。
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_seq: Option<WireRevision>,
+    /// 仅回放时有下一页才返回，传回 `after_seq` 即可继续。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_after_seq: Option<WireRevision>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -258,9 +275,18 @@ pub enum ClientNotification {
         finish_reason: Option<FinishReason>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text: Option<String>,
-        /// 本轮模型请求（助手回复步）次数。
+        /// 兼容字段，与 model_reply_count 含义相同。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request_count: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_reply_count: Option<u64>,
+        /// 账本记录已交给模型适配器的次数。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_request_count: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_count: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failed_request_count: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         input_tokens: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -337,6 +363,7 @@ mod tests {
             ClientRequest::EventSubscribe {
                 session_id: "s1".into(),
                 after_seq: Some(big_rev),
+                replay_until_seq: None,
                 run_id: None,
                 subscription_id: Some("sub-1".into()),
             },

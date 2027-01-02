@@ -221,6 +221,28 @@ struct AggRow {
 }
 
 impl Workbench {
+    /// 旧版账本不能区分未发出的请求和发出后被拒的请求，因此省略整轮精确统计。
+    pub fn run_request_counts(&self, run_id: &str) -> Result<Option<djg_core::billing::RunRequestCounts>, String> {
+        self.read(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FILTER (WHERE dispatch_state IS NULL), \
+                 COUNT(*) FILTER (WHERE dispatch_state IN ('sent', 'failed')), \
+                 COUNT(*) FILTER (WHERE dispatch_state IN ('sent', 'failed') AND attempt > 1), \
+                 COUNT(*) FILTER (WHERE dispatch_state = 'failed') FROM model_requests WHERE run_id = ?1",
+                [run_id],
+                |row| {
+                    let unknown = row.get::<_, i64>(0)?;
+                    let counts = djg_core::billing::RunRequestCounts {
+                        dispatched: row.get::<_, i64>(1)? as u64,
+                        retried: row.get::<_, i64>(2)? as u64,
+                        failed: row.get::<_, i64>(3)? as u64,
+                    };
+                    Ok((unknown == 0).then_some(counts))
+                },
+            )
+        })
+    }
+
     fn aggregate(&self, f: &Filter, key: &str) -> Result<Vec<AggRow>, String> {
         let sql = format!(
             "SELECT {key}, r.state, COALESCE(r.currency, ''), COUNT(*), \

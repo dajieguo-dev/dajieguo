@@ -41,6 +41,10 @@ export interface RunFinished {
   finish_reason?: string;
   text?: string;
   request_count?: number;
+  model_reply_count?: number;
+  model_request_count?: number;
+  retry_count?: number;
+  failed_request_count?: number;
   input_tokens?: number;
   output_tokens?: number;
   total_tokens?: number;
@@ -71,6 +75,10 @@ export interface StreamEvent {
   cost?: number;
   currency?: string;
   request_count?: number;
+  model_reply_count?: number;
+  model_request_count?: number;
+  retry_count?: number;
+  failed_request_count?: number;
   finish_reason?: string;
   restrictions?: string[];
   payload?: unknown;

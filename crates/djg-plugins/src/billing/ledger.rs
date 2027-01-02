@@ -410,6 +410,10 @@ fn budget_note(
 }
 
 impl RequestLedger for BillingLedger {
+    fn run_request_counts(&self, run_id: &str) -> Option<djg_core::billing::RunRequestCounts> {
+        self.workbench.run_request_counts(run_id).ok().flatten()
+    }
+
     fn estimate_cost(&self, model: &djg_core::ModelRef, usage: &djg_core::Usage, has_images: bool) -> Option<Money> {
         let config = self.config.get();
         let rate = self.resolve_rate(&config.billing, &model.provider, &model.model)?;
@@ -531,9 +535,9 @@ impl RequestLedger for BillingLedger {
                 "INSERT INTO model_requests \
                  (request_id, owner, state, purpose, attempt, provider_id, model_id, recipient, project_id, session_id, \
                   root_session_id, run_id, task_id, group_id, origin, started_at, price_id, currency, has_images, reserved, \
-                  comparison_id) \
+                  comparison_id, dispatch_state) \
                  VALUES (?1, ?2, 'reserved', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, \
-                         ?20)",
+                         ?20, 'pending')",
                 params![
                     record.id,
                     self.workbench.owner().nonce(),
@@ -707,7 +711,8 @@ impl RequestReceipt for Receipt {
     fn dispatched(&self) -> Result<(), String> {
         self.workbench.write(|tx| {
             tx.execute(
-                "UPDATE model_requests SET state = 'dispatched' WHERE request_id = ?1 AND state = 'reserved'",
+                "UPDATE model_requests SET state = 'dispatched', dispatch_state = 'sent' \
+                 WHERE request_id = ?1 AND state = 'reserved'",
                 [&self.id],
             )
             .map_err(db)?;
@@ -727,6 +732,20 @@ impl RequestReceipt for Receipt {
         });
         if let Err(e) = result {
             log::warn!("请求预留未能释放，已保留待核对：{e}");
+        }
+    }
+
+    fn record_failure(&self) {
+        let result = self.workbench.write(|tx| {
+            tx.execute(
+                "UPDATE model_requests SET dispatch_state = 'failed' WHERE request_id = ?1 AND dispatch_state = 'sent'",
+                [&self.id],
+            )
+            .map_err(db)?;
+            Ok(())
+        });
+        if let Err(e) = result {
+            log::warn!("模型请求失败状态未能写入账本：{e}");
         }
     }
 

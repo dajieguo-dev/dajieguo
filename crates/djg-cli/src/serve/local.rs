@@ -21,6 +21,7 @@ pub struct Subscription {
     pub id: String,
     pub session_id: String,
     pub run_id: Option<String>,
+    pub live_after_seq: u64,
 }
 
 struct StoredRun {
@@ -245,7 +246,9 @@ pub fn build_run_payload(
 ) -> Option<Value> {
     let session = harness.session(session_id).ok()?;
     let events = session.with_events(|evs| evs.to_vec());
-    let digest = djg_core::runstate::digest(run_id.parse().ok()?, &events);
+    let run_uuid = run_id.parse().ok()?;
+    let digest = djg_core::runstate::digest(run_uuid, &events);
+    let request_counts = harness.run_request_counts(run_uuid);
     let status = digest.status.map_or("running", status_wire).to_owned();
 
     let meta_model = session.meta().model;
@@ -310,6 +313,10 @@ pub fn build_run_payload(
         finish_reason,
         text: last_text,
         request_count: Some(u64::from(digest.steps)),
+        model_reply_count: Some(u64::from(digest.steps)),
+        model_request_count: request_counts.map(|counts| counts.dispatched),
+        retry_count: request_counts.map(|counts| counts.retried),
+        failed_request_count: request_counts.map(|counts| counts.failed),
         input_tokens: Some(input_tokens),
         output_tokens: Some(output_tokens),
         total_tokens: Some(input_tokens.saturating_add(output_tokens)),
@@ -332,6 +339,15 @@ fn with_sub(mut value: Value, sub: &Subscription, category: &str, kind: &str) ->
         obj.insert("subscription_id".into(), json!(sub.id));
     }
     value
+}
+
+fn matches_committed(sub: &Subscription, session_id: &str, run_id: Option<&str>, seq: u64) -> bool {
+    seq > sub.live_after_seq && matches_sub(sub, session_id, run_id)
+}
+
+fn terminal_event(mut payload: Value, sub: &Subscription, seq: u64) -> Value {
+    payload["seq"] = json!(WireRevision(seq));
+    with_sub(payload, sub, "result", "run_finished")
 }
 
 fn session_event_notification(
@@ -425,8 +441,8 @@ pub fn dispatch_bus_event(
                 );
                 critical.push(json!({"jsonrpc":"2.0","method":"run/finished","params":payload.clone()}).to_string());
                 let subs = subscriptions.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                for sub in subs.iter().filter(|s| matches_sub(s, &session_id, Some(&rid))) {
-                    let params = with_sub(payload.clone(), sub, "result", "run_finished");
+                for sub in subs.iter().filter(|s| matches_committed(s, &session_id, Some(&rid), event.seq)) {
+                    let params = terminal_event(payload.clone(), sub, event.seq);
                     critical.push(json!({"jsonrpc":"2.0","method":"session/event","params":params}).to_string());
                 }
                 return (critical, transient);
@@ -453,7 +469,9 @@ pub fn dispatch_bus_event(
                 if let Some((base, category, kind)) =
                     session_event_notification(&session_id, &event, active_run.as_deref(), cost_info)
                 {
-                    for sub in subs.iter().filter(|s| matches_sub(s, &session_id, active_run.as_deref())) {
+                    for sub in
+                        subs.iter().filter(|s| matches_committed(s, &session_id, active_run.as_deref(), event.seq))
+                    {
                         let params = with_sub(base.clone(), sub, &category, &kind);
                         critical.push(json!({"jsonrpc":"2.0","method":"session/event","params":params}).to_string());
                     }
@@ -461,12 +479,12 @@ pub fn dispatch_bus_event(
                 return (critical, transient);
             }
             let subs = subscriptions.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let has_match = subs.iter().any(|s| matches_sub(s, &session_id, active_run.as_deref()));
+            let has_match = subs.iter().any(|s| matches_committed(s, &session_id, active_run.as_deref(), event.seq));
             if has_match
                 && let Some((base, category, kind)) =
                     session_event_notification(&session_id, &event, active_run.as_deref(), None)
             {
-                for sub in subs.iter().filter(|s| matches_sub(s, &session_id, active_run.as_deref())) {
+                for sub in subs.iter().filter(|s| matches_committed(s, &session_id, active_run.as_deref(), event.seq)) {
                     let params = with_sub(base.clone(), sub, &category, &kind);
                     critical.push(json!({"jsonrpc":"2.0","method":"session/event","params":params}).to_string());
                 }
@@ -631,60 +649,117 @@ impl ServeBackend for LocalBackend {
         session_id: &str,
         run_id: Option<&str>,
         after_seq: Option<WireRevision>,
+        replay_until_seq: Option<WireRevision>,
         subscription_id: Option<String>,
     ) -> BackendResult<SubscribeAck> {
         if session_id.trim().is_empty() {
             return Err(ServeError::invalid_params("session_id required"));
         }
+        if session_id == "*" && (after_seq.is_some() || replay_until_seq.is_some()) {
+            return Err(ServeError::invalid_params("replay requires a specific session"));
+        }
         let sub_id = subscription_id.filter(|s| !s.is_empty()).unwrap_or_else(djg_core::new_id);
-        let sub =
-            Subscription { id: sub_id.clone(), session_id: session_id.to_owned(), run_id: run_id.map(str::to_owned) };
-        let (watermark, replay) = if session_id != "*" {
-            let session = self.session(session_id)?;
-            session.with_events(|events| {
-                let wm = WireRevision(events.last().map_or(0, |e| e.seq));
-                let mut frames = Vec::new();
-                if let Some(after) = after_seq {
-                    let mut matched: Vec<_> = events.iter().filter(|e| e.seq > after.0).collect();
-                    if matched.len() > REPLAY_LIMIT {
-                        matched.drain(..matched.len() - REPLAY_LIMIT);
-                    }
-                    for ev in matched {
-                        let active = ev.run_id.map(|u| u.to_string()).or_else(|| run_id.map(str::to_owned));
-                        if run_id.is_some_and(|want| active.as_deref() != Some(want)) {
-                            continue;
-                        }
-                        if matches!(ev.kind, EventKind::TurnFinished { .. })
-                            && let Some(rid) = ev.run_id.map(|u| u.to_string())
-                            && let Some(payload) =
-                                build_run_payload(&self.harness, &self.config, &self.catalog, session_id, &rid)
-                        {
-                            frames.push(
-                                json!({"jsonrpc":"2.0","method":"session/event","params":with_sub(payload, &sub, "result", "run_finished")})
-                                    .to_string(),
-                            );
-                        } else if let Some((base, category, kind)) =
-                            session_event_notification(session_id, ev, active.as_deref(), None)
-                        {
-                            frames.push(
-                                json!({"jsonrpc":"2.0","method":"session/event","params":with_sub(base, &sub, &category, &kind)})
-                                    .to_string(),
-                            );
-                        }
-                    }
-                }
-                (wm, frames)
-            })
-        } else {
-            (WireRevision(0), Vec::new())
+        let mut sub = Subscription {
+            id: sub_id.clone(),
+            session_id: session_id.to_owned(),
+            run_id: run_id.map(str::to_owned),
+            live_after_seq: 0,
         };
-        let mut subs = self.subscriptions.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        subs.retain(|s| s.id != sub_id);
-        subs.push(sub);
+        let mut watermark = WireRevision(0);
+        let mut window = None;
+        let mut replay = Vec::new();
+        if session_id != "*" {
+            let session = self.session(session_id)?;
+            let after = after_seq.map_or(0, |seq| seq.0);
+            let wants_replay = after_seq.is_some() || replay_until_seq.is_some();
+            // 回放使用同一份快照的序号上界。释放读锁后再构建终态，避免重入会话锁。
+            let (last_seq, mut page) = session.with_events(|events| {
+                let last_seq = events.last().map_or(0, |e| e.seq);
+                if !wants_replay {
+                    return (last_seq, Vec::new());
+                }
+                let until = replay_until_seq.map_or(last_seq, |seq| seq.0.min(last_seq));
+                let start = events.partition_point(|event| event.seq <= after);
+                let end = events.partition_point(|event| event.seq <= until).max(start);
+                let matching = events[start..end].iter().filter(|event| {
+                    run_id.is_none_or(|id| event.run_id.is_some_and(|run| run.to_string() == id))
+                        && match &event.kind {
+                            EventKind::TurnFinished { .. } => event.run_id.is_some(),
+                            EventKind::UserMessage { injected: false, .. }
+                            | EventKind::AssistantMessage { usage: Some(_), .. }
+                            | EventKind::ToolCall { .. }
+                            | EventKind::ToolResult { .. } => true,
+                            _ => false,
+                        }
+                });
+                let page = if replay_until_seq.is_some() {
+                    matching.take(REPLAY_LIMIT + 1).cloned().collect::<Vec<_>>()
+                } else {
+                    matching.rev().take(REPLAY_LIMIT + 1).cloned().collect::<Vec<_>>()
+                };
+                (last_seq, page)
+            });
+            watermark = WireRevision(last_seq);
+            sub.live_after_seq = last_seq.max(after);
+
+            let has_more = page.len() > REPLAY_LIMIT;
+            page.truncate(REPLAY_LIMIT);
+            if replay_until_seq.is_none() {
+                page.reverse();
+            }
+            if wants_replay {
+                window = Some(djg_protocol::client::ReplayWindow {
+                    count: page.len(),
+                    truncated: has_more && replay_until_seq.is_none(),
+                    first_seq: page.first().map(|event| WireRevision(event.seq)),
+                    next_after_seq: if has_more && replay_until_seq.is_some() {
+                        page.last().map(|event| WireRevision(event.seq))
+                    } else {
+                        None
+                    },
+                });
+            }
+            for event in &page {
+                let run = event.run_id.map(|id| id.to_string());
+                let params = if let EventKind::TurnFinished { status, .. } = &event.kind
+                    && let Some(run_id) = run.as_deref()
+                {
+                    let cached = self
+                        .store
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .entries
+                        .get(run_id)
+                        .and_then(|entry| entry.finished.clone());
+                    let payload = cached
+                        .or_else(|| build_run_payload(&self.harness, &self.config, &self.catalog, session_id, run_id))
+                        .unwrap_or_else(|| {
+                            json!({
+                                "event": "run_finished", "session_id": session_id, "run_id": run_id,
+                                "status": status_wire(*status),
+                            })
+                        });
+                    terminal_event(payload, &sub, event.seq)
+                } else if let Some((base, category, kind)) =
+                    session_event_notification(session_id, event, run.as_deref(), None)
+                {
+                    with_sub(base, &sub, &category, &kind)
+                } else {
+                    continue;
+                };
+                replay.push(json!({"jsonrpc":"2.0","method":"session/event","params":params}).to_string());
+            }
+        }
+        if replay_until_seq.is_none() {
+            let mut subs = self.subscriptions.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            subs.retain(|s| s.id != sub_id);
+            subs.push(sub);
+        }
         Ok(SubscribeAck {
             session_id: session_id.to_owned(),
             watermark_seq: watermark,
             subscription_id: sub_id,
+            window,
             replay,
         })
     }

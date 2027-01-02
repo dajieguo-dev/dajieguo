@@ -160,6 +160,18 @@ pub trait RequestLedger: Send + Sync {
 
     /// 记录某个会话最近一笔请求的提示词缓存命中下降归因（逗号分隔的短码）。
     fn record_cache_miss(&self, _session_id: &str, _reasons: &str) {}
+
+    /// 按运行查询账本确认的模型尝试，缺少记录能力时返回 None。
+    fn run_request_counts(&self, _run_id: &str) -> Option<RunRequestCounts> {
+        None
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RunRequestCounts {
+    pub dispatched: u64,
+    pub retried: u64,
+    pub failed: u64,
 }
 
 /// 单次模型请求的耗时与首字延迟（毫秒）。
@@ -178,6 +190,8 @@ pub trait RequestReceipt: Send + Sync {
     fn dispatched(&self) -> Result<(), String>;
     /// 确定没有产生费用（根本没发出，或服务商明确拒绝了请求）：释放预留。
     fn release(&self, reason: &str);
+    /// 标记适配器明确报告的失败。取消和无法判断结果的请求保留原状态。
+    fn record_failure(&self) {}
     /// 记录本次请求的耗时与首 token 延迟（在 `finish` 之前调用）。
     fn record_timing(&self, _timing: RequestTiming) {}
     /// 结算。重复调用同一用量不会重复计费；`complete` 表示用量是否来自完整的响应。

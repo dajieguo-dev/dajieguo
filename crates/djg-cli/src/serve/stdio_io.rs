@@ -182,15 +182,33 @@ fn is_cancel_frame(bytes: &[u8]) -> bool {
         .is_some_and(|m| m == "run/cancel")
 }
 
-fn spawn_pump(rt: &tokio::runtime::Runtime, b: &LocalBackend, sink: SinkSender) -> tokio::task::JoinHandle<()> {
+fn spawn_pump(
+    rt: &tokio::runtime::Runtime,
+    b: &LocalBackend,
+    sink: SinkSender,
+    frame_order: Arc<Mutex<()>>,
+) -> tokio::task::JoinHandle<()> {
     let h = b.harness.clone();
     let store = b.store.clone();
     let subs = b.subscriptions.clone();
     let cfg = b.config.clone();
     let catalog = b.catalog.clone();
+    let rx = h.bus().subscribe();
     rt.spawn(async move {
-        let rx = h.bus().subscribe();
-        while let Ok(ev) = rx.recv().await {
+        while let Ok(item) = rx.next_item().await {
+            let _order = frame_order.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let ev = match item {
+                djg_core::BusStreamItem::Event(ev) => ev,
+                djg_core::BusStreamItem::Gap(gap) => {
+                    sink.send_critical(
+                        serde_json::json!({
+                            "jsonrpc": "2.0", "method": "event/gap", "params": {"skipped": gap.skipped}
+                        })
+                        .to_string(),
+                    );
+                    continue;
+                }
+            };
             let (critical, transient) = dispatch_bus_event(&h, &store, &subs, &cfg, &catalog, ev);
             for line in critical {
                 sink.send_critical(line);
@@ -226,6 +244,8 @@ pub fn run_stdio(args: super::ServeArgs) -> Result<()> {
     let rt = tokio::runtime::Runtime::new()?;
     let writer = StdoutWriter::spawn_with(std::io::BufWriter::new(std::io::stdout()));
     let sender = writer.sender();
+    // 订阅登记、应答与回放入队不可被实时推送穿插；总线接收和 stdout 写入仍独立。
+    let frame_order = Arc::new(Mutex::new(()));
     let outcome: Result<()> = rt.block_on(async {
         let mut state = ServerState::new();
         let mut backend: Option<LocalBackend> = None;
@@ -274,6 +294,7 @@ pub fn run_stdio(args: super::ServeArgs) -> Result<()> {
                     ));
                     continue;
                 };
+                let _order = frame_order.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 let (mut response, extra) =
                     state.handle_line_full(line, backend.as_mut().map(|b| b as &mut dyn ServeBackend));
                 if backend.is_none() && state.initialized {
@@ -288,7 +309,7 @@ pub fn run_stdio(args: super::ServeArgs) -> Result<()> {
                                 .and_then(|v| v.parse::<usize>().ok())
                                 .unwrap_or(args.result_capacity);
                             let b = LocalBackend::new(root.clone(), harness, capacity);
-                            pump = Some(spawn_pump(&rt, &b, sender.clone()));
+                            pump = Some(spawn_pump(&rt, &b, sender.clone(), frame_order.clone()));
                             backend = Some(b);
                             response = Some(initialized_response(id, true));
                         }

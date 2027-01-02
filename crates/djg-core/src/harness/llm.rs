@@ -25,6 +25,10 @@ pub enum SideQuestionChunk {
 type RequestValidator<'a> = &'a (dyn Fn(&ProviderConfig, &LlmRequest) -> Result<(), LlmError> + Sync);
 
 impl Harness {
+    pub fn run_request_counts(&self, run_id: uuid::Uuid) -> Option<crate::billing::RunRequestCounts> {
+        self.0.ledger.as_ref()?.run_request_counts(&run_id.to_string())
+    }
+
     // ---- LLM ----
 
     #[allow(clippy::too_many_arguments)]

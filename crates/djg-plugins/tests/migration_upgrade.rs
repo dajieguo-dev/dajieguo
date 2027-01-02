@@ -406,6 +406,7 @@ fn 旧版工作台_sqlite_从较早版本升级_数据逐字段保留且重开�
 }
 
 fn assert_workbench_rows(wb: &Workbench, start_version: i64) {
+    assert!(wb.run_request_counts("run-marker-1").unwrap().is_none(), "旧账本的派发状态保持未知");
     let src = include_str!("../src/workbench/mod.rs");
     let latest = extract_schema_version(src);
     wb.read(|c| {
