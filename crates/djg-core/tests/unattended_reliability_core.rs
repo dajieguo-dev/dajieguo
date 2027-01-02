@@ -870,6 +870,17 @@ async fn a06_回执追加失败时保留意图_重启后仍能找到未确认写
     let target = ws.path().join("target.txt");
     let mtime = std::fs::metadata(&target).unwrap().modified().unwrap();
 
+    // 恢复补写仍遇到存储错误。再次启动后应能继续核对，而且不能重写目标文件。
+    fail_append.store(true, Ordering::SeqCst);
+    assert!(h2.recover_interrupted_tools(&session_id, None).is_err());
+    assert!(!intent_of(&restored, "w-restart").closed);
+    h2.shutdown();
+
+    fail_append.store(false, Ordering::SeqCst);
+    let h2 = reopen_harness(store.clone());
+    let restored = h2.session(&session_id).unwrap();
+    assert!(tool_results_for(&restored, "w-restart").is_empty());
+
     let outcomes = h2.recover_interrupted_tools(&session_id, None).unwrap();
     assert_eq!(outcomes.len(), 1, "重启后必须还能找到这笔未确认的写入");
     assert_eq!(outcomes[0].action, RecoveryAction::ConfirmedFromDisk);

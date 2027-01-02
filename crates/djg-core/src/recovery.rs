@@ -229,97 +229,62 @@ pub fn recover_interrupted_tools(
             crate::session::ReceiptState::Missing => {}
         }
 
-        if !authorize(&record) {
-            let message =
-                ::djg_l10n::t!("permission_denied: 写工具 {} 的恢复授权或权限版本已失效，拒绝恢复执行", record.tool);
-            session.append_for_run(
-                EventKind::ToolResult {
-                    call_id: record.call_id.clone(),
-                    name: record.tool.clone(),
-                    content: message.clone(),
-                    is_error: true,
-                    status: Some(RunStatus::Failed),
-                    display: None,
-                    duration_ms: 0,
-                    images: Vec::new(),
-                },
-                record.run_id,
-            );
-            let mut closed = record.clone();
-            closed.closed = true;
-            closed.resolution = Some("permission_rejected".into());
-            write_json_atomic(&path, &closed)?;
-            results.push(ToolRecoveryOutcome {
-                call_id: record.call_id.clone(),
-                tool: record.tool.clone(),
-                action: RecoveryAction::PermissionRejected,
-                message,
-            });
-            continue;
-        }
-
-        let confirmed = record
+        let (action, resolution, message) = if !authorize(&record) {
+            (
+                RecoveryAction::PermissionRejected,
+                "permission_rejected",
+                ::djg_l10n::t!("permission_denied: 写工具 {} 的恢复授权或权限版本已失效，拒绝恢复执行", record.tool),
+            )
+        } else if record
             .expected
             .as_ref()
             .zip(record.path.as_ref())
-            .is_some_and(|(expected, path)| expected.matches_disk(path));
-        if confirmed {
-            let message = ::djg_l10n::t!(
-                "已从磁盘核对确认 {} 的写入结果（内容摘要与预期一致），恢复过程未重复执行写入",
-                record.path.as_ref().map(|p| p.display().to_string()).unwrap_or_default()
-            );
-            session.append_for_run(
-                EventKind::ToolResult {
-                    call_id: record.call_id.clone(),
-                    name: record.tool.clone(),
-                    content: message.clone(),
-                    is_error: false,
-                    status: Some(RunStatus::Done),
-                    display: None,
-                    duration_ms: 0,
-                    images: Vec::new(),
-                },
-                record.run_id,
-            );
-            let mut closed = record.clone();
-            closed.closed = true;
-            closed.resolution = Some("confirmed_from_disk".into());
-            write_json_atomic(&path, &closed)?;
-            results.push(ToolRecoveryOutcome {
-                call_id: record.call_id.clone(),
-                tool: record.tool.clone(),
-                action: RecoveryAction::ConfirmedFromDisk,
-                message,
-            });
+            .is_some_and(|(expected, path)| expected.matches_disk(path))
+        {
+            (
+                RecoveryAction::ConfirmedFromDisk,
+                "confirmed_from_disk",
+                ::djg_l10n::t!(
+                    "已从磁盘核对确认 {} 的写入结果（内容摘要与预期一致），恢复过程未重复执行写入",
+                    record.path.as_ref().map(|p| p.display().to_string()).unwrap_or_default()
+                ),
+            )
         } else {
-            let message = ::djg_l10n::t!(
-                "outcome_unknown: 工具 {} 写入结果未知（中断时缺少回执且磁盘状态与预期不一致或无法核对），已结束该调用且未盲目重跑",
-                record.tool
-            );
-            session.append_for_run(
-                EventKind::ToolResult {
-                    call_id: record.call_id.clone(),
-                    name: record.tool.clone(),
-                    content: message.clone(),
-                    is_error: true,
-                    status: Some(RunStatus::Failed),
-                    display: None,
-                    duration_ms: 0,
-                    images: Vec::new(),
-                },
-                record.run_id,
-            );
-            let mut closed = record.clone();
-            closed.closed = true;
-            closed.resolution = Some("outcome_unknown".into());
-            write_json_atomic(&path, &closed)?;
-            results.push(ToolRecoveryOutcome {
+            (
+                RecoveryAction::OutcomeUnknown,
+                "outcome_unknown",
+                ::djg_l10n::t!(
+                    "outcome_unknown: 工具 {} 写入结果未知（中断时缺少回执且磁盘状态与预期不一致或无法核对），已结束该调用且未盲目重跑",
+                    record.tool
+                ),
+            )
+        };
+
+        let confirmed = action == RecoveryAction::ConfirmedFromDisk;
+        session.append_for_run(
+            EventKind::ToolResult {
                 call_id: record.call_id.clone(),
-                tool: record.tool.clone(),
-                action: RecoveryAction::OutcomeUnknown,
-                message,
-            });
+                name: record.tool.clone(),
+                content: message.clone(),
+                is_error: !confirmed,
+                status: Some(if confirmed { RunStatus::Done } else { RunStatus::Failed }),
+                display: None,
+                duration_ms: 0,
+                images: Vec::new(),
+            },
+            record.run_id,
+        );
+        // 恢复补写的回执也必须先落盘。否则在下次启动时，内存中的回执会随进程丢失。
+        if session.tool_receipt_state(&record.call_id, record.run_id) != crate::session::ReceiptState::Saved {
+            return Err(io::Error::other(
+                session.save_error().unwrap_or_else(|| "recovery receipt was not persisted".into()),
+            ));
         }
+        let mut closed = record;
+        closed.closed = true;
+        closed.resolution = Some(resolution.into());
+        write_json_atomic(&path, &closed)?;
+        results.push(ToolRecoveryOutcome { call_id: closed.call_id, tool: closed.tool, action, message });
     }
     Ok(results)
 }
