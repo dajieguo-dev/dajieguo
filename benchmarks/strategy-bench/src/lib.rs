@@ -1,5 +1,5 @@
 //! 主循环策略基准测试：在真实 `djg_core::Harness` 与 `Agent` 循环上，
-//! 使用确定性虚拟时钟（`tokio::time::pause`）对比各策略的延迟、一致性、上下文保留与恢复开销。
+//! 对比各策略的延迟、一致性、上下文保留与恢复开销。工具调度回归用虚拟时钟，命令行基准记录实际耗时。
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -987,14 +987,13 @@ pub async fn run_all() -> BenchReport {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn 基准测试胜出策略与默认配置一致() {
-        let report = run_all().await;
+    #[tokio::test(start_paused = true)]
+    async fn 虚拟时钟下工具调度的耗时和执行顺序符合预期() {
+        let dispatch = bench_tool_dispatch().await;
         let defaults = RuntimeSettings::default();
 
         // Suite 1: RollingOrdered 在异构延迟下严格优于 Batch 和 Serial，并保持顺序审批与顺序提交
-        let no_app: Vec<_> =
-            report.tool_dispatch.iter().filter(|r| r.scenario == "heterogeneous_no_approval").collect();
+        let no_app: Vec<_> = dispatch.iter().filter(|r| r.scenario == "heterogeneous_no_approval").collect();
         let rolling = no_app.iter().find(|r| r.strategy == "rolling_ordered").unwrap();
         let batch = no_app.iter().find(|r| r.strategy == "batch").unwrap();
         let serial = no_app.iter().find(|r| r.strategy == "serial").unwrap();
@@ -1002,8 +1001,7 @@ mod tests {
         assert!(rolling.ordered_commit && rolling.ordered_approval);
         assert_eq!(defaults.tool_dispatch_strategy, ToolDispatchStrategy::RollingOrdered);
 
-        let with_app: Vec<_> =
-            report.tool_dispatch.iter().filter(|r| r.scenario == "heterogeneous_10ms_approval").collect();
+        let with_app: Vec<_> = dispatch.iter().filter(|r| r.scenario == "heterogeneous_10ms_approval").collect();
         let rolling_app = with_app.iter().find(|r| r.strategy == "rolling_ordered").unwrap();
         let parallel_app = with_app.iter().find(|r| r.strategy == "parallel_ordered").unwrap();
         let batch_app = with_app.iter().find(|r| r.strategy == "batch").unwrap();
@@ -1011,39 +1009,49 @@ mod tests {
         assert_eq!(rolling_app.overlapping_approvals, 0);
         assert!(parallel_app.overlapping_approvals > 0);
         assert!(rolling_app.wall_ms < batch_app.wall_ms && rolling_app.wall_ms < serial_app.wall_ms, "{with_app:?}");
+    }
+
+    #[tokio::test]
+    async fn 其余基准测试胜出策略与默认配置一致() {
+        let defaults = RuntimeSettings::default();
 
         // Suite 2: 超限前置裁剪保留首尾、避免额外摘要请求、不改动落盘原文、大幅缩减重试负载
-        let prune_on = report.overflow_prune.iter().find(|r| r.prune_enabled).unwrap();
-        let prune_off = report.overflow_prune.iter().find(|r| !r.prune_enabled).unwrap();
+        let overflow_prune = bench_overflow_prune().await;
+        let prune_on = overflow_prune.iter().find(|r| r.prune_enabled).unwrap();
+        let prune_off = overflow_prune.iter().find(|r| !r.prune_enabled).unwrap();
         assert!(prune_on.llm_requests < prune_off.llm_requests, "on={prune_on:?} off={prune_off:?}");
         assert!(prune_on.head_tail_preserved && prune_on.disk_events_intact && prune_on.token_reduction_pct > 50.0);
         assert!(defaults.overflow_prune_tool_outputs);
 
         // Suite 3: 压缩后保留近期用户原话，且严格不越过 history_floor
-        let retain_on = report.retain_users.iter().find(|r| r.retain_enabled).unwrap();
-        let retain_off = report.retain_users.iter().find(|r| !r.retain_enabled).unwrap();
+        let retain_users = bench_retain_users().await;
+        let retain_on = retain_users.iter().find(|r| r.retain_enabled).unwrap();
+        let retain_off = retain_users.iter().find(|r| !r.retain_enabled).unwrap();
         assert!(retain_on.user_instructions_kept > retain_off.user_instructions_kept);
         assert!(retain_on.respects_turn_floor);
         assert!(defaults.retain_recent_users_after_compaction);
 
         // Suite 4: 回合结束时提交已就绪后台摘要，默认开启
-        let commit_on = report.commit_summary_on_stop.iter().find(|r| r.commit_on_stop).unwrap();
-        let commit_off = report.commit_summary_on_stop.iter().find(|r| !r.commit_on_stop).unwrap();
+        let commit_summary_on_stop = bench_commit_summary_on_stop().await;
+        let commit_on = commit_summary_on_stop.iter().find(|r| r.commit_on_stop).unwrap();
+        let commit_off = commit_summary_on_stop.iter().find(|r| !r.commit_on_stop).unwrap();
         assert!(commit_on.installed_at_turn_end && commit_on.extra_llm_calls_on_stop == 0, "{commit_on:?}");
         assert!(!commit_off.installed_at_turn_end, "{commit_off:?}");
         assert!(defaults.commit_ready_summary_on_stop);
 
         // Suite 5: 回合结束前处理系统通知，在同一回合内消费且不打乱用户队列
-        let drain_on = report.drain_mail_before_stop.iter().find(|r| r.drain_before_stop).unwrap();
-        let drain_off = report.drain_mail_before_stop.iter().find(|r| !r.drain_before_stop).unwrap();
+        let drain_mail_before_stop = bench_drain_mail_before_stop().await;
+        let drain_on = drain_mail_before_stop.iter().find(|r| r.drain_before_stop).unwrap();
+        let drain_off = drain_mail_before_stop.iter().find(|r| !r.drain_before_stop).unwrap();
         assert_eq!(drain_on.turns_for_mail, 1);
         assert!(drain_off.turns_for_mail >= 2);
         assert!(drain_on.user_queue_preserved);
         assert!(defaults.drain_system_mail_before_stop);
 
         // Suite 6: 截断工具调用默认重新生成，避免错误占位污染历史
-        let regen = report.truncated_tool_calls.iter().find(|r| r.policy == "regenerate").unwrap();
-        let fail_each = report.truncated_tool_calls.iter().find(|r| r.policy == "fail_each").unwrap();
+        let truncated_tool_calls = bench_truncated_tool_calls().await;
+        let regen = truncated_tool_calls.iter().find(|r| r.policy == "regenerate").unwrap();
+        let fail_each = truncated_tool_calls.iter().find(|r| r.policy == "fail_each").unwrap();
         assert_eq!(regen.error_tool_results, 0);
         assert_eq!(fail_each.error_tool_results, 3);
         assert!(regen.recovered_cleanly);
