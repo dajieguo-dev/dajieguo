@@ -53,10 +53,12 @@ impl BashTool {
         let permission_mode = cx.permission_mode();
         let mode = crate::sandbox::effective_sandbox(permission_mode, cx.sandbox_mode());
         let sandbox = cx.harness.sandbox();
+        if cx.unattended() && (escalated || cx.sandbox_mode() == SandboxMode::DangerFullAccess) {
+            return Err(::djg_l10n::t!("当前任务不能在沙箱之外运行命令。").into());
+        }
         if escalated || mode == SandboxMode::DangerFullAccess {
             if mode == SandboxMode::ReadOnly
-                || (cx.unattended() || permission_mode == djg_core::PermissionMode::Auto)
-                    && mode != SandboxMode::DangerFullAccess
+                || permission_mode == djg_core::PermissionMode::Auto && mode != SandboxMode::DangerFullAccess
             {
                 return Err(::djg_l10n::t!("当前任务不能在沙箱之外运行命令。").into());
             }
@@ -695,7 +697,7 @@ mod worktree_tests {
     }
 
     #[tokio::test]
-    async fn 定时任务无沙箱时直接运行命令_有沙箱时仍拒绝脱离沙箱() {
+    async fn 定时任务拒绝无沙箱和脱离沙箱的命令() {
         let dir = std::env::temp_dir().join(djg_core::new_id());
         let workspace = dir.join("workspace");
         std::fs::create_dir_all(&workspace).unwrap();
@@ -733,8 +735,7 @@ mod worktree_tests {
         };
 
         patch(djg_core::PermissionMode::Auto, djg_core::SandboxMode::DangerFullAccess);
-        let (_, sandboxed) = tool.prepare(&cx, "pwd", false).unwrap();
-        assert!(!sandboxed);
+        assert!(tool.prepare(&cx, "pwd", false).is_err());
 
         patch(djg_core::PermissionMode::Plan, djg_core::SandboxMode::DangerFullAccess);
         assert!(tool.prepare(&cx, "pwd", false).is_err());

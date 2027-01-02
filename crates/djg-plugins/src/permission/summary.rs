@@ -171,6 +171,10 @@ impl PermissionHook {
             (outcome(env, &listing), outcome(env, &build), outcome(env, &escalated));
         let effective = effective_sandbox(env.mode, env.sandbox_mode);
         let no_sandbox = env.sandbox_mode == SandboxMode::DangerFullAccess;
+        if env.unattended && no_sandbox {
+            let blocked = Capability::new(Verdict::Deny, ::djg_l10n::t!("当前任务不能在沙箱之外运行命令。"));
+            return (blocked.clone(), blocked);
+        }
 
         // 先说命令在哪里跑、被隔离到什么程度；不能承诺没有实现的隔离。
         let isolation = if no_sandbox && env.sandbox_available {
@@ -631,15 +635,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 无沙箱的定时任务可以按权限运行命令() {
+    async fn 无沙箱的定时任务禁止运行命令和命令联网() {
         let fixture = Fixture::new(false, true);
         fixture.set(PermissionMode::Ask, SandboxMode::DangerFullAccess);
         let summary = fixture.summary();
-        assert_eq!(summary.command_isolation.verdict, Verdict::Depends);
-        assert!(texts(&summary.command_isolation).contains(::djg_l10n::t!(
-            "这个系统没有命令沙箱：命令以你的系统用户权限直接运行，审批无法限制它能访问什么"
-        )));
-        assert_eq!(summary.command_network.verdict, Verdict::Allow);
+        assert_eq!(summary.command_isolation.verdict, Verdict::Deny);
+        assert!(texts(&summary.command_isolation).contains(::djg_l10n::t!("当前任务不能在沙箱之外运行命令。")));
+        assert_eq!(summary.command_network.verdict, Verdict::Deny);
         assert_eq!(summary.computer.verdict, Verdict::Deny);
 
         fixture.set(PermissionMode::Plan, SandboxMode::DangerFullAccess);

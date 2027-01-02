@@ -1576,7 +1576,7 @@
  "关着的时候，所有对话都按各自选的模型走。": "Desligado, cada sessão usa o modelo que escolheu.",
  "关闭当前标签": "Fechar a aba atual",
  "关闭时只允许截取指定屏幕区域。全自动模式直接截图，其他模式每次截图都需要批准。": "Desativado, só é possível capturar uma região indicada da tela. No modo automático a captura é direta; nos outros modos, cada captura precisa de aprovação.",
- "关闭窗口就是退出应用，之后任务不会再执行。这个系统没有命令沙箱，定时任务里不能运行命令，只能读取、搜索与按权限编辑文件。": "Fechar a janela encerra o app, e as tarefas param de executar. Este sistema não tem sandbox de comandos: tarefas agendadas não podem executar comandos, só ler, buscar e editar arquivos conforme as permissões.",
+ "关闭窗口就会退出应用，定时任务也会停止。": "Fechar a janela encerra o aplicativo e interrompe as tarefas agendadas.",
  "其他": "Outros",
  "其他服务商与本地模型…": "Outros provedores e modelos locais…",
  "其他运行": "Outras execuções",

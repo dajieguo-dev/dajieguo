@@ -1485,7 +1485,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 定时任务确认后可以不使用沙箱_未确认前仍拦截() {
+    async fn 旧版无沙箱任务仍须复核才能启用并保留原配置() {
         let dir = std::env::temp_dir().join(djg_core::new_id());
         let paths = crate::AppPaths::at(dir.clone());
         paths.ensure().unwrap();

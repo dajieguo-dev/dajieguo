@@ -1576,7 +1576,7 @@
  "关着的时候，所有对话都按各自选的模型走。": "Ist es aus, verwendet jeder Arbeitsbereich das Modell, das er selbst gewählt hat.",
  "关闭当前标签": "Aktuellen Tab schließen",
  "关闭时只允许截取指定屏幕区域。全自动模式直接截图，其他模式每次截图都需要批准。": "Ist es aus, darf nur ein angegebener Bildschirmbereich aufgenommen werden. Im Vollautomatik-Modus wird direkt aufgenommen; in allen anderen Modi braucht jeder Screenshot eine Genehmigung.",
- "关闭窗口就是退出应用，之后任务不会再执行。这个系统没有命令沙箱，定时任务里不能运行命令，只能读取、搜索与按权限编辑文件。": "Beim Schließen des Fensters wird die App beendet; danach laufen keine Aufgaben mehr. Dieses System hat keine Befehls-Sandbox, daher können geplante Aufgaben keine Befehle ausführen – nur lesen, suchen und Dateien gemäß den Berechtigungen bearbeiten.",
+ "关闭窗口就会退出应用，定时任务也会停止。": "Beim Schließen des Fensters wird die App beendet und geplante Aufgaben werden gestoppt.",
  "其他": "Andere",
  "其他服务商与本地模型…": "Andere Anbieter und lokale Modelle …",
  "其他运行": "Andere Ausführungen",

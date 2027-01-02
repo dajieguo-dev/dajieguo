@@ -358,7 +358,8 @@ impl PermissionHook {
         if outside_sandbox
             && (mode == PermissionMode::Plan
                 || sandbox_mode == SandboxMode::ReadOnly
-                || (env.unattended || mode == PermissionMode::Auto) && sandbox_mode != SandboxMode::DangerFullAccess)
+                || env.unattended
+                || mode == PermissionMode::Auto && sandbox_mode != SandboxMode::DangerFullAccess)
         {
             return Decision::Deny(::djg_l10n::t!("当前任务不能在沙箱之外运行命令。").into());
         }
@@ -1288,14 +1289,14 @@ mod tests {
                             denied,
                             mode == PermissionMode::Plan
                                 || sandbox == SandboxMode::ReadOnly
-                                || (unattended || mode == PermissionMode::Auto)
-                                    && sandbox != SandboxMode::DangerFullAccess
+                                || unattended
+                                || mode == PermissionMode::Auto && sandbox != SandboxMode::DangerFullAccess
                         );
                         let normal = PendingToolCall { intent: ToolIntent::new("test"), ..call };
                         assert_eq!(
                             matches!(hook.decide(&normal, &PolicyEnv::from_cx(&ctx)), Decision::Deny(_)),
                             if sandbox == SandboxMode::DangerFullAccess {
-                                mode == PermissionMode::Plan
+                                mode == PermissionMode::Plan || unattended
                             } else {
                                 !available
                             }

@@ -166,6 +166,7 @@ pub fn tab(model: &Entity<Model>, cx: &App) -> AnyElement {
     // 关窗口后留在后台、登录时启动、系统通知，都靠 macOS 的 Dock、启动项与通知中心；别的系统上没有这几项，
     // 关掉窗口就是退出，定时任务只在应用开着时执行
     let mac = cfg!(target_os = "macos");
+    let sandbox_available = model.read(cx).core.harness.sandbox().available();
     let options = card(cx)
         .when(mac, |card| {
             card.child(setting_row(
@@ -282,11 +283,9 @@ pub fn tab(model: &Entity<Model>, cx: &App) -> AnyElement {
             ::djg_l10n::t!("只有应用在运行、电脑没有休眠时才会执行；错过的时间点按每个任务自己的设置补跑或跳过。"),
             cx,
         ))
-        .when(!mac, |this| {
-            this.child(note(
-                ::djg_l10n::t!("关闭窗口就是退出应用，之后任务不会再执行。这个系统没有命令沙箱，定时任务里不能运行命令，只能读取、搜索与按权限编辑文件。"),
-                cx,
-            ))
+        .when(!mac, |this| this.child(note(::djg_l10n::t!("关闭窗口就会退出应用，定时任务也会停止。"), cx)))
+        .when(!sandbox_available, |this| {
+            this.child(note(::djg_l10n::t!("这个系统没有命令沙箱，定时任务不能运行命令。"), cx))
         })
         .into_any_element()
 }
@@ -1192,6 +1191,7 @@ impl Render for TaskForm {
         let sandbox_pick = {
             let items = SandboxMode::ALL
                 .iter()
+                .filter(|&&mode| mode != SandboxMode::DangerFullAccess)
                 .map(|mode| {
                     let (this, mode) = (this.clone(), *mode);
                     let f: Pick = Rc::new(move |_, cx| {
