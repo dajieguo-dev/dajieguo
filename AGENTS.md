@@ -47,7 +47,7 @@ cargo run -p djg-plugins --example storage_bench -- --sessions 10000 --files 100
 
 约定：
 
-- **注释、日志用中文，git 提交信息用英文**；`unsafe` 必须带 `// SAFETY:` 说明。一个功能一个提交；远端 `origin`（`https://github.com/dajieguo-dev/dajieguo.git`），分支 `main`。平时只本地提交，用户明确要求才 `git push origin main`；推前确认 `git ls-files` 无 `.env`、`.p8`、`.p12`、私钥。
+- **Git commit message 一律用英文（强制硬规定，绝不例外）**：所有 git commit 的提交信息（subject 与 body、cherry-pick / merge / amend 产生的 message）必须全部用英文书写，严禁中文或中英混排；每次 commit 前检查 `git log -1 --format=%B` 确认是英文。**注释与日志用中文**，代码注释/日志规则与 commit message 规则严格区分；`unsafe` 必须带 `// SAFETY:` 说明。一个功能一个提交；远端 `origin`（`https://github.com/dajieguo-dev/dajieguo.git`），分支 `main`。平时只本地提交，用户明确要求才 `git push origin main`；推前确认 `git ls-files` 无 `.env`、`.p8`、`.p12`、私钥。
 - **用户可见文字一律走 `::djg_l10n::t!`**（`t!("原文")` → `&'static str`，`t!("共 {} 个", n)` / `t!("共 {n} 个"; n: n)` → `String`）。原文即键，润色会作废已有译文。改后跑 `python3 -B scripts/l10n.py check`（`l10n.py rewrite <文件>` 可批量包裹）；译文放 `l10n/inbox/<语言>-*.json` 再 `l10n.py merge`。缺译回退中文。`l10n/released.json` 已开放全部 10 种语言，`l10n.py check --released`（发布必过）与 `--ratchet`（基线已归零，只许为 0）均要求各语言 0 缺译。`l10n/en.json` 缩进 2 空格（其余 1 空格），直接改时保持原样（`merge` 会重排导致大 diff）；改原文须删 `en.json` 旧键。注释、日志、`expect(...)` 不要包 `t!`（日志写中文，panic 写英文）。
 - **落盘格式只增不删**：配置/会话/定时任务 JSON 为 `snake_case`，只能新增字段。
 - 耗时与 Token 展示统一走 `djg_l10n::units::{duration_ms, duration_secs, tokens}`（桌面端也可用 `kit::duration_ms` / `kit::tokens`），不另写 `{ms}ms`、`{:.1}K` 等格式；输入框回显与 JSON/CSV 导出保留精确数值。
