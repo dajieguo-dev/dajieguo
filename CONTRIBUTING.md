@@ -52,10 +52,10 @@ To try the desktop app use `cargo run --locked -p djg-app`. On macOS build the o
 ## Before a PR · 提交前
 
 - Run relevant tests, `cargo fmt --all -- --check` and `cargo clippy --locked -p djg-cli --all-targets -- -D warnings` (replace the package as needed). Include results and untested platforms in the PR. CI runs automatically on pushes and pull requests to `main`.
-- Keep saved formats additive. Wrap user-facing Rust text with `::djg_l10n::t!`, update [English](l10n/en.json), and run `python3 -B scripts/l10n.py check --released`. Only languages listed in [l10n/released.json](l10n/released.json) (`zh-CN`, `en`) are required to pass the gate; the other 8 locales still have incomplete translations and community contributions are welcome via `l10n/inbox/<language>-<topic>.json`. Keep placeholders intact.
+- Keep saved formats additive. Wrap user-facing Rust text with `::djg_l10n::t!`, update [English](l10n/en.json), and run `python3 -B scripts/l10n.py check --released`. All 10 languages in [l10n/released.json](l10n/released.json) are checked for completeness. Send translations via `l10n/inbox/<language>-<topic>.json` and keep placeholders intact.
 - For full checks run `cargo test --workspace --locked` and `python3 -B scripts/check-open-source.py`. The optional Worker has its own [local test instructions](account/README.md).
 
-提交前请运行 `cargo fmt --all -- --check` 检查整体格式（本地可用 `rustfmt --edition 2024 <文件>` 格式化自己修改的文件），并运行对应包的测试和 Clippy，说明未覆盖的平台。落盘字段只增不删。用户可见文案走翻译宏，同步英文并检查占位符。目前仅 [l10n/released.json](l10n/released.json) 中的语言（`zh-CN`、`en`）是 `--released` 门禁必填；其余 8 种语言仍有缺译，欢迎通过 `l10n/inbox/<语言>-<主题>.json` 补齐。CI 会在向 `main` 推送或发起 PR 时自动运行。请遵守[社区准则](CODE_OF_CONDUCT.md)。
+提交前请运行 `cargo fmt --all -- --check` 检查整体格式（本地可用 `rustfmt --edition 2024 <文件>` 格式化自己修改的文件），并运行对应包的测试和 Clippy，说明未覆盖的平台。落盘字段只增不删。用户可见文案走翻译宏，同步英文并检查占位符。[l10n/released.json](l10n/released.json) 中的十种语言均需通过完整性检查。通过 `l10n/inbox/<语言>-<主题>.json` 补充译文，保留原有占位符。CI 会在向 `main` 推送或发起 PR 时自动运行。请遵守[社区准则](CODE_OF_CONDUCT.md)。
 
 ## Before publishing · 公开前复核
 

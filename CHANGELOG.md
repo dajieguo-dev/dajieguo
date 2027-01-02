@@ -1,5 +1,21 @@
 # Changes · 更新记录
 
+## Unreleased · 尚未发布
+
+- Initialize the native browser context when a WebView is mounted. Require successful main-branch CI for the release commit and run offline release smoke tests. 原生浏览器在挂载时初始化。发布核对同一提交的主分支 CI，并运行离线冒烟。
+- Require an available OS sandbox for scheduled shell commands, including commands started by child agents. 定时任务及其子任务只能在可用命令沙箱中执行 Shell 命令。
+- Report model replies, dispatched requests, retries and confirmed request failures separately in CLI JSON and stdio. CLI JSON 和 stdio 分开统计回复步数、已派发请求、重试和明确失败。
+- Report truncated stdio backfill, allow paged history reads, and order backfill before live session events. stdio 显示历史截断、支持分页补读，并按序切换到实时事件。
+
+## 0.25.8 source tag · 源码标签
+
+- Bind browser approvals to the target document and control state, improve browser profile cleanup, and make automation checkpoints reviewable. 浏览器审批绑定目标文档与控制权，改进独立浏览器身份清理，并支持复核自动化检查点。 [Source notes · 源码版本说明](packaging/release-notes/0.25.8.html)
+
+## 0.25.7
+
+- Add isolated Chrome and Edge automation and improve desktop target binding and recovery records. 增加隔离的 Chrome／Edge 自动化，改进桌面操作的目标绑定和恢复记录。
+- Default to the workspace-write sandbox when Bubblewrap is available on Linux. Open all ten translations. Improve storage statistics and cancellation handling. Linux 支持在 Bubblewrap 可用时默认启用工作区可写沙箱。开放全部十种语言，改善存储统计及取消处理。 [Release notes · 版本说明](packaging/release-notes/0.25.7.html)
+
 ## 0.25.3
 
 - Add configurable retention for archived conversations, tool attachments, restore points, and rotated logs. Preview cleanup and browse local storage by conversation. 新增归档会话、工具附件、恢复版本和轮换日志的保留规则，支持清理预览和按会话查看占用。

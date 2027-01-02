@@ -61,7 +61,13 @@ Many coding agents are designed around constant human check-ins, so long tasks s
 
 ---
 
-## 30-Second Unattended Demo (Offline, No API Key)
+## Get started
+
+1. Install and open the [desktop app](https://dajieguo.dev/download). Choose the offline demo to try file edits and recovery without an API key.
+2. To work on a real project, connect a model service and select **Test connection**. This sends a short request to the selected model and may incur a small charge.
+3. Open a disposable project and start with a small fix. Review the change and run the project's tests before merging.
+
+### Run the offline demo from source
 
 With Rust 1.100+ and a [native build toolchain](CONTRIBUTING.md), run from the repository root:
 
@@ -137,13 +143,15 @@ djg doctor
 | GPUI Desktop (`dajieguo`) & CLI (`djg`) | ✅ | ✅ | ✅ |
 | OS Command Sandbox | Seatbelt (`sandbox-exec`) | Bubblewrap (`bwrap`, check `djg doctor`) | None (unattended scheduled `bash` blocked) |
 | Pure Rust Office & PDF Suite | ✅ | ✅ | ✅ |
+| Scheduled tasks after closing the window | Available when background operation is enabled | Closing the window quits | Closing the window quits |
+| Separate Chrome / Edge automation (experimental) | Requires an installed browser | Requires an installed browser | — |
 | Native Computer Control | macOS 13+ (`djg-computer-helper`) | — | — |
 | App Updates | Sparkle (EdDSA) | In-app release-feed notice | In-app release-feed notice |
 
 **Know the boundaries:**
 
 - **Local storage ≠ local inference.** Sessions and ledgers stay on your machine, but prompts and read context are sent to your chosen model endpoint, and enabled MCP tools receive their arguments. Read the [privacy guide](https://dajieguo.dev/en/privacy).
-- **Tool lists ≠ OS isolation.** Allowlists filter tool names, not what a shell command can reach. Combine tool rules with an OS sandbox. Check sandbox availability with `djg doctor`; wherever no OS sandbox is available, unattended scheduled tasks refuse to run shell commands.
+- **Tool lists ≠ OS isolation.** Allowlists filter tool names, not what a shell command can reach. Combine tool rules with an OS sandbox. Check sandbox availability with `djg doctor`; scheduled shell commands require a working sandbox. Commands are blocked when the sandbox is unavailable, a saved task selects full access, or the command requests escalation.
 - **Side effects and recovery.** Checkpoints cover supported file edits. Shell commands, external services and binary Office documents can produce side effects checkpoints cannot undo — isolate long runs in disposable worktrees/branches and keep originals of binary files.
 - **Verification is evidence, not magic.** A model reporting success is not a passing test. Independent verification and result-status separation are part of our roadmap and preview tooling; always confirm critical deliverables with your own tests.
 - **Optional sync stays narrow.** Signing in is never required. Folder paths are sent to the selected model; `workspace.md` notes are sent only when memory is enabled and permitted for that provider.

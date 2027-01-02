@@ -18,10 +18,14 @@ stdio 服务为每个进程创建独立的会话，退出后结束这些会话�
 - `run/status` 与 `run/result`：`params` 为 `{ "run_id", "session_id"? }`。返回的 `result` 与 `run/finished` 通知的 `params` 同构（含 `"event": "run_finished"`、`session_id`、`run_id`、`status` 等），运行未结束时 `status` 为 `"running"`。服务端保留权威终态记录（默认 4096 条，`--result-capacity` 可配，测试也可用环境变量 `DJG_SERVE_RESULT_CAPACITY`），远大于客户端本地缓存；只淘汰最旧终态，活跃运行不淘汰。找不到运行返回 `-32010` + `data.client_code = "run_not_found"`；服务端已淘汰终态返回 `-32010` + `client_code = "result_expired"`。
 - `session/list`：不带 `params` 或不带分页参数的老调用仍得到 `{"type":"sessions","sessions":[...]}` 全部列表，结构不变；传 `{ "limit"?, "cursor"? }` 分页时保留 `sessions` 键并追加可选的 `"next_cursor"` 字符串（偏移游标，最后一页省略该键）。
 - `event/subscribe`：`params` 为 `{ "session_id", "run_id"?, "after_seq"?, "subscription_id"? }`（`session_id` 支持 `"*"` 表示全部会话）。应答为 `{"type":"subscribed","session_id","watermark_seq","subscription_id"}`；应答之后服务端按过滤条件推送 `method = "session/event"` 的通知帧（若带 `after_seq` 还会先回放其后事件，且回放帧排在订阅应答之后）。`event/unsubscribe`（`{ "subscription_id"? , "session_id"? }`）退订。
-  - `session/event` 的 `params` 含 `category`（`delta`、`tool`、`status`、`usage`、`result`）、`kind`（如 `text_delta`、`tool_start`、`tool_progress`、`tool_end`、`run_started`、`usage`、`run_finished`）、`session_id`、`run_id`、`subscription_id` 以及对应的 `delta`、`chunk`、`status`、`input_tokens`/`output_tokens`/`total_tokens`/`cost` 等字段。文本增量与工具进度属于可丢弃瞬态事件，慢 stdout 下积压超限会被合并/丢弃；响应、`run/finished` 与 `category: "result"` 终态事件绝不丢弃。
+  - 指定 `after_seq` 时，应答的 `replay.count` 给出随后回放的帧数。持久帧（包括终态）带十进制字符串 `seq`。普通订阅最多回放最近 1,000 条匹配事件，`replay.truncated` 表示还有较早的匹配事件，`replay.first_seq` 是本次首帧序号。应答之后依次收到回放，随后实时持久帧的序号大于订阅水位。
+  - 直接调用 JSON-RPC 时，可再发送带 `replay_until_seq`（含）的 `event/subscribe` 来补读较早历史。缺少 `after_seq` 时从序号 0 开始。一次性补读按顺序返回最早的一页，通过 `replay.next_after_seq` 继续下一页，固定原来的上限。补读不会创建或替换实时订阅。补齐截断部分时可将 `replay_until_seq` 设为原 `replay.first_seq` 减一（使用整数精度）。通配会话只支持实时订阅。
+  - `event/gap` 表示服务端事件总线出现积压缺口，`skipped` 是跳过的事件数。直接使用 JSON-RPC 的客户端可以对关心的会话按最近已处理的持久序号补读，同时通过 `run/result` 核对终态。
+  - `session/event` 的 `params` 含 `category`（`delta`、`tool`、`status`、`usage`、`result`）、`kind`（如 `text_delta`、`tool_start`、`tool_progress`、`tool_end`、`run_started`、`usage`、`run_finished`）、`session_id`、`run_id`、`subscription_id` 以及对应的 `delta`、`chunk`、`status`、`input_tokens`/`output_tokens`/`total_tokens`/`cost` 等字段。文本增量与工具进度属于可丢弃瞬态事件，慢 stdout 下积压超限会被合并/丢弃；stdout 写队列不会为瞬态通知丢弃应答、`run/finished` 与 `category: "result"` 终态帧。
   - 旧客户端依赖的 `run/finished` 通知仍对所有连接广播，不订阅也会照常收到；不带 `id` 的 `session/event` 会被旧客户端忽略，互不影响。
 - 终态与用量字段（D09）：`run/finished` 终态、`run/status`/`run/result` 终态结果与订阅的 result 事件附带 `request_count`（模型回复步数）、`input_tokens`、`output_tokens`、`total_tokens`，以及有定价时的 `cost`（按 `currency` 计价，通常 `currency: "USD"`，单位为该货币主单位）和 `currency`。未定价时省略 `cost`/`currency`（客户端字段为缺省值/None）。`restrictions` 为限制原因列表（如 `budget`、`step_limit`、`length`、`loop_aborted` 等，空时省略），`failure` 为失败类别机器码。
-- 取消响应（D10）：stdout 由独立 writer 线程批量写出，请求处理循环只做有界队列内存入队；请求读取循环与事件泵解耦，批次内 `run/cancel` 优先处理，慢 stdout 消费者不会阻塞取消。
+- `model_reply_count` 与旧 `request_count` 都表示已记录的助手回复步数。`model_request_count` 统计账本中已交给适配器的调用，包含明确被拒的调用，排除未发出的预留。一次适配器调用内部可能进行多次 HTTP 往返。`retry_count` 统计已派发的非首次尝试，`failed_request_count` 统计适配器明确报告错误的已派发请求。取消或无法确定结果的请求不计为明确失败。旧版账本记录缺少派发信息时省略账本统计。普通 CLI 的 `--json` 终态提供同样的新字段。
+- 取消响应（D10）：stdout 由独立 writer 线程批量写出，请求处理循环将帧放入内存队列，瞬态帧积压有上限。请求读取循环和事件泵分别运行，批次内 `run/cancel` 优先处理，慢 stdout 消费者不会阻塞取消。
 
 ## 统一错误分类（D03）
 

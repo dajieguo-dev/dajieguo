@@ -52,6 +52,7 @@ cargo run -p djg-plugins --example storage_bench -- --sessions 10000 --files 100
 - **禁用 `git stash`**。可能多助手并发改同一工作区：改前重读文件，勿回退他人改动，只提交自己的部分。
 - **测试脚本/临时文件用完即删**，放 `/tmp`；除非用户要求，不主动写文档。
 - **GitHub Actions 触发约定**：`ci.yml` 监听 `main` 的 `push`/`pull_request` 及手动触发；`release.yml` 监听 `v*` tag 推送及手动触发；`windows.yml` 仅手动触发及被 `release.yml` 通过 `workflow_call` 复用。不要添加 `schedule` 等定时触发器。
+- **GitHub Actions 触发后必须定时复查最终结果**：推送 `main`、`v*` tag 或手动触发 `ci.yml` / `release.yml` / `windows.yml` 后，不得在看到 `queued`/`in_progress` 就结束；必须立即设置定时检查任务（用助手自身的定时器/周期任务，勿用 shell `sleep`）跟踪对应 `gh run view <id>`，直到全部 job 结束并核对最终结论；若任意 job 失败，拉取 `gh run view <id> --log-failed` 定位根因。
 - **线上核对用匿名请求**（`curl`/`urllib` + 普通 UA），不用带登录态的浏览器会话。
 - 不过度抽象，能直写就直写。
 - 日志：主程序 `<数据目录>/logs/dajieguo.log`（终端启动兼输出 stderr）；辅助进程 `<数据目录>/computer/helper.log`（超 512 KiB 截断）。
@@ -127,7 +128,7 @@ GitHub Actions 发版（`.github/workflows/release.yml`）可选 Secrets：
 - **Windows 仅能在 GitHub Actions 编译**（GPUI 需 Windows SDK 的 `fxc.exe`）：`.github/workflows/windows.yml`。排查用 `gh run list --workflow windows.yml`、`gh run view <id> --log-failed`；发布前看一眼 `windows-smoke` 产物截图/日志；测试失败勿用 `continue-on-error` 绕过。**`crates/djg-app/build.rs` 勿再嵌 manifest**（GPUI 已内置，重复报 `CVT1100`），只嵌图标与版本信息。
 - **Windows/Linux 无代码签名**：Windows 有 SmartScreen 提示，官网提供指引与 SHA-256；以后加签名须同步改文案。应用内不下载安装更新，靠 `releases/<目标>.json` 提示，须与下载页同步发布。
 - **命名**：`PACKAGE_NAME`（`Dajieguo`）保持 ASCII（用于 URL）；`APP_NAME`（`大结果`）和 `大结果 Computer.app` 可中文，系统名由 `scripts/l10n.py plist` 写入 `InfoPlist.strings`。登录启动项按 Bundle ID（`open -g -b`）。0.8.0 从 `Dajieguo.app` 改为 `大结果.app`，自动更新后须确认 `/Applications` 无残留两份。
-- **发布后核对**：用匿名请求抽查 `https://dajieguo.dev/releases/<目标>.json`、`/download/<目标>`（deb 为 `/download/linux-<架构>-deb`）的 302。
+- **发布后核对**：推 `v*` tag 触发 `release.yml` 后必须设置定时任务跟踪直至五平台构建完成并生成 GitHub Release（`gh release view v<版本>`）；确认发布成功后再用匿名请求抽查 `https://dajieguo.dev/releases/<目标>.json`、`/download/<目标>`（deb 为 `/download/linux-<架构>-deb`）的 302。
 
 ## 5. 官网（dajieguo.dev）
 
