@@ -1022,8 +1022,7 @@ impl Render for ComparisonDialog {
 mod tests {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Condvar, Mutex};
     use std::time::Duration;
 
     use djg_core::billing::{Money, Quote};
@@ -1044,18 +1043,32 @@ mod tests {
     // ---- 假的模型服务 ----
 
     /// 本机的 OpenAI 兼容服务，按请求里的模型名回答：
-    /// `bad` 回 401；`slow`、`slow2` 说一半就停着，直到放行或客户端断开；其他的说完一句话、给用量、正常结束。
+    /// `bad` 回 401；`slow`、`slow2` 说一半就停着，直到测试放行或结束；其他的说完一句话、给用量、正常结束。
     struct Fake {
         url: String,
-        release: Arc<AtomicBool>,
+        release: Arc<(Mutex<bool>, Condvar)>,
         /// 收到的每个请求体。
         seen: Arc<Mutex<Vec<Value>>>,
+    }
+
+    impl Fake {
+        fn release_streams(&self) {
+            let (released, ready) = &*self.release;
+            *released.lock().unwrap() = true;
+            ready.notify_all();
+        }
+    }
+
+    impl Drop for Fake {
+        fn drop(&mut self) {
+            self.release_streams();
+        }
     }
 
     fn fake() -> Fake {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind a local port");
         let url = format!("http://{}/v1", listener.local_addr().expect("local address"));
-        let release = Arc::new(AtomicBool::new(false));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
         let seen = Arc::new(Mutex::new(Vec::new()));
         let (flag, log) = (release.clone(), seen.clone());
         std::thread::spawn(move || {
@@ -1094,7 +1107,7 @@ mod tests {
         format!("data: {value}\n\n")
     }
 
-    fn answer(mut stream: TcpStream, release: &AtomicBool, seen: &Mutex<Vec<Value>>) {
+    fn answer(mut stream: TcpStream, release: &(Mutex<bool>, Condvar), seen: &Mutex<Vec<Value>>) {
         let request: Value = serde_json::from_str(&read_body(&mut stream)).expect("the request body is JSON");
         let model = request["model"].as_str().unwrap_or_default().to_owned();
         seen.lock().unwrap().push(request);
@@ -1116,16 +1129,9 @@ mod tests {
             .write_all(event(json!({"choices":[{"index":0,"delta":{"role":"assistant","content":first}}]})).as_bytes());
         let _ = stream.flush();
         if holds {
-            stream.set_read_timeout(Some(Duration::from_millis(30))).ok();
-            let mut probe = [0u8; 16];
-            while !release.load(Ordering::SeqCst) {
-                match stream.read(&mut probe) {
-                    Ok(0) => return,
-                    Ok(_) => {}
-                    Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
-                    Err(_) => return,
-                }
-            }
+            // 用测试信号控制慢流的时序，避免不同系统的套接字超时行为提前关闭响应。
+            let (released, ready) = release;
+            drop(ready.wait_while(released.lock().unwrap(), |released| !*released).unwrap());
         }
         for chunk in [
             json!({"choices":[{"index":0,"delta":{"content":model}}]}),
@@ -1558,7 +1564,7 @@ mod tests {
         again.update(cx, |v, cx| v.open_run(id, cx));
         draw(cx, window2);
         assert_eq!(statuses(cx, &again), [TargetStatus::Done, TargetStatus::Cancelled, TargetStatus::Failed]);
-        r.fake.release.store(true, Ordering::SeqCst);
+        r.fake.release_streams();
     }
 
     #[gpui_kit::test]
@@ -1578,7 +1584,7 @@ mod tests {
         wait(cx, &view, "slow is cancelled", |cx| statuses(cx, &view) == [TargetStatus::Cancelled, TargetStatus::Done]);
         draw(cx, window);
         assert!(view.read_with(cx, |v, _| v.state.as_ref().unwrap().finished()));
-        r.fake.release.store(true, Ordering::SeqCst);
+        r.fake.release_streams();
     }
 
     #[gpui_kit::test]
@@ -1606,7 +1612,7 @@ mod tests {
         assert_eq!(statuses(cx, &view), [TargetStatus::Cancelled, TargetStatus::Running]);
         assert!(view.read_with(cx, |v, _| !v.state.as_ref().unwrap().finished()));
 
-        r.fake.release.store(true, Ordering::SeqCst);
+        r.fake.release_streams();
         wait(cx, &view, "the other one finishes", |cx| {
             statuses(cx, &view) == [TargetStatus::Cancelled, TargetStatus::Done]
         });
