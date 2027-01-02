@@ -875,3 +875,48 @@ fn 统计汇总正确计算调用次数耗时延迟与趋势() {
     let misses = wb.cache_miss_breakdown(&Filter::default()).unwrap();
     assert_eq!(misses, vec![("idle_ttl_expired".to_string(), 1), ("tools_changed".to_string(), 1)]);
 }
+
+#[test]
+fn 任务级金额上限在账本事务内原子拦截且按根会话隔离() {
+    let env = Env::new("task-run-cost-limit");
+    env.set(|b| b.prices.push(rate("USD")));
+    let run_a = uuid::Uuid::new_v4();
+    let root_a = format!("root-cost-a-{}", uuid::Uuid::new_v4());
+    let root_b = format!("root-cost-b-{}", uuid::Uuid::new_v4());
+    // 单价：输入 2 USD / 1M，输出 8 USD / 1M。500 输入 + 200 输出预留 = 0.0026 USD = 2_600 micros。
+    // 预留按最贵输入价（cache_write 3M）+ 输出计算：500*3 + 200*8 = 3_100 micros。
+    // 上限设 3_500 micros：第一笔 3_100 micros 放得下，第二笔连同子任务共用额度时必被拒。
+    let guard = djg_core::task_spec::register_run_cost_limit(&root_a, 3_500).unwrap();
+    let ledger = BillingLedger::new(env.config.clone(), Workbench::open(&env.paths));
+
+    let mut p_first = plan("cost-1");
+    p_first.record.root_session_id = Some(root_a.clone());
+    p_first.record.run_id = Some(run_a);
+    p_first.estimated_input = 500;
+    p_first.output_limit = Some(200);
+    let grant = ledger.begin(p_first).expect("first small reservation should pass");
+    grant.receipt.dispatched().unwrap();
+
+    // 子任务请求（purpose = Child）归到同一个根 run_id，共享同一金额预算。
+    let mut p_child = plan("cost-child");
+    p_child.record.root_session_id = Some(root_a.clone());
+    p_child.record.session_id = Some("child-session".into());
+    p_child.record.run_id = Some(run_a);
+    p_child.record.purpose = RequestPurpose::Child;
+    p_child.estimated_input = 500;
+    p_child.output_limit = Some(200);
+    assert!(
+        matches!(ledger.begin(p_child), Err(LedgerError::Refused(_))),
+        "combined subtask budget overrun must be rejected"
+    );
+
+    // 另一根会话不受限；Drop 守卫后注册清理。
+    let mut p_other = plan("cost-other");
+    p_other.record.root_session_id = Some(root_b);
+    p_other.record.run_id = Some(uuid::Uuid::new_v4());
+    p_other.estimated_input = 500;
+    p_other.output_limit = Some(200);
+    assert!(ledger.begin(p_other).is_ok(), "cost limits of other root sessions must not interfere");
+    drop(guard);
+    assert!(djg_core::task_spec::run_cost_limit_micros(Some(&root_a)).is_none());
+}

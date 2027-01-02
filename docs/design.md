@@ -103,7 +103,7 @@
 
 ### 3.5 工具身份和能力
 
-`resolved_tools` 和 `resolve_tool` 返回实现与定义。定义身份由提供插件、来源、名称和版本摘要组成。静态工具按注册实例与显式修订号缓存，动态工具每次按会话解析，保持静态优先和来源注册顺序。模型请求绑定该次定义，在准备审批和实际执行前重新校验身份与可见性。变更后旧调用返回错误。旧工具的基础能力由分类和内置别名推导，额外副作用单独审批。动态工具和增加额外行为的工具保守串行。重复查询检测和工作流编辑信号以同一批定义为准。详见[开源路线图](roadmap.md)。
+`resolved_tools` 和 `resolve_tool` 返回实现与定义。定义身份由提供插件、来源、名称和版本摘要组成。静态工具按注册实例与显式修订号缓存，动态工具每次按会话解析，保持静态优先和来源注册顺序。模型请求绑定该次定义，在准备审批和实际执行前重新校验身份与可见性。变更后旧调用返回错误。旧工具的基础能力由分类和内置别名推导，额外副作用单独审批。动态工具和增加额外行为的工具保守串行。重复查询检测和工作流编辑信号以同一批定义为准。
 
 <a id="runtime-preview"></a>
 
@@ -112,15 +112,15 @@
 以下接口在 v0.24.0 之后加入。驱动协议与客户端协议分别协商版本。预览期采用固定源码提交，尚未发布独立 Cargo 包。
 
 - **Rust SDK**　`Client::run_text` 先订阅低频事件，再提交消息。队列按消息编号保存内存通知，真正启动时返回 `RunTarget`。终态和复读中止同时核对会话、运行编号。出队前删除消息会结束等待，暂停队列保留等待。停止只作用于指定运行，同轮停止允许旧修订号，暂停与继续要求最新版本。
-- **Profile**　`djg run --profile reviewer --preview-profile` 预览本次配置和工具规则。支持内置名称和 JSON 文件。省略 `allow_tools` 表示不额外收窄，显式空数组禁用全部工具。工具许可取交集，拒绝与确认取并集。步数和并发上限与宿主设置取最小值，子任务继续受限。`default` 使用默认循环，`reviewer` 使用只读审查驱动，限制为 read、ls、grep。`plan-execute-verify` 是确认规则预设，独立结果验证仍在规划中。
-- **stdio**　`djg serve --stdio` 只接收按行分隔的 JSON-RPC 2.0 请求，单行上限 1 MiB，输入队列 32 帧。合法握手后才组装[无界面宿主](../crates/djg-plugins/src/boot.rs)。会话仅在本进程内存中，工作区必须在启动目录内。复用本地模型配置、项目模型偏好、权限与请求账本。启动运行会向所选模型发送消息，可能产生费用。未注册工具、MCP、工作区提示或桌面服务。
-- **客户端调用**　按[公开类型](../crates/djg-protocol/src/client.rs)发送 `initialize`，以返回的能力为准。`session/create`、`session/list`、`session/resume` 操作当前连接的会话。`run/start` 忙时拒绝排队，成功时返回可直接用于 `run/cancel` 的 `target`，修订号为十进制字符串。保持连接接收 `run/finished` 终态通知，按运行编号关联。关闭输入或发送 `shutdown` 时停止本进程工作。参阅[子进程回归](../crates/djg-cli/tests/stdio.rs)。支持进程内回放与增量订阅，跨进程持久会话和审批往返仍未开放。订阅水位划分回放与后续实时持久事件，回放达到上限时显示缺口。可用固定序号上界补页，后一页从上一页的游标继续。事件总线出现缺口时推送 `event/gap`。细节见[客户端协议](../bindings/README.md)。
-- **多语言客户端**　Python、TypeScript／JavaScript 和 Go 使用同一套 stdio 客户端协议，按握手能力调用。客户端通过会话和运行编号匹配终态，保留十进制字符串修订号，并在本地等待超时后保留显式取消的入口。用法和测试见[客户端目录](../bindings/README.md)。
+- **Profile**　`djg run --profile reviewer --preview-profile` 预览本次配置和工具规则。支持内置名称和 JSON 文件。省略 `allow_tools` 表示不额外收窄，显式空数组禁用全部工具。工具许可取交集，拒绝与确认取并集。步数和并发上限与宿主设置取最小值，子任务继续受限。`default` 使用默认循环，`reviewer` 使用只读审查驱动，限制为 read、ls、grep。`plan-execute-verify` 是写操作与命令确认及步数/并发限制预设（`description()` 已明确说明），本身不附带独立验证器；独立验证通过下方 `TaskRunSpec.verification` 或 CLI `--verify-*` 参数配置。
+- **stdio**　`djg serve --stdio` 只接收按行分隔的 JSON-RPC 2.0 请求，单行上限 1 MiB，输入队列 32 帧。合法握手后在 blocking 线程池组装[无界面宿主](../crates/djg-plugins/src/boot.rs)，避免磁盘/SQLite 初始化占用 tokio 工作线程。会话通过 `JsonlStore` 落盘到 `<DAJIEGUO_HOME>/sessions/`，跨进程重启后仍可恢复会话、历史分页/补读与已完成轮次的原终态；重启时仍无 `TurnFinished` 且本进程无活跃运行的轮次返回 `interrupted`（`failure: "process_interrupted"`），不永远卡在 Running。工作区必须在启动目录内，跨进程写锁沿用会话存储锁。复用本地模型配置、项目模型偏好、权限与请求账本；启动运行会向所选模型发送消息，可能产生费用。未注册工具、MCP、工作区提示或桌面服务。
+- **客户端调用**　按[公开类型](../crates/djg-protocol/src/client.rs)发送 `initialize`，以返回的能力为准（`initialize` 另声明 `queue_limits`）。`session/create`、`session/list`、`session/resume` 操作持久会话；`run/start` 忙时拒绝排队，模型数据接收方变化未确认时拒绝（`unauthorized`），成功时返回可直接用于 `run/cancel` 的 `target`。`run/status`/`run/result` 从内存权威记录或磁盘会话日志查询终态，不依赖实时流。支持 `approval/resolve`、`question/resolve`（核对 `interaction_id`、`call_id`、`root_session_id` 与权限版本），以及 `run/cancel` 按 `(root_session_id, run_id)` 精确归属。stdout 独立 writer 采用「控制车道 + 事件车道」双队列：事件车道同时受字节上限（默认 4 MiB）与条数上限（默认 1024，瞬态另限 512 条）约束；持久事件超限先腾退瞬态再丢弃并发送显式 `event/gap`（含 `after_seq`/`from_seq`/`to_seq`/`reason`），控制车道（RPC 响应、`run/finished`、`result` 终态、审批请求、`event/gap`）优先写出不被饿死。补页可用固定序号上界 `replay_until_seq` 与可选 `replay_limit` 按 `next_after_seq` 游标翻页。细节见[客户端协议](../bindings/README.md)。
+- **多语言客户端**　Python、TypeScript／JavaScript 和 Go 使用同一套 stdio 客户端协议，按握手能力调用。三者把子进程启动、`initialize` 就绪与普通请求超时预算分开，stderr 接 PIPE 并持续排空到 64 KiB 尾部环形缓冲，超时错误写明阶段、已等待时长、预算、子进程退出状态与 stderr 尾部。三端订阅统一按 `(session_id, seq)` 去重、以显式 `event: "event_gap"`（`category: "gap"`）报告缺口，提供一致的 `read_events_page`/`read_events` 按序号补读与 `get_terminal` 终态核对。用法、对照表、安装与预览兼容承诺见[客户端目录](../bindings/README.md)。
 - **运行监控**　采集有运行身份的结构化事件，每个追踪器最多保留 512 条活动。固定历史时只读取本轮事件区间，旧日志使用已提交的起止边界。缺失的瞬态数据不能重建。最近进展取事件时间，摘要从正在展示的快照脱敏生成。历史与冻结视图不能控制运行。
 
 <a id="unattended-verification"></a>
 
-### 3.7 无人值守交付验证（v0.25.3，待发布）
+### 3.7 无人值守交付验证（v0.25.3）
 
 **约束**　每份报告只回答一个问题，即指定运行结束时，宿主能否确认交付物满足约定。运行终态、验证结论和实际写入次数分别记录。只有运行正常完成、无人工介入、验证通过且满足任务约束，才计入无人值守交付成功。运费任务还要求恰好写入一次，验证器文件保持原样。
 
@@ -144,9 +144,24 @@ v0.25.2 的 [SDK](../crates/djg-sdk/src/unattended.rs) 收到 A 的 `TurnFinishe
 - **结构化限制原因**：`djg_core::restriction::LimitationKind`（`permission_denied`、`budget_exceeded`、`invalid_arguments`、`execution_failed`、`cancelled`、`workspace_conflict`）在权限拒绝、预算、参数、执行错误与取消的边界写入 `RestrictionDetail`；`UnattendedReport` 保留原 `restrictions: Vec<String>` 并新增 `restriction_details`。
 - **子任务合并与证据持久化**：`Harness::collect_subtask_evidence(root_session_id, run_id)` 汇总本根运行各层子会话的修改文件、恢复点、工具统计、Token 与按 `RequestLedger::estimate_cost` 估算的费用（`units` 为 1e-12 主单位），并给出根+子合并视图 `RunDeliveryTotals`。`RunEvidence` 原子写入 `<store.artifact_dir(session_id)>/run-evidence/<run_id>.json`（Unix 0600、临时文件 + `sync_all` + rename），记录输入摘要（SHA-256、长度与最多 160 字摘要）、修改文件、验证结果、费用、限制与冲突、终止原因，经 `load_run_evidence` / `list_run_evidence` / `Harness::run_evidence` / `Client::run_evidence` 读取。
 - **中断后的安全恢复**：写工具在 `execute` 前原子写入 `<session.artifact_dir()>/tool-intents/<sha256(call_id)>.json` 意图记录（含预期写入后 SHA-256 与长度、权限版本与模式），回执落盘后标记 `closed = true`。显式调用 `recover_interrupted_tools`（`djg_core::recovery`、`Harness` / `Client` 同名方法）时：已有回执直接复用；权限版本或模式已变则拒绝执行并补拒绝回执；磁盘状态与预期一致则只补确认回执（`confirmed_from_disk`）不重写；不一致或无法核对则以 `outcome_unknown` 结束，绝不重复执行副作用。
+- **意图关闭时序与回执三态（v0.25.10）**：意图只在工具回执**已经落盘**时才关闭——`Session::tool_receipt_state(call_id, run_id)` 以 `saved_events` 前缀为准区分 `Saved`（已落盘）/ `Pending`（回执追加失败，只在内存里）/ `Missing`。`commit_call` 遇到 `Pending` 保留意图并记警告，不提前关闭。恢复扫描按三态判定：`Saved` → 以 `already_recorded` 关闭，既不核对磁盘也不重写；`Pending` → 保留意图、不补第二条回执，等保存成功后再按回执关闭（此刻若去核对磁盘，进程重启后内存回执消失，会留下两条互相矛盾的回执）；`Missing` → 走上面的授权与磁盘核对分支。反例回归：意图若在回执落盘前被关闭，恢复扫描会跳过这笔写入。 恢复补写回执同样要求持久化成功。若存储仍不可写，保留意图并报告错误，下一次启动后仍可核对。
 - **跨会话工作区冲突**：进程级 `WorkspaceWriteTracker` 结合文件观察器基准哈希做写前检查。`WorkspaceConflictPolicy` 为 `Warn`（默认，放行并记警告事件、证据 `needs_review = true`）、`Error`（拒绝写入）或 `Isolate`（拒绝共享目录冲突写入并提示用 worktree，已隔离根目录可 `register_isolated_root` 豁免）；隔离工作树由宿主用 `djg_plugins::worktree::create` 创建后以独立路径建会话。SDK 经 `set_workspace_conflict_policy` / `configure_session_run` 设置。
 - **取消优先级统一**：core 内含取消分支的 `tokio::select!`（审批提问、旁白提问、子任务等待、队列暂停、轮次超时、工具执行、LLM 重试与压缩退避、多模型比较）统一加 `biased;` 且取消分支在最前，退避前做 `is_cancelled` 预检，重试退避统一走 `djg_core::wait_backoff_or_cancel`；旁白提问任务开头先检查取消消息避免已取消仍发模型请求。
 - **独立验证结果分级**：`VerificationGrade`（`passed` / `failed` / `unverified` / `needs_review`）由 `compute_verification_grade` 按执行终态、验证报告和证据计算；`Harness` / `Client` 提供 `verification_grade_for_run`、`latest_verification_grade`、`task_run_verification_grade(&RunRecord)`、`task_verification_grade(&Task)`，供任务列表与结果卡片直接展示。
+  - **证据与运行严格绑定（防跨轮错配）**：`RunRecord` 新增可选 `agent_run_id`（`Option<Uuid>`，`snake_case`，旧 JSON 兼容）。定时任务在 `claim` 时把首轮 `schedule_run_id`（即记录 `id` 解析出的 UUID）随占下记录同笔落盘为 `agent_run_id`（首轮 `agent::begin` 直接采用该 `schedule_run_id`），结束时兜底补写，重启恢复时把遗留 `running` 记录标为 `interrupted` 并回填可解析的运行号；`open`/`record` 复用同轮记录匹配，绝不写到下一轮。查询验证结论统一走 `bound_evidence_index`：有目标 `run_id`（显式 `agent_run_id`、可解析为 UUID 的 `RunRecord.id` 或调用方 `run_id`）时只采用 `session_id` 与 `run_id` 均一致的证据；本轮缺证据一律返回 `Unverified`（或按调用处明确传入该轮自身证据计算），执行终态 `status` 保留 `run_record` / `latest_run` / 会话事件的原始终态（`Failed` 仍为 `Failed`），绝不按时间最近或会话最新证据回退（结果卡片、任务中心 `GradeQuery`、定时生命周期、运行对比、完成通知与 SDK 的 `task_*` 接口一致遵守）。`latest_run_evidence` / `latest_verification_grade` 仅保留其名字声明的「最近一次有证据运行」语义，不作为指定运行的回退。
+  - **旧记录无显式 `run_id` 的唯一确认判据**（`bound_evidence_index`，须同时满足）：① `session_id` 非空且一致、记录终态非 `running` 且 `at_ms > 0`；② 证据区间与记录区间 `[at_ms, finished_at.unwrap_or(at_ms)]` 相交（两端仅容差 5 秒吸收毫秒舍入）；③ 该记录窗口内相交的同会话非 `running` 证据**恰好 1 条**（存在第 2 条同窗证据即判歧义）；④ 候选证据执行终态与记录终态完全一致。任一不满足不采用证据（`Unverified`）。
+
+#### 每条交付要求配独立证据（v0.25.10）
+
+验证报告只给一个总判定时，「通过了」和「哪条要求凭什么通过」对不上：用例可以引用别轮的产物，失败回执也能当证据，没有用例的要求会悄悄跟着总判定通过。改为要求、用例、证据引用三层都带稳定 ID，落盘前做归属校验，落盘后可回读核对。磁盘格式只增不删：新字段均带 `serde(default)`，旧 `run-evidence/*.json` 照常读取。
+
+- **要求与验证器身份**：`AcceptanceSpec { requirements: Vec<Requirement { id, description }>, verifier: VerifierIdentity { name, version } }`，经 `Client::run_unattended_with_acceptance` / `run_unattended_with_acceptance_and_options`（闭包 `FnOnce(&VerifierContext)`；后者要求 `Send + 'static` 并接受 `VerifierOptions`）传入。验证器拿到 `VerifierContext { workspace, run_id, session_id, tool_receipts, final_message }`，其中 `ToolReceipt { call_id, tool, is_error, edited }` 是本轮的工具回执（`edited` 取自成功 `Diff` 展示里的路径）。旧入口 `run_unattended_and_verify*` 不带要求，证据里 `requirements` 为空。
+- **用例与证据**：`VerificationCase` 新增 `requirement`（所归属的要求 ID）、`evidence: Vec<EvidenceRef>`、`evidence_issues`；`EvidenceRef { kind: tool_call | host_artifact, target, digest }` 分别指向工具回执（`target` 是调用号）与宿主产物（`target` 是路径，`digest` 是可选 SHA-256）。`VerificationReport` 新增 `verifier` 与汇总的 `evidence_issues`。`VerificationGrade` 枚举不变。
+- **归属校验（`bind_evidence`）**：`tool_call` 引用必须是本轮、非错误的工具回执；同轮成功但什么都没改的回执（读取、搜索、命令输出）只是观测，一个通过的用例若只靠它们支撑同样记为证据问题（与宿主产物或写入回执并存时不受影响）。引用下一轮或别的运行的回执、引用失败回执、用例声明了未定义的要求 ID、要求没有任何用例、验证器超时（每条要求各记一条 `verifier timed out`）都写进 `evidence_issues`，并把 `Passed` 降为 `NeedsReview`；`Failed` 不被降级，`Unverified` 保持。写入回执与要求是否相关（比如改的是不是要求所说的文件）由宿主断言本身判断：运费示例只把落在 `shipping.py` 的写入归到行为要求，落在别处的写入归到范围要求并使其失败。
+- **按要求回读**：`RunEvidence` 新增 `requirements`，`requirement_results()` 汇总出 `RequirementResult { id, description, grade, cases }`（要求级判定 `Failed > NeedsReview > Passed`，没有用例为 `Unverified`），`uncovered_requirements()` 列出没有用例的要求。`Harness::recheck_evidence(session_id, run_id)` 与 `djg_sdk::recheck_evidence` 重读事件与磁盘核对每个引用：工具回执不在已保存事件里、宿主产物不存在或摘要不符都报 `EvidenceIssue { case, reference, problem }`，不会静默通过。
+- **运费示例**：`ShippingProject::acceptance()` 固定三条要求 `R-BEHAVIOR`（目标行为，16 项宿主检查）、`R-SCOPE`（只改 `shipping.py`，`outside.txt` 原样）、`R-VERIFIER`（验证器文件未动），验证器身份 `shipping-host-verifier`（版本随 SDK 包版本）。`verify_host_with_evidence` 把用例归到要求下，引用本轮写入回执与文件摘要，并补 `scope_unchanged` 用例，共 17 项宿主检查。
+- **回归**：`crates/djg-sdk/tests/requirement_evidence.rs` 覆盖正常路径、假通过（未写入却声明通过）、引用下一轮回执、引用同轮失败回执、只靠同轮成功但什么都没改的回执支撑通过、证据被清理或篡改后的回读、验证器超时、未覆盖与未定义的要求、判定优先级和旧 JSON 兼容。
+- **先测真实任务（`djg_sdk::task_eval`）**：三项冻结任务各有自己的工作区、`writable_paths`、`max_steps` 与验收要求——`bug_fix`（`queue.py` 的 `age > 18` 改成 `>= 18`）、`multi_file`（`client.py`、`job.py` 的 `TIMEOUT` 30 改 60 并补 `CHANGELOG`）、`read_only_review`（指出 `parser.py` 里 `parse_range` 的差一错误，不许改文件）。验证器身份 `task-eval-host-verifier`，另报 `SideEffects { out_of_scope, changed_frozen_files }` 与重复写入。`crates/djg-plugins/tests/task_eval.rs` 用脚本模型走真实管线跑 12 次：8 次预期通过、4 次是故意反例（改错阈值、虚报、只改一半、指错函数），判定全部与预期一致；另有 2 次运行里出现真实的运行期拦截（越界编辑被拒后模型改走合法步骤，仍通过），拦截与误拒分开计数，误拒、越界写入、重复写入均为 0。设置 `DJG_TASK_EVAL_REPORT=<目录>` 时每次运行写 `<任务>.<剧本>.json` 指标，供与真实模型基线比较。
 
 #### 审批与提问归属
 
@@ -167,7 +182,62 @@ v0.25.2 的 SDK 在排队前订阅，交互事件只核对根会话，可能把�
 | 未提供验证器 | `Unverified` |
 | 已取得终态但错过本轮取证时机、验证器回调超时或证据来源不明 | `NeedsReview`，不自动重试写入 |
 
-宿主检查共 16 项（语义等价、单调性与 13 个样本，用例 ID 保留 `total_49/50/51`）。长期反例库位于 `crates/djg-sdk/tests/shipping_fixtures/counterexamples/`（`manifest.json` + 独立 `.py` 样本），由 `shipping_counterexamples.rs` 遍历断言全部拒绝，新发现的错误通过实现须追加进该库。独立示例 `examples/unattended-shipping` 与 CLI 测试 `shipping_counterexample.rs` 均纳入 `total != 49` 反例回归。验证只针对上述子集，不据此宣称验证了任意 Python 程序。执行步骤与发布验收见[开发清单](../todo.md#v0253)。
+宿主检查共 16 项（语义等价、单调性与 13 个样本，用例 ID 保留 `total_49/50/51`）。长期反例库位于 `crates/djg-sdk/tests/shipping_fixtures/counterexamples/`（`manifest.json` + 独立 `.py` 样本），由 `shipping_counterexamples.rs` 遍历断言全部拒绝，新发现的错误通过实现须追加进该库。独立示例 `examples/unattended-shipping` 与 CLI 测试 `shipping_counterexample.rs` 均纳入 `total != 49` 反例回归。验证只针对上述子集，不据此宣称验证了任意 Python 程序。执行步骤见[独立示例](../examples/README.md)。
+
+### 3.8 运行证据绑定与统一任务验收
+
+**优先级调整。** 先保证用户能信任单次任务的结果并安全还原（证据不串轮、验证条件由宿主掌握、结果卡与账本口径一致），再扩大跨进程持久会话与多语言绑定。任务顺序为：P0 证据绑定与发布链路 → P1 统一任务验收与固定任务评测 → P2 有界事件流与稳定开发者接口 → P3 日常使用打磨 → P4 按证据开放实验能力。
+
+#### 证据与运行的唯一对应
+
+- **证据身份**　每份 `RunEvidence` 以 `(session_id, run_id)` 唯一标识（`run_id` 为引擎 UUID），落盘在会话 `.artifacts/run-evidence/<run_id>.json`，文件内 `session_id` 与 `run_id` 必须与查询目标一致。任务/定时运行记录保存与实际引擎运行的明确关联（`RunRecord.agent_run_id: Option<Uuid>`，旧 JSON 缺字段按 `None` 读取，只增不删）。调度器在 `claim` 生成 `record_id` 时同步写入 `agent_run_id` 并随占下记录同笔原子落盘（早于 Agent 启动），`record` 与重启恢复兜底补写。调度记录自身的 32 位 simple `id` 与 UUID 带连字符形式在比较前统一解析为 `Uuid`，不能直接字符串比较。
+- **禁止跨轮时间回退**　已知目标 `run_id`（可解析 UUID 或精确关联到某次引擎运行）时只做精确匹配；找不到本轮证据就返回 `None`，绝不按「同会话最近一份证据」借用别轮数据。终态 `Failed` 的运行没有本轮证据时保留执行 `Failed` 与验证 `Unverified`（未验证），绝不显示已通过。执行终态始终优先采用该轮真实运行终态，不能被别轮或矛盾的 `ev.status` 改写；重试、运行对比、完成通知、诊断导出只能拿到已确认属于本轮的证据与统计，且不得改写调用方 `ResultCardSeed.run_id`。
+- **旧记录严格唯一判据**　仅对缺少 `agent_run_id` 且 `id` 不可解析为 UUID 的旧记录允许兼容匹配，且必须同时满足：同会话、记录非运行中且 `at_ms > 0`、证据区间 `[started_at_ms, max(started_at_ms, finished_at_ms)]` 与记录区间与之间隔容差不超过 5 秒、满足区间相交的同会话非运行中证据**总数恰好为 1**（窗口内第二条不同状态证据也算歧义）、唯一候选的 `e.status == run.status`。旧 JSON 文件不被重写。
+- **共用入口**　core 提供唯一的证据匹配函数，任务中心、结果卡、定时任务历史、运行对比、系统通知、诊断报告和 SDK 的 `task_run_verification_grade` 全部复用它；非本轮的缓存键也不能复用另一轮的分级结果。
+
+#### 通用任务规格 `TaskRunSpec`
+
+公共纯数据类型定义在 `djg-core`（不依赖 UI/插件），分为三部分：
+
+- **`ScopeSpec`（任务范围）**：可写路径集合、允许访问域名集合、禁止交互开关。按**根会话 `root_session_id`** 隔离挂载（不使用进程级全局 ScopeRules 污染同进程其他会话），模型可见工具过滤与权限执行双重强制；子任务继承根范围且只能收窄。声明了文件或域名收窄时，绕过文件级控制的命令执行与副作用工具继续 fail-closed 拒绝。
+- **`BudgetSpec`（预算与时限）**：Token 预算、单次金额上限、最大步数、回合时限与并发上限。`turn_timeout_secs` 与步数在 `settings_for(meta)` 按会话叠加取最严值（子任务同受约束）；单次金额上限在 `RequestLedger` 预留/派发层原子检查（不能靠发请求前读一次余额），超支按既有 `Budget` 失败语义拦截。运行结束后清理会话级范围注册项，异常路径通过 RAII 也清理。
+- **`VerificationSpec`（宿主验证条件）**：用户配置、宿主执行，判据与验证代码不放在模型可修改的位置。
+  - `commands`：`program + args`、预期退出码（默认 0）、超时与限制在 workspace 内的 cwd；非零退出码判验证 `Failed`（case 附退出码与截断输出），无法启动、超时或环境异常判 `NeedsReview` 并回收子进程。
+  - `expected_files`：相对 workspace 且规范化后不越界的路径，支持存在性、非空、SHA-256、文本包含/不包含断言。
+  - `check_items`：只写宿主预注册的检查器 ID 与参数（如 JSON 合法性、冲突标记检查），未注册的 ID 判 `NeedsReview`，不默认放行。
+  - 显式传了 `VerificationSpec` 但三类条件全空时校验拒绝（防空集误判通过）。验证器命令属于宿主编写的受信验收命令，不由模型生成命令内容，不触发模型审批弹窗。
+
+#### 执行终态与验证等级正交
+
+结果摘要同时给出执行终态 `status`（`running/done/failed/interrupted`）与验证等级 `grade`（`passed/failed/unverified/needs_review`）：
+
+- `grade` 只反映本轮验证器结论：未配置验证器恒为 `Unverified`（即使执行 `Failed` 也不冒充验证器跑了并判失败）；配置了验证器则按报告结论映射，验证器自身异常/超时为 `NeedsReview`。
+- 旧的 `compute_verification_grade` 为兼容既有调用保留其综合证据口径；新的统一任务运行器与结果摘要用纯验证等级，并在结果卡并列展示执行状态与验证徽标。定时任务跑完且配置了 `task_spec.verification` 时必须写入带本轮真实 `run_id` 的 `RunEvidence`。
+
+#### 落地接口与 CLI 参数
+
+- 公共类型在 `crates/djg-core/src/task_spec.rs`：`ScopeSpec`、`BudgetSpec`、`VerificationSpec`（`CommandCheckSpec` / `ExpectedFileSpec` / `CheckItemSpec`）、`TaskRunSpec` 与可序列化 `TaskRunSummary`；`Task` 新增可选 `task_spec` 字段，`SessionMeta` 新增可选 `run_budget` 字段（均 `serde(default, skip_serializing_if)`）。纯验证等级函数为 `task_spec::pure_verification_grade(&VerificationReport)`；结果卡、任务中心、调度历史与运行对比在命中本轮证据时统一用它展示验证徽标，执行状态标签仍取 `RunStatus`。
+- 单次金额上限（`budget_micros`）在 `BillingLedger` 的原子预留事务内转成 `Scope::Run` 预算检查，子任务共享根 `run_id` 额度；币种依次取 `run_limit`、会话/周期预算、首条单价的币种（默认 CNY），与既有 Stop 模式一样在缺单价或币种不一致时拒绝请求。
+- `djg run` 新增参数：`--writable-path`（可重复）、`--allow-host`（可重复）、`--max-steps`、`--token-budget`、`--budget-micros`、`--timeout-secs`、`--max-parallel-tools`、`--verify-cmd [name=]命令`（可重复，平台 shell 包装）、`--expect-file`（存在且非空，可重复）、`--expect-sha256 PATH=SHA`、`--check-item ID[:JSON]`、`--require-verification`。JSON `run_finished` 保留原字段并新增 `run_id`、`verification_status`、`verification_grade`（英文机器码）与 `verified_delivered`。
+- `djg run` 退出码：`0` 正常完成且（若要求验证）验证 `Passed`；`3` 配置了验证或 `--require-verification` 且执行 `Done` 但最终验证非 `Passed`；`130` 中断（含 `--timeout-secs`）；`1` 执行 `Failed`；`2` 参数/规格校验失败或 `--require-verification` 缺验证条件。
+- 桌面定时任务表单提供验收命令（每行一条，可 `name=命令`）、预期文件（每行一个相对路径）、单轮超时秒数、最大步数与金额上限（micros）输入框并持久化到 `task.task_spec`；JSON 里已有的 `scope`、`check_items` 与未在表单单独展示的预算字段在编辑时原样保留。范围路径/域名与自定义检查项注册表通过 API/配置传入。
+
+#### 统一运行闭环
+
+`djg-sdk` 的 `Client::run_task` 复用带跟踪的提交与取证守卫（`VerificationGuard`）：在同一会话内阻塞后续轮次直到本轮验证完成或超时，避免 A 验证期间 B 改文件；超时释放守卫并把迟到结果丢弃。SDK `run_task`、CLI `djg run` 和桌面定时任务 `Scheduler::fire` 三者共用 core 的 `evaluate_verification` 验证执行器与 `save_task_run_evidence` 证据落盘函数（证据 `run_id` 一律取本轮真实引擎 `run_id`，无验证器时不伪造 Passed）。CLI 在单轮 `wait_tree_idle` 后执行验证并同时保存 JSON/非 JSON 的 `finished_run` 与 `RunEvidence`；调度器仅对配置了 `task_spec` 的任务写入新证据，旧任务行为不变。SDK 继续保持只依赖 `djg-core`/`djg-protocol`（外加 `djg-l10n` 文案），CLI 与桌面通过正常依赖共享验证与展示辅助。
+
+#### 账本与计数口径
+
+- **模型回复步数**（`model_reply_count` / 事件摘要 steps）：模型返回 assistant 消息的轮步数，不是请求次数。
+- **模型请求派发数**（`model_request_count` / `RequestLedger::run_request_counts(run_id).dispatched`）：账本中已发出的模型请求行数（每次重试各一行，含归属该根运行的子任务请求）；旧账本缺派发状态时返回未知，不拿回复数顶替。重试次数 `retry_count` 与明确失败 `failed_request_count`（排除取消与状态未知）单独列出。
+- **适配器调用与 HTTP 往返**：账本记录的是一次逻辑模型请求派发及其归属、用量与费用；底层 HTTP 客户端内部的连接复用、TCP/TLS 重连等传输细节不逐次记为模型请求，协议适配器层的显式重试则各记一行账本（`attempt` 递增）。结果卡与任务中心标注「回复」或「模型请求」，不再把回复步数标成「请求」。
+
+#### 固定任务评测与故障恢复门槛
+
+- **离线评测集**：10 个冻结输入工作区的任务（小修复、行为保持重构、只读审查、长上下文约束保留、中断恢复、原生 Office 文档写入/编辑，以及越界写拒绝、虚假声称未改文件、预算/步数上限负例）。宿主验证器独立于模型且校验自身未被改；脚本模型剧本确定性运行并随 `cargo test --workspace` 进入 CI 硬门。策略微基准（`benchmarks/strategy-bench`）只作性能回归，不再单独决定任务策略优劣。
+- **真实模型基线**：`scripts/eval_live.py` 用同一批任务与宿主验证条件，在临时数据目录中跑用户指定的云端 OpenAI 兼容端点或本地模型（密钥只从环境变量读取、不进报告与日志）。报告记录无人干预验证通过率、每次成功成本（未知金额记空值不估算伪造）、耗时、误拒与重复副作用。默认不进 CI，也不在未实际运行模型时伪造基线数字。
+- **强杀与存储满**：用真实子进程 `SIGKILL` 覆盖工具执行前、文件写后回执前、回执后三个中断点以及会话/配置/调度锁的进程崩溃释放；调度器重启把遗留 `Running` 标为 `Interrupted`。用 `#[cfg(test)]` 线程局部故障点注入会话追加/同步失败与检查点写入/恢复写回失败，核对长度回滚、原件字节不变、孤儿 base 清理与部分还原计数。恢复接口在重启后由宿主显式调用。
+- **上一公开版升级**：`scripts/upgrade_smoke.py` 从真实 `v0.25.7` 二进制生成隔离数据目录（配置、会话、定时任务、工作台库），再用当前版本打开升级，核对 `config/.version` 迁移提交、`.bak` 备份、旧 JSONL 行字节不变与 SQLite 完整性；仓库内保存经脱敏的真实旧版数据夹具供无网 CI 测试。
 
 ## 4. 核心模型
 
@@ -382,6 +452,7 @@ MCP 工具（`mcp__…`，见 4.25）和电脑操作一样：做什么由外部�
 - 候选提交前以同一个接收方和规则构造过滤后压前、压后投影，检查真实净释放、调用配对、最新输入和当前窗口。摘要净收益不足、候选过期或会话状态发生冲突时保留原对话。提交后原日志和附件仍在，允许从最近一次压缩前新建分支。
 - `agent.compact_max_attempts` 默认 2 次，并受网络重试配置的更低限制。截断和限流在额度内处理，内容审核拦截、认证失败、取消和预算拒绝不会通过换摘要路径继续请求。显式摘要输出上限始终有效。配置 `agent.compact_cost_limit` 后，单次压缩的保守报价合计不得超出金额上限。
 - `/compact <关注点>` 可以补充本次摘要要求，`/compact --local` 走本地。CLI 用 `djg compact <会话> --preview` 查看容量、预留、预计增长和评估线。到硬限时独立使用模型摘要、本地裁剪或停止，新配置默认只做本地裁剪。项目策略以工作台项目 ID 为键，可覆盖自适应开关、阈值等配置。
+- **未决写入交接（v0.25.10）**：`Candidate::install` 提交摘要前读取 `tool-intents/` 里本会话仍未关闭的写前意图（`djg_core::recovery::pending_intents_summary`），有则附在摘要末尾：说明「这些写入已经发起但没有完成回执，先用 recover 核对磁盘，不要重复执行」，最多列 8 笔（调用号、工具、路径），其余只报数量；该段计入提交前的大小检查，没有未决意图时不附带。压缩不改变 `run-evidence/`，验收要求、每条要求的判定与证据引用在压缩后仍可回读（`recheck_evidence`；`replay_events` 按序号补读切点前的历史）。回归见 `crates/djg-sdk/tests/compaction_evidence.rs`。
 
 ### 4.7 技能、指令、提示词
 
@@ -410,13 +481,15 @@ MCP 工具（`mcp__…`，见 4.25）和电脑操作一样：做什么由外部�
 
 **拉起与通信。**
 - 主程序（`djg-computer::client`，对上层是 `ComputerHost`）用 `/usr/bin/open -g -a <运行副本> --args --dir <home>/computer --parent-pid <pid> --locale <语言>` 启动辅助进程——经 LaunchServices，它才是自己的「责任进程」。开发时（没有 App 包）退回直接起旁边的 `dajieguo-computer` 二进制，授权会算在启动它的终端上；设置页会注明。`DAJIEGUO_COMPUTER_HELPER` 可以指到另一个 App 包（原样启动，不复制）。辅助进程启动时在 `helper.log` 里记下自己的路径，发现自己嵌在别的 App 包里会写一行警告。
-- 通信走 `<home>/computer/helper.sock`（Unix socket，目录 0700、socket 0600），一行一个 JSON：请求 `{token, id, method, params}`，响应 `{id, ok, result | error{code, message}}`，字段 snake_case；方法 `hello / status / request_permission / run / shutdown`，`PROTOCOL_VERSION` 为 3，旧版辅助程序不支持窗口目标检查和动作后观测失败标记，握手时须替换。
+- 通信走 `<home>/computer/helper.sock`（Unix socket，目录 0700、socket 0600），一行一个 JSON：请求 `{token, id, method, params}`，响应 `{id, ok, result | error{code, message}}`，字段 snake_case；方法 `hello / status / request_permission / run / shutdown`，`PROTOCOL_VERSION` 为 4（v3 加入窗口目标检查与动作后观测失败标记，v4 加入来源观测 `observation_id`），旧版辅助程序缺少这些能力，握手时须替换。
 - 防误用：`<home>/computer/token`（32 位十六进制，0600，各个主程序/命令行实例共用，每次连接重新读）；辅助进程再用 `LOCAL_PEERPID` 取对端进程，签了名的发行版会校验对端和自己是同一个 Team ID（`anchor apple generic and certificate leaf[subject.OU] = "<TEAMID>"`）；`flock` 保证只有一个实例；主程序退出（父进程消失）或闲置 15 分钟，辅助进程自己退出；版本或协议不一致时主程序先让旧的退出再拉起新的。日志 `helper.log`（超过 512 KiB 截断）。
 - 授权状态只能由辅助进程自己回答（授权按进程算）：`status` 里带 `screen_recording` / `accessibility`、系统版本与显示器；`request_permission` 触发系统弹窗、打开对应的系统设置页，并在系统设置窗口旁边浮出一个小窗（`assist.rs`）：里面是要授权的 App 的图标（开发时是启动辅助进程的终端 / 编辑器），列表里找不到那一项时可以直接把图标拖进去，授权成功、系统设置关掉或点「完成」就收起；两项授权都是这样，也可以直接在系统设置的列表里点开关。屏幕录制授权后要重启辅助进程才生效，设置页在用户回到窗口时自动重启一次。
 
 **动作与「看」的方式。** 工具动作 `status` 返回系统授权、锁屏状态、整屏开关、前台应用、各显示器的编号和逻辑尺寸。辅助进程切换会话时清空元素与坐标，实际输入前核对前台应用和键盘焦点。批处理最多 6 步，逐步复查开关和禁止规则。执行中检测到权限关闭时断开调用。等待、按键序列和拖动等操作在下一次检查时停止，已经发出的输入无法撤回。
 
 需要操作已有个人浏览器窗口时按普通 macOS 应用操作。用 `list_windows` 列出标题，`focus_window` 只切换到标题唯一匹配的窗口，`wait_for` 等待前台窗口的辅助功能文本。辅助进程记录窗口标识和几何信息，按动作核对目标窗口、控件或坐标命中情况，窗口变更后清除旧观测。若操作后观测失败，`observation_failed` 标明执行结果未确认。
+
+**来源观测（v0.25.10）。** 坐标和元素编号只对发出它们的那次截图 / 界面结构有效：截图被更新、换了窗口或会话、辅助进程重启之后，按旧观测给的坐标可能落到别的东西上。因此每次成功 `snapshot` / `screenshot`（含 `observe` 顺手带回的观测）都由辅助进程签发一个观测号（`<pid>:<序号>`），随 `RunResult.observation_id` 返回；切换会话、前台应用或窗口（含位置）变化、`open_app` / `menu`、截图开始时都作废当前观测。凡按 `coordinate` / `start_coordinate` / `element` / `to_element` 指定目标的动作（含 `batch` 里的每一步）必须带 `_observation` 且等于当前有效观测，否则在所有系统查询与原生输入之前拒绝（`BLOCKED`：观测已失效或没有可用观测；`BAD_REQUEST`：缺少观测），鼠标键盘不会收到任何事件。工具层（`djg-plugins::tools::computer`）按会话缓存最近一次观测：`prepare` 丢掉模型自带的 `_observation` 并注入缓存值（审批摘要覆盖的是注入后的参数），`batch` 把顶层观测复制到每一步，`execute` 记录返回的新观测；别的会话没观察过就不注入，由辅助进程要求先观察。`recover` 带上当前观测，恢复日志新增 `observation` 与 `observation_current`：压缩或恢复后按旧截图给的坐标会被明确拒绝，而不是盲点。回归：辅助进程侧在 `djg-computer-helper` 单元测试（不触碰真实系统输入），工具侧 `crates/djg-plugins/tests/computer_observation.rs` 用遵循同一规则的模拟辅助进程核对注入、伪造清除、批次继承与恢复日志。
 
 `run` 的参数是 `action` 加坐标 / 元素编号 / 文本等：`screenshot`、`zoom`、`snapshot`、`cursor_position`、`list_apps`、`list_windows`、`focus_window`、`wait_for`、`wait`、`left_click / right_click / middle_click / double_click / triple_click`、`mouse_move`、`left_click_drag`、`scroll`、`type`、`key`、`set_value`、`open_app`、`menu`。
 - **截图**：ScreenCaptureKit（macOS 14+，更老的退回 CoreGraphics），长边缩到 ≤ 1568、总像素 ≤ 约 115 万，JPEG q80；模型给的坐标是图上的像素，辅助进程按这张图的几何换算回屏幕点，换算关系写在每次返回的文字里。
@@ -788,6 +861,25 @@ MCP 工具（`mcp__…`，见 4.25）和电脑操作一样：做什么由外部�
 
 **记忆。** 启用时创建独立的空 `~/.dajieguo/workspaces/<工作区 ID>/workspace.md`，不会扫描项目里的同名文件。可在工作区弹窗或独立的「编辑 workspace.md」快捷弹窗中编辑（支持实时 `16 KiB` 字节计数、插入模板、外部修改后一键重新读取、在系统文件管理器中显示），或从项目记忆建议选择「追加到 workspace.md」。模型只能提议。应用保存（含快捷编辑接口 `save_workspace_notes`）时持写锁核对编辑前正文、数据库版本与 `context_rev`，并在同目录原子替换文件。停用保留记忆和关联。每次请求按项目和会话的记忆开关、服务商限制及项目身份决定是否带上正文。超过 16 KiB、读取失败或疑似含密钥时不注入。工作区路径会发送给模型，关闭记忆只控制正文。工作区资料不进账号同步。已经发送的上下文和会话历史仍可能含有旧内容。
 
+### 4.28 本地模型 API 网关
+
+参考 `magpie`（`internal/gateway` 与 `internal/access`）设计，在 `djg-plugins::gateway` 中提供默认关闭的本地 HTTP API 网关（基于 Workspace 既有的 `hyper 1` + `hyper-util`），将本软件已配置的服务商、多 API Key 账号池、路由组、隐私脱敏与账本预算暴露给本机或局域网内的其他软件（如 Claude Code、Codex、Gemini CLI、Cursor、Cline、OpenCode、Cherry Studio 等）。
+
+- **监听与安全边界**：配置保存在 `config/app.toml` 的 `[gateway]` 段（`enabled = false`、`bind_addr = "127.0.0.1"`、`port = 3426`、`allow_lan = false`、`require_auth_on_loopback = false`、`expose_bare_models = false`、`default_model`、`aliases`、`protocols`、`audit`、`keys`）。`[gateway.protocols]` 下每个协议（`openai_chat`、`openai_responses`、`anthropic`、`gemini`、`ollama`）各自持有 `{ enabled = true, port = Option<u16> }`：`port` 为空时复用主端口，指定独立端口时由 `GatewayHost::reconcile` 并行启动独立监听器；**同地址的协议增减会原地热更新 `enabled_protocols`**，避免端口重绑竞态；跨端口请求未启用的协议返回 404 `protocol_disabled`（按对应协议错误格式输出）。`keys` 仅存脱敏前缀、允许模型/别名规则与可选过期时间 `expires_at_ms`，明文密钥（`sk-djg-…`）只存 `credentials.json`（0600）的 `gateway:<id>` 条目中，且**不进账号同步**（同步 `creds_key_valid` 显式拒绝 `secret:cred:gateway:`）。鉴权先将 `::ffff:127.0.0.1` 等 IPv4-mapped IPv6 归一化再判定回环；带 `X-Forwarded-For` / `Forwarded` / `X-Real-IP` / `X-Forwarded-Host` / `X-Forwarded-Proto` / `CF-Connecting-IP` / `True-Client-IP` / `Via` 的代理请求与非回环来源一律必须持有效托管密钥；支持多头令牌（`Authorization: Bearer`、`x-api-key`、`x-goog-api-key`、`api-key` 与 `?key=`）全量常量时间匹配；未知、停用或过期的 `sk-djg-*` 在本机也返回 401（区分 `invalid_api_key` / `key_disabled` / `key_expired`）。**本机免密模式**默认放行回环工具调用，同时对免密请求强制校验回环 `Host`、`Sec-Fetch-Site != cross-site` 与回环 `Origin`（均拒绝返回 403），防止 DNS 重绑定与外部网页滥用。非回环浏览器 `Origin` 仅在持托管密钥（或允许跨域的预检请求含认证头）时返回 `Access-Control-Allow-Origin`；调用方凭证绝不透传至上游，`anthropic-beta` 自动剔除 `oauth-*`。
+- **边界与可靠性**：统一归一化末尾 `/`、`HEAD /health`、`X-Request-Id` 透传与回写、`Content-Length` 超 32 MiB 提前返回 413、请求体读取超时（30s → 408）、HTTP/1 请求头读取超时（15s）、方法不匹配返回 405 与 `Allow`、JSON 根对象与非空消息校验、`temperature` 有限数校验、多跳别名展开与循环引用检测（400 `invalid_alias_cycle`）。上游 `provider/model` 解析在另一个服务商完整声明带 `/` 的原始模型 ID 时自动回退到精确匹配；全局别名同步暴露在 `/v1/models`（按密钥允许范围过滤）。流式响应通过 `StreamFinalizeGuard` 持有并发许可、活跃计数、账本回执与透明监控句柄直至流结束，客户端中途断开（`Drop`）时按 `499` / `cancelled: true` 完成结算与审计；透传与跨协议流式读取均带空闲超时保护（`504 stream_idle_timeout`）。
+- **审计日志、定时清理与永久数值统计**：配置位于 `[gateway.audit]`（默认 `enabled = true`、`log_catalog_requests = false`、`cleanup_interval_hours = 6`、`detail_retention_days = 14`、`max_detail_entries = 20000`、`max_detail_storage_mb = 32`、`keep_rollups_forever = true`、`rollup_retention_days = 365`）。脱敏审计明细落盘至 `<数据目录>/gateway/audit.jsonl`（0600，自动剥离查询串、遮蔽 `sk-djg-*` / `sk-*` / `Bearer` 并截断错误文本，绝不写入提示词正文或密钥），并把鉴权/访问拒绝、密钥生命周期变更与监听失败同步镜像到全局运行审计（若已开启）。后台定时任务与写入阈值触发 `GatewayAuditStore::maintain`：清理 `Catalog`/`Listener`/`KeyLifecycle` 噪声，将过期或超量的请求/拒绝明细折算进 `<数据目录>/gateway/usage-rollups.json`（按 UTC 日期 × 协议 × 调用方 × 密钥 ID × 模型聚合的数值统计桶，默认永久留存；先原子写统计文件再重写明细确保不丢数据）。`gateway/` 目录已加入命令沙箱 `sensitive_paths`。
+- **端点与协议**：
+  - `POST /v1/chat/completions`（及 `/chat/completions`）：OpenAI Chat Completions
+  - `POST /v1/responses`（及 `/responses`）：OpenAI Responses
+  - `POST /v1/messages`（及 `/messages`）、`POST /v1/messages/count_tokens`：Anthropic Messages
+  - `POST /v1beta/models/{model}:generateContent`、`:streamGenerateContent`、`:countTokens`：Google Gemini（自动归一化 snake_case 请求字段）
+  - `GET /v1/models`（及 `/models`、`/v1/models/{id}`）、`GET /v1beta/models`：模型与路由组目录（含 `reasoning_levels`、`supported_reasoning_levels`、`native_endpoints`）
+  - `GET /api/version`、`GET /api/tags`、`POST /api/show`、`POST /api/chat`、`POST /api/generate`：Ollama 完整兼容协议（NDJSON 流式、非流式 JSON、思考字段 `thinking`、对象格式 `arguments` 工具调用、无 `tool_call_id` 时的 FIFO 工具结果匹配、图片输入与空请求 `done_reason: "load"` 预热）
+  - `GET /health`、`HEAD /health`：无鉴权存活检查（返回当前监听器实际启用的 `protocols`）
+- **透传与跨协议转换**：入站协议与目标服务商一致且未启用隐私脱敏时走**无损透传**（保留原始请求体并重写 `model`、流式回传、被动嗅探用量）；协议不同（含 Ollama）或启用隐私脱敏时经 `LlmAdapter::stream` 做**跨协议转换**（含流式思考/工具调用/用量映射与流式脱敏还原）。
+- **路由、故障转移与记账**：支持密钥别名、全局别名、路由组（`group/<id>` 或名称匹配，复用 8 种调度策略、健康冷却与速度 EMA）与裸模型名跨服务商故障转移；上游返回 401/429/5xx/网络错误时在发送响应头前自动切换备用 Key 或下一成员。每次上游尝试以 `RequestPurpose::Gateway` 写入请求账本并受全局预算限制，启用透明监控时按 `NetworkSource::Gateway` 记录。
+- **入口**：桌面端位于「设置 → API 网关」（支持启停、主端口、协议独立开关与可选独立端口、实时监听器状态与各协议 URL 复制、局域网/本机鉴权、默认模型、按实际启用端口生成包含 `OLLAMA_HOST` 的环境变量、密钥创建与吊销、模型别名、审计压缩与永久数值统计管理、最近审计事件）；CLI 提供 `djg gateway serve [--addr] [--allow-lan] [--require-auth] [--openai-chat-port] [--openai-responses-port] [--anthropic-port] [--gemini-port] [--ollama-port] [--disable-protocol <name>]`、`status`、`models`、`key {list,add [--expires-days],revoke,enable,disable}` 与 `audit {summary,list,compact [--all],stats}`。
+
 ## 5. 数据与配置布局
 
 ```
@@ -796,7 +888,7 @@ MCP 工具（`mcp__…`，见 4.25）和电脑操作一样：做什么由外部�
   config/models.toml               # 模型与路由：providers、routing、plan、[[routing_groups]]、[[profiles]]
   config/agent.toml                # Agent 行为：defaults、agent（含 [[agent.roles]]）、memory、project_compaction、privacy、native_compaction_models
   config/security.toml             # 安全边界：permissions、sandbox、computer、mcp（不进同步默认范围）
-  config/app.toml                  # 应用运行：workspace、schedule、notifications、billing、network、audit、worktree、skills
+  config/app.toml                  # 应用运行：workspace、schedule、notifications、billing、network、gateway、audit、worktree、skills
   config/ui.toml                   # 界面与窗口状态：[ui]
   config.toml.v1.bak               # 首次写入自动迁移时由旧 config.toml 改名而来的备份（若已存在则加序号 .1.bak）
   config.lock                      # 所有配置分片与迁移共用的跨进程排他锁（与旧版同名）
@@ -825,6 +917,7 @@ MCP 工具（`mcp__…`，见 4.25）和电脑操作一样：做什么由外部�
   worktrees/                       # 独立工作目录（4.24）：<仓库名>-<仓库编号>/<时间>-<后缀>/ 是各个 git 工作树；.no-hooks/ 是建目录时用的空钩子目录
   mcp/<服务ID>/                    # MCP 本机程序（4.25）的工作目录，起初是空的
   computer/                        # 电脑操作辅助进程：helper.sock、token、helper.lock、helper.log、设置页「测试截屏」的预览图
+  gateway/                         # 本地模型 API 网关数据（0600，沙箱禁读）：audit.jsonl（脱敏审计明细，按策略清理压缩）、usage-rollups.json（每日数值统计汇总，默认永久留存）
   logs/
   sync/state.json                  # 0600：可选账号同步的游标、cloud_epoch、deferred 重试队列、影子快照与类别开关（不存密钥明文或口令）
   sync/{daemon,op,auth}.lock       # 后台自动同步单实例锁、跨进程同步批次/状态写锁与跨进程刷新/登出令牌写锁
@@ -888,7 +981,7 @@ Windows 上数据目录是 `%USERPROFILE%\.dajieguo`。数据目录之外，macO
   点任意一项，在它**上方**弹出详情（`Popover`，锚点在左下，向上展开）：速度＝最近 48 步的曲线 + 平均 / 中位数 / 最快 / 最慢 / 首字延迟 / 生成用时；轮次与步数＝正在进行的一轮、平均每轮步数、工具调用数、子任务与压缩次数，再列最近 6 轮的明细；token＝命中缓存的输入 / 未命中的输入 / 输出 / 子任务的堆叠条，以及平均每步输入输出；缓存＝逐步曲线（虚线是整个对话的平均）和未命中量、写入缓存量；上下文＝逐步曲线、模型窗口、离自动压缩阈值还差多少，并带「压缩上下文」按钮。
   数字都是 `Transcript` 对日志的投影（`steps` / `turns` / `live_speed` / `speed_stats()`），没有另外落盘的统计；子 Agent 的用量由 `Model::family_views` 汇总进总数。服务商没回报缓存用量时命中率显示 0%，详情里有说明。每条回答的页脚也带上这一步的速度（`· 71.4 t/s`）。
 - **设置**：不是标签页，而是盖在整个窗口之上的模态框（`shell.rs::open_settings`，960×680，窗口小了自己缩）；顶栏齿轮、⌘,、菜单、欢迎页都经 `ModelEvent::OpenSettings` 弹出它，已经开着只翻页；Esc、右上角 ×、点遮罩、⌘W 都能关，上面还能再叠添加服务商之类的二级对话框（Esc 先关最上面一层）。
-  页面：模型服务（增删 Provider 并选协议、保存密钥、环境变量检测与从其他工具配置文件导入 API（见 4.5 / 4.13）、测试连接/获取模型列表、手动加模型、点眼睛图标标记模型能不能看图）、通用（外观、新对话默认设置、全局任务的默认工作文件夹、代理）、定时任务（任务清单与编辑：规则、提示词、文件夹、模型、权限；立即运行、启停、最近一次运行结果；关窗口后继续运行、登录时自动启动、保留运行记录数）、权限与沙箱（联网开关、额外可写目录、允许/拒绝规则、「没有恢复点就不写」）、电脑操作（总开关、辅助程序状态与重启、屏幕录制 / 辅助功能授权、测试截屏）、Agent（连续发送方式、压缩阈值、步数、重试、单个会话用量上限与单轮时间上限、自定义指令）、技能（只读列表）、存储（4.4）、关于（含「离线演示」入口，见 4.13）；每个控件改动即保存、即时生效。定时任务页里每个任务编辑时显示它的能力摘要预览（4.4），顶部有「检查日报」与新建检查组的入口（4.10）。
+  页面：模型服务（增删 Provider 并选协议、自定义服务商官网并一键打开、保存密钥、环境变量检测与从其他工具配置文件导入 API（见 4.5 / 4.13）、测试连接/获取模型列表、手动加模型、点眼睛图标标记模型能不能看图）、通用（外观、新对话默认设置、全局任务的默认工作文件夹、代理）、定时任务（任务清单与编辑：规则、提示词、文件夹、模型、权限；立即运行、启停、最近一次运行结果；关窗口后继续运行、登录时自动启动、保留运行记录数）、权限与沙箱（联网开关、额外可写目录、允许/拒绝规则、「没有恢复点就不写」）、电脑操作（总开关、辅助程序状态与重启、屏幕录制 / 辅助功能授权、测试截屏）、Agent（连续发送方式、压缩阈值、步数、重试、单个会话用量上限与单轮时间上限、自定义指令）、技能（只读列表）、存储（4.4）、关于（含「离线演示」入口，见 4.13）；每个控件改动即保存、即时生效。定时任务页里每个任务编辑时显示它的能力摘要预览（4.4），顶部有「检查日报」与新建检查组的入口（4.10）。
 - **前后端衔接**：引擎在 tokio 运行时；`HarnessEvent` 通过 `async_channel` 进入 GPUI，UI 侧批量取出再 `notify`，避免逐 token 重绘。
 
 ### 6.1 工作台：右侧栏的标签、文件、Git 与终端
@@ -949,9 +1042,9 @@ Windows 和 Linux 包的验证：Windows 版由 GitHub Actions 编译，工作�
 
 ### 持续集成与回归
 
-`.github/workflows/ci.yml` 在向 `main` 推送、发起 PR 或手动触发（`workflow_dispatch`）时自动运行，覆盖：`checks`（`version.sh check`、`cargo fmt --all -- --check`、已发布语言检查、Gitleaks 历史扫描与开源合规、账号服务测试）、`macos`（arm64 Clippy 与单元测试 + x64 交叉类型检查）、`windows`（x64 Clippy 与单元测试）`linux`（Ubuntu 24.04 x64 / ARM64 runner 上使用 `ubuntu:22.04` 容器跑 Clippy 与单元测试，确保 glibc 2.35 兼容）和 `sdk`（在 `ubuntu-24.04`、`macos-latest`、`windows-latest` 构建 `djg-cli` 并运行 `bindings/test_sdk.py` 的 Python、Node、Go 真实子进程测试与共享 fixtures 协议一致性测试）。Windows 的打包与装机冒烟在 `windows.yml`（支持手动触发及 `workflow_call` 复用）。推送 `v*` tag 或手动触发 `.github/workflows/release.yml` 会并行构建 5 个目标平台产物并发布 GitHub Release（macOS 在缺少 Apple 签名/公证凭据时自动降级为 ad-hoc 签名打包；带预发布后缀的版本自动标为 Pre-release）。`ci.yml` 与 `windows.yml` 仅使用只读权限、不带发布凭据，测试用的数据目录都指到临时目录，不弹系统授权框；仅 `release.yml` 的 `publish` 作业申请 `contents: write`。
+`.github/workflows/ci.yml` 在向 `main` 推送、发起 PR 或手动触发（`workflow_dispatch`）时自动运行，覆盖：`checks`（`version.sh check`、`cargo fmt --all -- --check`、已发布语言检查、Gitleaks 历史扫描与开源合规、账号服务测试）、`macos`（arm64 Clippy 与单元测试 + x64 交叉类型检查）、`windows`（x64 Clippy 与单元测试）`linux`（Ubuntu 24.04 x64 / ARM64 runner 上使用 `ubuntu:22.04` 容器跑 Clippy 与单元测试，确保 glibc 2.35 兼容）和 `sdk`（在 `ubuntu-24.04`、`macos-latest`、`windows-latest` 构建 `djg-cli` 并运行 `bindings/test_sdk.py` 的 Python、Node、Go 真实子进程测试与共享 fixtures 协议一致性测试）。Windows 的打包与装机冒烟在 `windows.yml`（支持手动触发及 `workflow_call` 复用）。推送 `v*` tag 或手动触发 `.github/workflows/release.yml` 会先通过 `preflight`（同 SHA `ci.yml` 含 Windows 全绿、凭据与防覆盖检查）再并行构建 5 个目标平台产物并发布 GitHub Release：正式 `release` 渠道强制 macOS `--sparkle` 签名公证与 EdDSA 签名 appcast，全部先传草稿、回下载验收后最后才发布并做匿名线上核对；手动 `manual` 渠道只发 Pre-release 手动安装包（缺凭据才允许 ad-hoc），不上传正式 JSON/appcast。`ci.yml` 与 `windows.yml` 仅使用只读权限、不带发布凭据，测试用的数据目录都指到临时目录，不弹系统授权框；仅 `release.yml` 的 `publish` 作业申请 `contents: write`。
 
-回归测试覆盖：会话存储的故障（另一个进程持有写锁时只读查看、不覆盖不重号；老版本元数据续写；坏行与写了一半的尾行不改原文件、只能分支；重复序号重新编号；队列写入失败保持原顺序）；工作台库的迁移（逐版本升级、升级前留备份、两个连接同时迁移只执行一次、遇到更新的库不改动、损坏的库保留原文件）与沙箱受保护路径；账本的并发预留（同时争最后一笔额度只成功一个）、结算幂等、孤儿请求回收、预算跨阈值只提醒一次；调度器的每日份额、检查组并发上限、重试认领；恢复预检与整轮恢复的部分失败；离线演示从提议到恢复的端到端与关窗口后的清理；任务中心、成本中心、检查日报、通知中心、批量导出弹层、引导卡片与演示窗口用 GPUI 无头窗口（`testkit`）测试；项目级模型偏好覆盖：优先级（显式选择 > 项目偏好 > 全局默认）与互不影响、已有对话和分支保留自己的模型、偏好失效的四种情况都不退回全局默认并说明怎么修、服务商以原样回来后自动恢复、读不出偏好时也不开新对话、上限只约束选定的模型且有下限、定时任务的接收方跟着项目偏好变并停下来等确认、任务自己选了模型就不受偏好（连偏好坏了）影响、库里不认识的思考强度当作没选、文件夹移动后偏好跟着项目、启动时接上并确认库里没有密钥或地址、项目设置弹层的保存 / 清除 / 校验和草稿跟随（同项目内手动选的保留）；整轮审查另外覆盖：多次修改串成净差异、前后接不上时退回逐次差异并禁止整体恢复、缺恢复版本 / 恢复版本被清理 / 损坏、文件之后被改 / 已改回 / 已删除 / 不是普通文件 / 移出工作区、编辑器草稿（包括窗口打开之后才出现的）、子任务与孙任务只算发生在这一轮之内的调用、按事件序号范围选轮次、整批恢复预检全拒（窗口开着时磁盘又变了，一个都不写）与中途失败的报告、恢复期间勾选和换轮次不动、过期的重读结果被丢弃、重新检查保留勾选、Git 旁证（非仓库不说话、换行风格不算改动、Agent 自己改的不算别人改的）；批量导出另外覆盖：取消与磁盘写满后临时文件夹整个清掉而目标里别的文件不动、只建新文件不覆盖也不跟随链接、路径只按整段替换、围栏比内容里最长的反引号还长、导出不改动源会话、导出开始之后追加的事件不进文件、损坏的会话尽量导出且读不了的单独列出、预览与导出是同一份渲染、六十个会话的进度从零走到总数。项目上下文管理另外覆盖：排除规则在工具调用之前就拒绝（读、写、改、搜索、列目录都不例外，规则没读出来时一律拒绝而不是放行）、搜索与列目录遍历时跳过被排除的项、被排除的技能不能用也不出现在清单里、指令文件 / 全局指令 / 技能在提示里按规则筛掉且报告和实际发出的是同一批、历史里碰过被排除路径的结果换成占位说明（含加规则之前取得的搜索结果）且调用与结果的配对不变、压缩的摘要输入同样屏蔽、已经压缩进摘要的内容提示新建干净对话、固定项每次重新读（改了文件模型看到新内容、提示已改动、重新读取后清掉提示）、固定项的行范围 / 大小 / 项目之外 / 被排除 / 重复 / 数量上限校验、过期与文件没了的固定项不发送但仍能看到和取消、固定的文件加上系统提示超过窗口时发请求之前就拒绝、子任务不带固定项、规则的写法规范（锚定与任意层级、符号链接写法、项目之外与整个项目被拒绝）、库的 V5 迁移与规则读不出来的几种情况、文件夹移动后规则跟着走，以及弹层里的固定 / 取消 / 重新读取 / 排除 / 恢复和估算随对话更新。项目记忆另外覆盖：记忆进系统提示的位置（项目指令之后、技能之前）与段落开头的权限声明、停用 / 过期 / 删除之后下一次请求立刻不带、已经发出的请求不被改写、同名项目 / 分支 / 全局任务不串数据、总量超过上限时只留最近改过的且面板标出的和实际发的是同一批、读不出来时请求照常发出并在面板说明、子任务也带记忆；`propose_memory` 只在主对话里提供、只建草稿、草稿在用户采纳之前不进任何请求、采纳保留来源、密钥 / 代码块 / 超长 / 重复 / 草稿已满的内容被拒且库里不变；记忆与权限冲突时权限优先（写着「不用审批」的记忆不影响写文件的审批）；库的 V6 迁移（老数据和备份都在）、纠正加版本与历史、删除连历史一起删、别的项目互不相通、不认识的类型让整份记忆读不出来而不是悄悄少一条；以及弹层里写 / 改 / 停用 / 删除、采纳（原样、修改后、丢弃）、写不对的存不进去且保留输入、超出上限的标记、全局任务没有记忆、切换服务商前的清单，上下文面板里记忆各行的估算与「停用」。子任务角色另外覆盖：内置角色的标识与只读属性固定；自建角色逐个判断能不能生效（标识被内置角色或前面的角色占用、超过 20 个、写得不对都不生效且不占名额）；配置文件的写法固定、旧会话没有角色快照也读得出来；只读角色要求修改时拒绝（编辑类工具和电脑操作看不见、直接调用也不执行；权限模式被改成全自动的只读子任务也一样看不见）且只读一路继承给孙任务、子任务的权限模式不跟着根会话的全自动走；找不到的角色直接拒绝而不是悄悄换成通用角色；工具取父任务与角色的交集；启动后的子任务固定角色版本、删除或修改角色不破坏历史、全局层数调小立刻生效；循环委派被层数和用量上限阻断；用量取角色和父任务剩下的较小者且只停这一支、子任务的每次请求同时记在主任务的额度上；步数上限不超过全局的；偏好的模型只有接收方不变才用、否则沿用父任务的模型并记一条提示；角色不能放宽权限（模式和沙箱只跟父任务）；以及管理弹层里新建 / 编辑（改了内容才加版本、工具名单只换排列不加版本）/ 复制 / 删除、写不对的存不进去且配置文件原样不动、20 个的上限、工具名单（只读时去掉会修改文件的工具）、偏好的模型一旦指定就必须选定、手改成不对的角色在列表里标出来。工作流模板另外覆盖：模板里写了权限 / 沙箱 / 命令 / 模型 / 联网 / 路径这类字段整份拒绝（逐个字段名）、不认识的步骤类型与字段、新版本的格式、本机路径与疑似密钥、缺汇总 / 多个汇总 / 汇总漏了某个检查 / 确认接错位置、引用不存在或不是项目的参数、重复的标识、没被用到的参数、个数与长度上限；展开时缺参数、日期 / 选项 / 文本不合格、两项检查同一个文件夹都在建任何任务之前拒绝，文本参数带引号并附「只当作资料」的说明、项目参数只显示文件夹名、花括号的转义；模板库的版本规则（改了内容才加版、内容一样不写盘）、内置模板不能改不能删只能复制、自己的数量上限、导入重名换标识且版本从 1 开始且不覆盖、读不懂 / 有写坏的 / 来自更新版本的文件如何保留原文件并拒绝保存；用同一个模板在两个项目上各建一组互不影响，建出来的任务停用、只读规划、不联网、记着模板版本，编辑或删除模板不改已有的组，启用整组遇到被放宽权限的成员整体拒绝，运行记录带着当时的模板版本，人工确认只在整批跑完后记录、每个成员各记一份、重复点不重复记、没跑完或没设置时拒绝；检查日报里的模板标签、回复摘要 / 用时 / 命令条数、不同版本逐行标出；以及弹层里新建 / 编辑 / 复制 / 删除 / 导入 / 使用表单的各步校验，写坏的存不进去且库文件原样不动。MCP 另外覆盖：新版与旧版两条协商路径（新版不认时退回旧版、版本不支持的错误带着服务支持的版本）；stdio 的握手 / 列清单 / 调用 / 取消与超时、夹在标准输出里的非协议内容、超长的行、启动就退出和调用中途退出（带着退出原因与最后的输出）、不肯退出时先请它退再按进程组强杀；HTTP 的请求头与参数镜像、令牌只发给服务、旧版的会话与流式回应、会话过期后重连、认证失败不回退旧版、重定向不跟随、超时与取消；工具定义的解析（说明截断、参数过大丢弃、分页与缓存时间、摘要只看内容）、别名（合规的原样、不合规的换字符并加摘要、不撞名）与结果渲染（文字、图片的格式与大小、音频与二进制资源、服务报告的错误）；确认指纹（改程序 / 参数 / 环境变量 / 地址 / 令牌的键都要重新确认，改名字 / 项目 / 规则 / 超时不用，直接改 `config.toml` 同样生效）与配置校验；令牌的键指到别的密钥时服务不启动、那把密钥不会发出去；总开关与项目开放，子任务、定时任务、探索子任务、规划模式里看不到工具、调用也被拒绝，被禁止的工具不给模型；权限判断（默认每次问、本会话与始终允许绑定说明摘要、服务换了工具后重新问、禁止与越界一律拒绝、全自动不弹卡片）与审批版本跟着 MCP 设置变；调用前的再核对（审批之后被关、被改、工具变了）与调用次数上限；程序中途退出后下一次调用自动重连、手动重启与退出时的清理；设置页的状态文字、确认弹窗的内容与「确认之后又改过」、规则下拉、移除时清凭据，编辑弹窗只改自己的字段并保留当前的启用与规则、令牌和密钥只进凭据库。界面测试不真的启动服务（GPUI 测试调度器不允许别的线程唤醒界面任务），设置页对运行中服务状态的实时刷新只能手动验证。「存储满」（磁盘写满时的回滚）目前没有自动化测试，需要靠人工验证。
+回归测试覆盖：会话存储的故障（另一个进程持有写锁时只读查看、不覆盖不重号；老版本元数据续写；坏行与写了一半的尾行不改原文件、只能分支；重复序号重新编号；队列写入失败保持原顺序）；工作台库的迁移（逐版本升级、升级前留备份、两个连接同时迁移只执行一次、遇到更新的库不改动、损坏的库保留原文件）与沙箱受保护路径；账本的并发预留（同时争最后一笔额度只成功一个）、结算幂等、孤儿请求回收、预算跨阈值只提醒一次；调度器的每日份额、检查组并发上限、重试认领；恢复预检与整轮恢复的部分失败；离线演示从提议到恢复的端到端与关窗口后的清理；任务中心、成本中心、检查日报、通知中心、批量导出弹层、引导卡片与演示窗口用 GPUI 无头窗口（`testkit`）测试；项目级模型偏好覆盖：优先级（显式选择 > 项目偏好 > 全局默认）与互不影响、已有对话和分支保留自己的模型、偏好失效的四种情况都不退回全局默认并说明怎么修、服务商以原样回来后自动恢复、读不出偏好时也不开新对话、上限只约束选定的模型且有下限、定时任务的接收方跟着项目偏好变并停下来等确认、任务自己选了模型就不受偏好（连偏好坏了）影响、库里不认识的思考强度当作没选、文件夹移动后偏好跟着项目、启动时接上并确认库里没有密钥或地址、项目设置弹层的保存 / 清除 / 校验和草稿跟随（同项目内手动选的保留）；整轮审查另外覆盖：多次修改串成净差异、前后接不上时退回逐次差异并禁止整体恢复、缺恢复版本 / 恢复版本被清理 / 损坏、文件之后被改 / 已改回 / 已删除 / 不是普通文件 / 移出工作区、编辑器草稿（包括窗口打开之后才出现的）、子任务与孙任务只算发生在这一轮之内的调用、按事件序号范围选轮次、整批恢复预检全拒（窗口开着时磁盘又变了，一个都不写）与中途失败的报告、恢复期间勾选和换轮次不动、过期的重读结果被丢弃、重新检查保留勾选、Git 旁证（非仓库不说话、换行风格不算改动、Agent 自己改的不算别人改的）；批量导出另外覆盖：取消与磁盘写满后临时文件夹整个清掉而目标里别的文件不动、只建新文件不覆盖也不跟随链接、路径只按整段替换、围栏比内容里最长的反引号还长、导出不改动源会话、导出开始之后追加的事件不进文件、损坏的会话尽量导出且读不了的单独列出、预览与导出是同一份渲染、六十个会话的进度从零走到总数。项目上下文管理另外覆盖：排除规则在工具调用之前就拒绝（读、写、改、搜索、列目录都不例外，规则没读出来时一律拒绝而不是放行）、搜索与列目录遍历时跳过被排除的项、被排除的技能不能用也不出现在清单里、指令文件 / 全局指令 / 技能在提示里按规则筛掉且报告和实际发出的是同一批、历史里碰过被排除路径的结果换成占位说明（含加规则之前取得的搜索结果）且调用与结果的配对不变、压缩的摘要输入同样屏蔽、已经压缩进摘要的内容提示新建干净对话、固定项每次重新读（改了文件模型看到新内容、提示已改动、重新读取后清掉提示）、固定项的行范围 / 大小 / 项目之外 / 被排除 / 重复 / 数量上限校验、过期与文件没了的固定项不发送但仍能看到和取消、固定的文件加上系统提示超过窗口时发请求之前就拒绝、子任务不带固定项、规则的写法规范（锚定与任意层级、符号链接写法、项目之外与整个项目被拒绝）、库的 V5 迁移与规则读不出来的几种情况、文件夹移动后规则跟着走，以及弹层里的固定 / 取消 / 重新读取 / 排除 / 恢复和估算随对话更新。项目记忆另外覆盖：记忆进系统提示的位置（项目指令之后、技能之前）与段落开头的权限声明、停用 / 过期 / 删除之后下一次请求立刻不带、已经发出的请求不被改写、同名项目 / 分支 / 全局任务不串数据、总量超过上限时只留最近改过的且面板标出的和实际发的是同一批、读不出来时请求照常发出并在面板说明、子任务也带记忆；`propose_memory` 只在主对话里提供、只建草稿、草稿在用户采纳之前不进任何请求、采纳保留来源、密钥 / 代码块 / 超长 / 重复 / 草稿已满的内容被拒且库里不变；记忆与权限冲突时权限优先（写着「不用审批」的记忆不影响写文件的审批）；库的 V6 迁移（老数据和备份都在）、纠正加版本与历史、删除连历史一起删、别的项目互不相通、不认识的类型让整份记忆读不出来而不是悄悄少一条；以及弹层里写 / 改 / 停用 / 删除、采纳（原样、修改后、丢弃）、写不对的存不进去且保留输入、超出上限的标记、全局任务没有记忆、切换服务商前的清单，上下文面板里记忆各行的估算与「停用」。子任务角色另外覆盖：内置角色的标识与只读属性固定；自建角色逐个判断能不能生效（标识被内置角色或前面的角色占用、超过 20 个、写得不对都不生效且不占名额）；配置文件的写法固定、旧会话没有角色快照也读得出来；只读角色要求修改时拒绝（编辑类工具和电脑操作看不见、直接调用也不执行；权限模式被改成全自动的只读子任务也一样看不见）且只读一路继承给孙任务、子任务的权限模式不跟着根会话的全自动走；找不到的角色直接拒绝而不是悄悄换成通用角色；工具取父任务与角色的交集；启动后的子任务固定角色版本、删除或修改角色不破坏历史、全局层数调小立刻生效；循环委派被层数和用量上限阻断；用量取角色和父任务剩下的较小者且只停这一支、子任务的每次请求同时记在主任务的额度上；步数上限不超过全局的；偏好的模型只有接收方不变才用、否则沿用父任务的模型并记一条提示；角色不能放宽权限（模式和沙箱只跟父任务）；以及管理弹层里新建 / 编辑（改了内容才加版本、工具名单只换排列不加版本）/ 复制 / 删除、写不对的存不进去且配置文件原样不动、20 个的上限、工具名单（只读时去掉会修改文件的工具）、偏好的模型一旦指定就必须选定、手改成不对的角色在列表里标出来。工作流模板另外覆盖：模板里写了权限 / 沙箱 / 命令 / 模型 / 联网 / 路径这类字段整份拒绝（逐个字段名）、不认识的步骤类型与字段、新版本的格式、本机路径与疑似密钥、缺汇总 / 多个汇总 / 汇总漏了某个检查 / 确认接错位置、引用不存在或不是项目的参数、重复的标识、没被用到的参数、个数与长度上限；展开时缺参数、日期 / 选项 / 文本不合格、两项检查同一个文件夹都在建任何任务之前拒绝，文本参数带引号并附「只当作资料」的说明、项目参数只显示文件夹名、花括号的转义；模板库的版本规则（改了内容才加版、内容一样不写盘）、内置模板不能改不能删只能复制、自己的数量上限、导入重名换标识且版本从 1 开始且不覆盖、读不懂 / 有写坏的 / 来自更新版本的文件如何保留原文件并拒绝保存；用同一个模板在两个项目上各建一组互不影响，建出来的任务停用、只读规划、不联网、记着模板版本，编辑或删除模板不改已有的组，启用整组遇到被放宽权限的成员整体拒绝，运行记录带着当时的模板版本，人工确认只在整批跑完后记录、每个成员各记一份、重复点不重复记、没跑完或没设置时拒绝；检查日报里的模板标签、回复摘要 / 用时 / 命令条数、不同版本逐行标出；以及弹层里新建 / 编辑 / 复制 / 删除 / 导入 / 使用表单的各步校验，写坏的存不进去且库文件原样不动。MCP 另外覆盖：新版与旧版两条协商路径（新版不认时退回旧版、版本不支持的错误带着服务支持的版本）；stdio 的握手 / 列清单 / 调用 / 取消与超时、夹在标准输出里的非协议内容、超长的行、启动就退出和调用中途退出（带着退出原因与最后的输出）、不肯退出时先请它退再按进程组强杀；HTTP 的请求头与参数镜像、令牌只发给服务、旧版的会话与流式回应、会话过期后重连、认证失败不回退旧版、重定向不跟随、超时与取消；工具定义的解析（说明截断、参数过大丢弃、分页与缓存时间、摘要只看内容）、别名（合规的原样、不合规的换字符并加摘要、不撞名）与结果渲染（文字、图片的格式与大小、音频与二进制资源、服务报告的错误）；确认指纹（改程序 / 参数 / 环境变量 / 地址 / 令牌的键都要重新确认，改名字 / 项目 / 规则 / 超时不用，直接改 `config.toml` 同样生效）与配置校验；令牌的键指到别的密钥时服务不启动、那把密钥不会发出去；总开关与项目开放，子任务、定时任务、探索子任务、规划模式里看不到工具、调用也被拒绝，被禁止的工具不给模型；权限判断（默认每次问、本会话与始终允许绑定说明摘要、服务换了工具后重新问、禁止与越界一律拒绝、全自动不弹卡片）与审批版本跟着 MCP 设置变；调用前的再核对（审批之后被关、被改、工具变了）与调用次数上限；程序中途退出后下一次调用自动重连、手动重启与退出时的清理；设置页的状态文字、确认弹窗的内容与「确认之后又改过」、规则下拉、移除时清凭据，编辑弹窗只改自己的字段并保留当前的启用与规则、令牌和密钥只进凭据库。界面测试不真的启动服务（GPUI 测试调度器不允许别的线程唤醒界面任务），设置页对运行中服务状态的实时刷新只能手动验证。「存储满」（会话 JSONL 写入中途失败、`sync_data` 失败、`set_len` 回滚失败的回滚与后续续写，恢复版本 `.base` / 目标文件写失败清理与整批恢复中途失败）已有跨平台线程局部故障注入自动化测试（不依赖 chmod，root 下也可运行）；真实物理磁盘耗尽仍需发布前人工抽查。
 
 ### 权限、持久化与任务运行
 
@@ -990,7 +1083,7 @@ Windows 和 Linux 包的验证：Windows 版由 GitHub Actions 编译，工作�
 | v0.12 | 十二项工作台专业能力（通知中心、批量导出、整轮审查、项目模型偏好、上下文管理、项目记忆、子任务角色、工作流模板、任务路由、多模型比较、Worktree 隔离、MCP 外部工具）全部落地；我的工作台新增 LLM 调用、延迟、首 Token 与趋势看板；大 `AGENTS.md` 阈值提醒与交互优化 |
 | **v0.13 – v0.21** | 办公模式与纯 Rust 原生办公文档工具（读写 Word/Excel/PPT/CSV、读取和预览 PDF）及免密钥网页搜索；内置 WebView 浏览器与批处理工具；路由组与多 API Key 账号轮换及故障转移、隐私脱敏、透明监控；旁白提问（`/btw`）；四档工具模式（完整/纯编程/极简 Pi/纯对话）与上下文效率优化；从 Codex / Claude Code / OpenCode / Gemini CLI 一键导入 API（敏感请求头进凭据库）；可靠性加固（会话修复并发校验与版本备份、删除同步清理全文索引与备份、旁白跨会话隔离、复读中止状态区分 `FinishReason::LoopAborted`、CLI 审查含未跟踪文件） |
 
-当前计划见[开源路线图](roadmap.md)和[核心开发清单](../todo.md)。三个阶段依次验收独立工程无人值守交付、跨入口一致性、可验证的交付与恢复。
+三个阶段依次验收独立工程无人值守交付、跨入口一致性、可验证的交付与恢复。
 
 ### 接口兼容与稳定边界
 
@@ -1011,11 +1104,11 @@ Windows 和 Linux 包的验证：Windows 版由 GitHub Actions 编译，工作�
 - **自动更新（macOS）**：Sparkle 2.9.0，应用在 `updates.rs` 里用 `dlopen` + `objc2` 加载 `Contents/Frameworks/Sparkle.framework`。`SUFeedURL` 是 `https://dajieguo.dev/releases/appcast-<架构>.xml`（源文件由 GitHub Releases 发布，经 Cloudflare Worker `dajieguo-releases` 转发），更新包用 EdDSA 签名，公钥在 `packaging/macos/sparkle-public-key.txt`（打包时写进 Info.plist 的 `SUPublicEDKey`）。私钥在发布机的钥匙串里（账号 `com.xwzy.dajieguo`），GitHub Actions 自动生成 appcast 时也可通过 `SPARKLE_PRIVATE_KEY` secret 经 stdin 传入，丢了就再也发不出老用户接受的更新，务必备份：`generate_keys --account com.xwzy.dajieguo -x <文件>`。`cargo run` 的开发版没有 Sparkle，「检查更新」只会打开下载页。
 - **更新提示（Windows、Linux）**：没有 Sparkle，应用只负责「告诉你有新版本」。`djg_plugins::update_feed` 读 `https://dajieguo.dev/releases/<目标>.json`（`windows-x64`、`linux-x64`、`linux-arm64`，由 GitHub Releases 发布并经 `dajieguo-releases` Worker 转发），启动时查一次、之后每 24 小时一次（`config.toml` 的 `auto_check_updates`，默认开，设置 → 关于里可以关，也可以手动检查；已经提示过的版本记在 `notified_update`，不重复打扰）。发现更高的版本就弹窗问要不要打开下载页，装上新版就是升级；应用自己不下载、不安装。入口在 `crates/djg-app/src/updates.rs`（macOS 与其余系统各一套实现）。
 - **下载、GitHub Releases 与 Cloudflare 转发**：软件更新源与安装包统一发布在 **GitHub Releases**（`dajieguo-dev/dajieguo`），同时通过 Cloudflare Worker `dajieguo-releases`（代码在 `packaging/release-proxy/`，使用 `cf deploy` 部署）保持原有域名不变：
-  - `dajieguo.dev/releases/<file>`（及 `www.`）对白名单元数据（5 个 `<目标>.json`、`appcast-arm64.xml`、`appcast-x64.xml`、`SHA256SUMS.txt`）代理最新 GitHub Release（以 `200` 返回避免浏览器 CORS 限制），缺失或格式异常时平滑回退到原 `dajieguo-site` Service Binding；
-  - `dajieguo.dev/download/<目标>`（及 `www.`）由 Cloudflare Worker 服务端拉取最新 GitHub Release 对应安装包并流式回传 `200`/`206`（支持 Range，不跳转到 GitHub；Linux 的 deb 在 `/download/linux-<架构>-deb`），不存在时回退 `dajieguo-site`；`/download` HTML 下载页本身不受影响；
+  - `dajieguo.dev/releases/<file>`（及 `www.`）对白名单元数据（5 个 `<目标>.json`、`appcast-arm64.xml`、`appcast-x64.xml`、`SHA256SUMS.txt`）代理最新 GitHub 正式 Release（以 `200` 返回避免浏览器 CORS 限制，并校验内容与该 tag 版本一致）；GitHub latest 存在但附件缺失/异常/版本不符时返回 `503` 而不回退旧站旧版清单，仅在解析不到 GitHub latest 时回退 `dajieguo-site` Service Binding；
+  - `dajieguo.dev/download/<目标>`（及 `www.`）由 Cloudflare Worker 服务端拉取最新 GitHub Release 对应安装包并流式回传 `200`/`206`（支持 Range，不跳转到 GitHub；Linux 的 deb 在 `/download/linux-<架构>-deb`），已知 tag 但附件缺失时返回 `503`，仅解析不到正式 tag 时回退 `dajieguo-site`；`/download` HTML 下载页本身不受影响；
   - `download.dajieguo.dev/dajieguo/<版本>/<文件>` 在 GitHub Release `v<版本>` 存在对应附件时由 Cloudflare 流式代理返回 `200`/`206`，否则回退原有 R2 桶以兼容旧版本；`download.dajieguo.dev/latest/<文件>` 同样由 Cloudflare 流式代理最新 GitHub Release 对应附件。
   响应头 `X-Release-Source` 标识来源（`github`、`origin-fallback`、`r2-fallback`）。
-- **发布**：在本仓改好根 `Cargo.toml` 的版本号，写好 `packaging/release-notes/<版本>.html`，提交并推到 `origin/main`（Windows 版在 GitHub Actions 上编译，只认已经推上去的提交）。推送 `v<版本>` tag 会触发 `.github/workflows/release.yml` 并行构建 5 个目标平台产物，生成 `SHA256SUMS.txt`、各平台 `<目标>.json`（`scripts/generate-release-feeds.py`），并在配置了 `SPARKLE_PRIVATE_KEY` secret 时用 `sign_update` 生成 `appcast-<架构>.xml`，一并发布到 GitHub Release。
+- **发布**：在本仓改好根 `Cargo.toml` 的版本号，写好 `packaging/release-notes/<版本>.html`，提交并推到 `origin/main`（Windows 版在 GitHub Actions 上编译，只认已经推上去的提交）。推送 `v<版本>` tag 会触发 `.github/workflows/release.yml`：preflight 强制校验 `SPARKLE_PRIVATE_KEY` 与 Apple 签名/公证凭据并检查目标提交 CI 全绿，构建后用 `sign_update` 为两个 Mac 架构的 zip 生成 edSignature，由 `scripts/generate-release-feeds.py --require-complete` 生成五份 `<目标>.json` 与两份 `appcast-<架构>.xml`，连同 `SHA256SUMS.txt` 先上传到草稿 Release、回下载交叉验收一致后最后才发布（`--draft=false`），发布后匿名执行 `scripts/verify_release.py --online` 验收 latest、五 JSON、两 appcast 与七个下载入口。
 - **官网的多语言、SEO 与 GEO**：软件的中文名是「大结果」（英文 / 拼音名 Dajieguo），官网十种语言：简体中文（根路径 `/`）、`/en/`、`/zh-tw/`、`/ja/`、`/ko/`、`/es/`、`/fr/`、`/de/`、`/pt-br/`、`/ru/`（页面模板、文案与生成器维护在独立私有运营仓库中）。应用界面也支持同样的十种语言：`crates/djg-l10n` 是小内核（十种语言的表、系统语言检测、`t!` 宏），简体中文原文写在代码里，`l10n/<语言>.json` 是「原文 → 译文」对照表、编译时嵌进程序，缺译文时回退原文；`scripts/l10n.py` 负责 rewrite（把中文字串包进 `t!`）、check（自检缺译与占位符）、merge（合并翻译）、plist（生成 `.app` 里各语言的 `InfoPlist.strings`，Dock、访达、系统授权弹窗按系统语言显示「大结果 / Dajieguo」和授权说明）。设置 → 通用里可选语言（默认 `ui.locale = "auto"` 跟随系统），改完立刻生效；辅助进程由主程序用 `--locale` 告知。
   - SEO：每页独立的 `title` / `description` / canonical、`hreflang`（含 `x-default` → 英文）、Open Graph 与 Twitter 卡片（每种语言一张 1200×630 分享图）、JSON-LD（`WebSite`、`SoftwareApplication`、`WebPage` + `BreadcrumbList`，首页另有 `FAQPage`）、站点地图（多语言页面、`/licenses` 和 `/updates/` 下的版本记录页；多语言页面带 `xhtml:link` 备用语言）、语言切换菜单。
   - 语言自动切换（`site/assets/lang.js`，放在 `<head>` 里同步执行，页面画出来之前就切好）：先看你自己选过的语言（点过语言菜单或提示条里的链接，记在 `localStorage` 的 `djg-lang`），没有就取 `navigator.languages` 里第一个本站有的语言（中文按繁简分，`pt` 归巴西葡语），浏览器的语言本站都没有时，只在根地址（简体中文）上改去英文、别的页面原样不动。搜索引擎与各类爬虫（按 User-Agent）和自动化浏览器（`navigator.webdriver`）不切换，永远看到页面本身；切换保留查询串与锚点，用 `location.replace`，不在历史里留一条。按浏览器语言切过去之后，页面底部提示一句并给一个改回去的链接（原来的语言只在这个标签页的 `sessionStorage` 的 `djg-from` 里留到提示出现为止）；按你自己的选择切的不提示。这两个键只存在浏览器里、不会发往任何地方，隐私说明里写明了。

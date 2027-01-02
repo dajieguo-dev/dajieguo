@@ -83,7 +83,7 @@ impl HarnessProfile {
         }
     }
 
-    /// 内置 `plan-execute-verify` 配置：写操作与命令需确认，限制步数与并发。
+    /// 内置 `plan-execute-verify` 配置：写操作与命令需确认，限制步数与并发（本身不附带独立验证器）。
     pub fn builtin_plan_execute_verify() -> Self {
         Self {
             version: HARNESS_PROFILE_VERSION,
@@ -142,6 +142,20 @@ impl HarnessProfile {
             });
         }
         Ok(())
+    }
+
+    /// 用户可见的 Profile 说明（不新增序列化字段，避免破坏 `deny_unknown_fields` 的兼容性格式）。
+    pub fn description(&self) -> &'static str {
+        match self.name.as_str() {
+            "minimal" => ::djg_l10n::t!("最小工具集（read、ls、grep）与保守的步数、并发上限预设，不附带独立验证器。"),
+            "reviewer" => {
+                ::djg_l10n::t!("只读审查驱动预设，仅允许 read、ls、grep 并限制步数与并发，不附带独立验证器。")
+            }
+            "plan-execute-verify" => ::djg_l10n::t!(
+                "写操作与命令确认及步数（40）、并发（4）限制预设，本身不附带独立验证器；结果验证需配合宿主 VerificationSpec / CLI 验证参数，未配置时验证等级为未验证。"
+            ),
+            _ => ::djg_l10n::t!("自定义 Harness Profile：声明式收窄工具规则、步数与并发上限，不附带独立验证器。"),
+        }
     }
 
     pub fn valid_tool_name(name: &str) -> bool {

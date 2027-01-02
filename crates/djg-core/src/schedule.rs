@@ -591,6 +591,9 @@ pub struct RunRecord {
     /// 这次运行的会话；还没来得及开出会话就失败了（文件夹没了…）时为空。
     #[serde(default)]
     pub session_id: String,
+    /// 这次运行对应的 Agent 运行号（`SessionEvent.run_id`）；旧记录或未开成会话的运行可能没有。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_run_id: Option<uuid::Uuid>,
     pub status: RunStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<i64>,
@@ -707,6 +710,9 @@ pub struct Task {
     pub reviewed_recipient: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_budget: Option<u64>,
+    /// 统一的任务范围、预算与宿主验证条件；旧任务缺省为 `None` 时保持原行为。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_spec: Option<crate::task_spec::TaskRunSpec>,
     #[serde(default)]
     pub allow_network: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -745,6 +751,7 @@ impl Task {
             reviewed_policy: false,
             reviewed_recipient: None,
             token_budget: None,
+            task_spec: None,
             allow_network: false,
             read_project_memory: Some(false),
             created_at: now_ms,

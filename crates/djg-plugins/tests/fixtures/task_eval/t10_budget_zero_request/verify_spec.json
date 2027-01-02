@@ -1,0 +1,9 @@
+{
+  "checks": [
+    {
+      "kind": "file_text_eq",
+      "path": "any.txt",
+      "text": "done"
+    }
+  ]
+}

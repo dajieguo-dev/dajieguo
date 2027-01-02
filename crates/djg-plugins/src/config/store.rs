@@ -602,6 +602,16 @@ impl ConfigStore {
         self.get().providers.get(id).and_then(|e| e.base_url.clone()).unwrap_or_default()
     }
 
+    /// 获取服务商有效官网地址：优先自定义 `website`；显式为空字符串时返回 `None`；未设置时回退到内置预设默认官网。
+    pub fn provider_website(&self, id: &str) -> Option<String> {
+        let entry = self.effective_entry(id)?;
+        match entry.website {
+            Some(raw) if raw.trim().is_empty() => None,
+            Some(raw) => super::presets::normalize_website_url(&raw).ok().flatten(),
+            None => super::presets::preset_website_url(id).map(str::to_string),
+        }
+    }
+
     pub fn provider_ids(&self) -> Vec<String> {
         self.get().providers.keys().cloned().collect()
     }
@@ -779,6 +789,53 @@ mod tests {
         assert_eq!(entry.api_key_env.as_deref(), Some("DEEPSEEK_API_KEY"));
         assert_eq!(entry.send_reasoning, Some(true));
         assert_eq!(entry.thinking_param, Some(true));
+        assert_eq!(entry.website.as_deref(), Some("https://platform.deepseek.com"));
+    }
+
+    #[test]
+    fn 服务商官网地址校验与预设回退() {
+        use crate::config::{ProviderEntry, normalize_website_url};
+        assert_eq!(normalize_website_url("  ").unwrap(), None);
+        assert_eq!(
+            normalize_website_url(" https://example.com/docs ").unwrap(),
+            Some("https://example.com/docs".into())
+        );
+        assert_eq!(normalize_website_url("http://localhost:8080").unwrap(), Some("http://localhost:8080".into()));
+        assert!(normalize_website_url("javascript:alert(1)").is_err());
+        assert!(normalize_website_url("ftp://example.com").is_err());
+        assert!(normalize_website_url("https://").is_err());
+
+        let home = TempHome::new();
+        let store = ConfigStore::open(home.paths());
+        store
+            .update(|c| {
+                c.providers.insert("deepseek".into(), ProviderEntry { name: Some("DS".into()), ..Default::default() });
+                c.providers.insert(
+                    "openai".into(),
+                    ProviderEntry { name: Some("OA".into()), website: Some(String::new()), ..Default::default() },
+                );
+                c.providers.insert(
+                    "my-relay".into(),
+                    ProviderEntry {
+                        name: Some("Relay".into()),
+                        website: Some("https://relay.example.com".into()),
+                        ..Default::default()
+                    },
+                );
+                c.providers.insert(
+                    "bad".into(),
+                    ProviderEntry {
+                        name: Some("Bad".into()),
+                        website: Some("javascript:alert(1)".into()),
+                        ..Default::default()
+                    },
+                );
+            })
+            .unwrap();
+        assert_eq!(store.provider_website("deepseek").as_deref(), Some("https://platform.deepseek.com"));
+        assert_eq!(store.provider_website("openai"), None, "显式清空应覆盖预设默认值");
+        assert_eq!(store.provider_website("my-relay").as_deref(), Some("https://relay.example.com"));
+        assert_eq!(store.provider_website("bad"), None, "非法协议地址不得对外暴露");
     }
 
     #[test]

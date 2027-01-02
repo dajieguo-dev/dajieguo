@@ -6,9 +6,11 @@
 mod extension;
 mod shell;
 mod summary;
+pub mod task_scope;
 
 pub use extension::{PermissionPolicy, Restriction, ScopeRules, ToolRules};
 pub use summary::recipient_of;
+pub use task_scope::TaskScopePolicy;
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -129,6 +131,12 @@ impl PermissionHook {
         let mut decision = self.builtin_decision(call, env);
         if matches!(decision, Decision::Deny(_)) {
             return decision;
+        }
+        // 按根会话注册的任务范围对全部 PermissionHook 实例生效（含 headless/demo/测试直接构造的实例）。
+        if let Some(rules) = task_scope::rules_for_root(&env.root)
+            && let Restriction::Deny(reason) = rules.check(call, env)
+        {
+            return Decision::Deny(reason);
         }
         for policy in &self.policies {
             match policy.check(call, env) {

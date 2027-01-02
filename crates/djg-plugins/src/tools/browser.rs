@@ -465,6 +465,7 @@ impl Tool for BrowserTool {
                 &cx.session.id,
                 selected,
                 opt_str(&args, "checkpoint"),
+                None,
             ) {
                 Ok(value) => value,
                 Err(err) => return ToolOutput::err(err),

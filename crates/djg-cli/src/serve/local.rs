@@ -4,11 +4,17 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use djg_core::{EventKind, Harness, HarnessEvent, LiveEvent, Part, RunAction, RunTarget};
+use djg_core::{
+    AllowScope, ApprovalDecision, ControlResult, EventKind, Harness, HarnessEvent, LiveEvent, Part, RunAction,
+    RunTarget,
+};
 use djg_plugins::ConfigStore;
 use djg_plugins::billing::{ModelRate, UNITS};
 use djg_plugins::pricing::PriceCatalog;
-use djg_protocol::{ClientErrorCode, ClientNotification, ClientRunTarget, FinishReason, SessionSummary, WireRevision};
+use djg_protocol::{
+    ClientApprovalDecision, ClientErrorCode, ClientNotification, ClientRunTarget, FinishReason, SessionSummary,
+    WireRevision,
+};
 use serde_json::{Value, json};
 
 use super::{BackendResult, ServeBackend, ServeError, SubscribeAck};
@@ -187,21 +193,53 @@ impl LocalBackend {
                 Ok(value)
             }
             Lookup::Missing => {
-                // 对非本服务启动、但会话事件里可查到的运行，按会话事件回放一次。
-                let Some(sid) = session_id else {
-                    return Err(ServeError::backend(ClientErrorCode::RunNotFound, "run not found"));
+                // 重启后内存记录为空：按会话事件日志从磁盘恢复运行；省略 session_id 时扫描本地会话日志定位。
+                let found_sid = match session_id {
+                    Some(sid) => {
+                        let session = self
+                            .session(sid)
+                            .map_err(|_| ServeError::backend(ClientErrorCode::RunNotFound, "run not found"))?;
+                        let exists = session.with_events(|events| {
+                            events.iter().any(|e| e.run_id.map(|id| id.to_string()).as_deref() == Some(run_id))
+                        });
+                        if exists
+                            || self
+                                .store
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .active_run_for(sid)
+                                .as_deref()
+                                == Some(run_id)
+                        {
+                            Some(sid.to_owned())
+                        } else {
+                            None
+                        }
+                    }
+                    None => {
+                        let mut found = None;
+                        for meta in self.harness.list_sessions() {
+                            let mut hit = false;
+                            let _ = self.harness.read_session(&meta.id, |ev| {
+                                if ev.run_id.is_some_and(|id| id.to_string() == run_id) {
+                                    hit = true;
+                                }
+                            });
+                            if hit {
+                                found = Some(meta.id);
+                                break;
+                            }
+                        }
+                        found
+                    }
                 };
-                let session = self
-                    .session(sid)
-                    .map_err(|_| ServeError::backend(ClientErrorCode::RunNotFound, "run not found"))?;
-                let exists = session.with_events(|events| {
-                    events.iter().any(|e| e.run_id.map(|id| id.to_string()).as_deref() == Some(run_id))
-                });
-                if !exists {
-                    return Err(ServeError::backend(ClientErrorCode::RunNotFound, "run not found"));
-                }
-                let value = build_run_payload(&self.harness, &self.config, &self.catalog, sid, run_id)
+                let sid =
+                    found_sid.ok_or_else(|| ServeError::backend(ClientErrorCode::RunNotFound, "run not found"))?;
+                let value = build_run_payload(&self.harness, &self.config, &self.catalog, &sid, run_id)
                     .ok_or_else(|| ServeError::backend(ClientErrorCode::RunNotFound, "run not found"))?;
+                if value.get("status").and_then(Value::as_str).is_some_and(|s| s != "running") {
+                    self.record_finished(run_id, &sid, value.clone());
+                }
                 Ok(value)
             }
         }
@@ -288,8 +326,19 @@ pub fn build_run_payload(
             current_run = None;
         }
     }
-    let failure = digest.failure.and_then(failure_wire);
-    let mut restrictions: Vec<String> = Vec::new();
+    let mut status_str = status;
+    let mut failure = digest.failure.and_then(failure_wire);
+    let mut extra_restrictions: Vec<String> = Vec::new();
+    let live_here = harness.run_snapshot(session_id).is_some_and(|snap| snap.run_id.to_string() == run_id);
+    if digest.status.is_none() && !live_here {
+        // 重启或另一进程遗留的 Running 轮次：没有本进程活跃运行，也没有 TurnFinished，按中断终态返回。
+        status_str = "interrupted".into();
+        if failure.is_none() {
+            failure = Some("process_interrupted".into());
+        }
+        extra_restrictions.push("process_interrupted".into());
+    }
+    let mut restrictions: Vec<String> = extra_restrictions;
     if let Some(f) = &failure {
         restrictions.push(f.clone());
     }
@@ -309,7 +358,7 @@ pub fn build_run_payload(
     let payload = ClientNotification::RunFinished {
         session_id: session_id.to_owned(),
         run_id: Some(run_id.to_owned()),
-        status,
+        status: status_str,
         finish_reason,
         text: last_text,
         request_count: Some(u64::from(digest.steps)),
@@ -404,7 +453,8 @@ fn session_event_notification(
     }
 }
 
-/// 把内核总线事件投影为 stdio 通知帧：返回 `(不可丢弃帧, 可丢弃瞬态帧)`。
+/// 把内核总线事件投影为 stdio 通知帧：返回 `(控制车道帧, 持久事件帧, 瞬态帧)`。
+/// 控制车道包含 RPC 外广播的 `run/finished`、终态 result 帧与审批/提问请求，不占用事件队列预算。
 /// `run/finished` 始终对所有连接广播（保持旧客户端行为），流式增量只发给订阅匹配的客户端。
 pub fn dispatch_bus_event(
     harness: &Harness,
@@ -413,8 +463,9 @@ pub fn dispatch_bus_event(
     config: &ConfigStore,
     catalog: &PriceCatalog,
     ev: HarnessEvent,
-) -> (Vec<String>, Vec<String>) {
-    let mut critical = Vec::new();
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut control = Vec::new();
+    let mut committed = Vec::new();
     let mut transient = Vec::new();
     match ev {
         HarnessEvent::Session { session_id, event } => {
@@ -439,13 +490,13 @@ pub fn dispatch_bus_event(
                     &session_id,
                     payload.clone(),
                 );
-                critical.push(json!({"jsonrpc":"2.0","method":"run/finished","params":payload.clone()}).to_string());
+                control.push(json!({"jsonrpc":"2.0","method":"run/finished","params":payload.clone()}).to_string());
                 let subs = subscriptions.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 for sub in subs.iter().filter(|s| matches_committed(s, &session_id, Some(&rid), event.seq)) {
                     let params = terminal_event(payload.clone(), sub, event.seq);
-                    critical.push(json!({"jsonrpc":"2.0","method":"session/event","params":params}).to_string());
+                    control.push(json!({"jsonrpc":"2.0","method":"session/event","params":params}).to_string());
                 }
-                return (critical, transient);
+                return (control, committed, transient);
             }
             if let EventKind::UserMessage { injected: false, .. } = &event.kind
                 && let Some(rid) = event.run_id.map(|u| u.to_string())
@@ -473,10 +524,10 @@ pub fn dispatch_bus_event(
                         subs.iter().filter(|s| matches_committed(s, &session_id, active_run.as_deref(), event.seq))
                     {
                         let params = with_sub(base.clone(), sub, &category, &kind);
-                        critical.push(json!({"jsonrpc":"2.0","method":"session/event","params":params}).to_string());
+                        committed.push(json!({"jsonrpc":"2.0","method":"session/event","params":params}).to_string());
                     }
                 }
-                return (critical, transient);
+                return (control, committed, transient);
             }
             let subs = subscriptions.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let has_match = subs.iter().any(|s| matches_committed(s, &session_id, active_run.as_deref(), event.seq));
@@ -486,7 +537,7 @@ pub fn dispatch_bus_event(
             {
                 for sub in subs.iter().filter(|s| matches_committed(s, &session_id, active_run.as_deref(), event.seq)) {
                     let params = with_sub(base.clone(), sub, &category, &kind);
-                    critical.push(json!({"jsonrpc":"2.0","method":"session/event","params":params}).to_string());
+                    committed.push(json!({"jsonrpc":"2.0","method":"session/event","params":params}).to_string());
                 }
             }
         }
@@ -495,6 +546,47 @@ pub fn dispatch_bus_event(
                 store.lock().unwrap_or_else(std::sync::PoisonError::into_inner).active_run_for(&session_id);
             let subs = subscriptions.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             match event {
+                LiveEvent::ApprovalRequested(req) => {
+                    for sub in subs.iter().filter(|s| {
+                        matches_sub(s, &session_id, active_run.as_deref())
+                            || (s.session_id == req.root_session_id || s.session_id == "*")
+                    }) {
+                        let params = with_sub(
+                            json!({
+                                "event": "approval_requested", "kind": "approval_requested",
+                                "session_id": req.root_session_id, "root_session_id": req.root_session_id,
+                                "child_session_id": req.session_id,
+                                "interaction_id": req.id, "call_id": req.call_id, "tool": req.tool,
+                                "policy_revision": WireRevision(req.policy_revision),
+                                "run_id": active_run,
+                            }),
+                            sub,
+                            "status",
+                            "approval_requested",
+                        );
+                        control.push(json!({"jsonrpc":"2.0","method":"session/event","params":params}).to_string());
+                    }
+                }
+                LiveEvent::QuestionRequested(req) => {
+                    for sub in subs.iter().filter(|s| {
+                        matches_sub(s, &session_id, active_run.as_deref())
+                            || (s.session_id == req.root_session_id || s.session_id == "*")
+                    }) {
+                        let params = with_sub(
+                            json!({
+                                "event": "question_requested", "kind": "question_requested",
+                                "session_id": req.root_session_id, "root_session_id": req.root_session_id,
+                                "child_session_id": req.session_id,
+                                "interaction_id": req.id, "call_id": req.call_id,
+                                "run_id": active_run,
+                            }),
+                            sub,
+                            "status",
+                            "question_requested",
+                        );
+                        control.push(json!({"jsonrpc":"2.0","method":"session/event","params":params}).to_string());
+                    }
+                }
                 LiveEvent::TextDelta(delta) => {
                     for sub in subs.iter().filter(|s| matches_sub(s, &session_id, active_run.as_deref())) {
                         let params = with_sub(
@@ -528,7 +620,7 @@ pub fn dispatch_bus_event(
         }
         _ => {}
     }
-    (critical, transient)
+    (control, committed, transient)
 }
 
 impl ServeBackend for LocalBackend {
@@ -592,12 +684,33 @@ impl ServeBackend for LocalBackend {
         {
             return Err(ServeError::backend(ClientErrorCode::Unauthorized, "model recipient changed"));
         }
-        let t = self
-            .harness
-            .agent(&session)
-            .try_start_user(vec![Part::Text { text: text.into() }])
-            .map_err(|_| ServeError::backend(ClientErrorCode::ReadOnly, "session unavailable"))?
-            .ok_or_else(|| ServeError::backend(ClientErrorCode::InvalidRequest, "session busy"))?;
+        // 上一轮 TurnFinished 已落盘但 drive 任务尚未释放 writer 的收尾窗口：只对已终态轮次延长等待，
+        // 真正在跑（无 TurnFinished）或队列非空的会话立即返回 session busy，不拖慢真忙拒绝。
+        let mut started = None;
+        for attempt in 0..400 {
+            started = self
+                .harness
+                .agent(&session)
+                .try_start_user(vec![Part::Text { text: text.to_owned() }])
+                .map_err(|_| ServeError::backend(ClientErrorCode::ReadOnly, "session unavailable"))?;
+            if started.is_some() {
+                break;
+            }
+            let active_run = self.store.lock().unwrap_or_else(std::sync::PoisonError::into_inner).active_run_for(id);
+            let finishing_turn = active_run.is_none_or(|rid| {
+                session.with_events(|events| {
+                    events.iter().any(|ev| {
+                        matches!(ev.kind, EventKind::TurnFinished { .. })
+                            && ev.run_id.is_some_and(|u| u.to_string() == rid)
+                    })
+                })
+            });
+            if !finishing_turn || !session.meta().pending_inputs.is_empty() || attempt == 399 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let t = started.ok_or_else(|| ServeError::backend(ClientErrorCode::InvalidRequest, "session busy"))?;
         let target = ClientRunTarget {
             root_session_id: t.root_session_id.clone(),
             run_id: t.run_id.to_string(),
@@ -633,6 +746,16 @@ impl ServeBackend for LocalBackend {
 
     fn run_cancel(&mut self, target: &ClientRunTarget) -> BackendResult<djg_core::ControlResult> {
         self.session(&target.root_session_id)?;
+        let already_finished =
+            {
+                let store = self.store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                store.entries.get(&target.run_id).and_then(|e| e.finished.as_ref()).is_some()
+            } || build_run_payload(&self.harness, &self.config, &self.catalog, &target.root_session_id, &target.run_id)
+                .and_then(|v| v.get("status").and_then(Value::as_str).map(str::to_owned))
+                .is_some_and(|status| status != "running");
+        if already_finished {
+            return Ok(djg_core::ControlResult::AlreadyDone);
+        }
         let t = RunTarget {
             root_session_id: target.root_session_id.clone(),
             run_id: target
@@ -650,6 +773,7 @@ impl ServeBackend for LocalBackend {
         run_id: Option<&str>,
         after_seq: Option<WireRevision>,
         replay_until_seq: Option<WireRevision>,
+        replay_limit: Option<usize>,
         subscription_id: Option<String>,
     ) -> BackendResult<SubscribeAck> {
         if session_id.trim().is_empty() {
@@ -658,6 +782,7 @@ impl ServeBackend for LocalBackend {
         if session_id == "*" && (after_seq.is_some() || replay_until_seq.is_some()) {
             return Err(ServeError::invalid_params("replay requires a specific session"));
         }
+        let limit = replay_limit.unwrap_or(REPLAY_LIMIT).clamp(1, REPLAY_LIMIT);
         let sub_id = subscription_id.filter(|s| !s.is_empty()).unwrap_or_else(djg_core::new_id);
         let mut sub = Subscription {
             id: sub_id.clone(),
@@ -681,29 +806,48 @@ impl ServeBackend for LocalBackend {
                 let until = replay_until_seq.map_or(last_seq, |seq| seq.0.min(last_seq));
                 let start = events.partition_point(|event| event.seq <= after);
                 let end = events.partition_point(|event| event.seq <= until).max(start);
-                let matching = events[start..end].iter().filter(|event| {
-                    run_id.is_none_or(|id| event.run_id.is_some_and(|run| run.to_string() == id))
-                        && match &event.kind {
-                            EventKind::TurnFinished { .. } => event.run_id.is_some(),
-                            EventKind::UserMessage { injected: false, .. }
-                            | EventKind::AssistantMessage { usage: Some(_), .. }
-                            | EventKind::ToolCall { .. }
-                            | EventKind::ToolResult { .. } => true,
-                            _ => false,
-                        }
-                });
-                let page = if replay_until_seq.is_some() {
-                    matching.take(REPLAY_LIMIT + 1).cloned().collect::<Vec<_>>()
+                // 工具调用/回复等事件常不带 run_id：按所属轮次归属后再做 run_id 过滤，避免漏项。
+                let mut owners = Vec::with_capacity(events.len());
+                let mut cur_run = None;
+                for ev in events.iter() {
+                    if let EventKind::UserMessage { injected: false, .. } = &ev.kind
+                        && let Some(id) = ev.run_id
+                    {
+                        cur_run = Some(id);
+                    }
+                    owners.push(ev.run_id.or(cur_run));
+                    if matches!(ev.kind, EventKind::TurnFinished { .. }) {
+                        cur_run = None;
+                    }
+                }
+                let matching: Vec<_> = (start..end)
+                    .filter(|&i| {
+                        let ev = &events[i];
+                        run_id.is_none_or(|id| owners[i].is_some_and(|owner| owner.to_string() == id))
+                            && match &ev.kind {
+                                EventKind::TurnFinished { .. } => ev.run_id.is_some(),
+                                EventKind::UserMessage { injected: false, .. }
+                                | EventKind::AssistantMessage { usage: Some(_), .. }
+                                | EventKind::ToolCall { .. }
+                                | EventKind::ToolResult { .. } => true,
+                                _ => false,
+                            }
+                    })
+                    .map(|i| (events[i].clone(), owners[i].map(|id| id.to_string())))
+                    .collect();
+                let page: Vec<_> = if replay_until_seq.is_some() {
+                    matching.into_iter().take(limit + 1).collect()
                 } else {
-                    matching.rev().take(REPLAY_LIMIT + 1).cloned().collect::<Vec<_>>()
+                    matching.into_iter().rev().take(limit + 1).collect()
                 };
                 (last_seq, page)
             });
             watermark = WireRevision(last_seq);
-            sub.live_after_seq = last_seq.max(after);
+            // 实时订阅从快照水位之后开始，避免客户端传入偏大的 after_seq 时吞掉后续新事件。
+            sub.live_after_seq = last_seq;
 
-            let has_more = page.len() > REPLAY_LIMIT;
-            page.truncate(REPLAY_LIMIT);
+            let has_more = page.len() > limit;
+            page.truncate(limit);
             if replay_until_seq.is_none() {
                 page.reverse();
             }
@@ -711,15 +855,15 @@ impl ServeBackend for LocalBackend {
                 window = Some(djg_protocol::client::ReplayWindow {
                     count: page.len(),
                     truncated: has_more && replay_until_seq.is_none(),
-                    first_seq: page.first().map(|event| WireRevision(event.seq)),
+                    first_seq: page.first().map(|(event, _)| WireRevision(event.seq)),
                     next_after_seq: if has_more && replay_until_seq.is_some() {
-                        page.last().map(|event| WireRevision(event.seq))
+                        page.last().map(|(event, _)| WireRevision(event.seq))
                     } else {
                         None
                     },
                 });
             }
-            for event in &page {
+            for (event, owner_run) in &page {
                 let run = event.run_id.map(|id| id.to_string());
                 let params = if let EventKind::TurnFinished { status, .. } = &event.kind
                     && let Some(run_id) = run.as_deref()
@@ -741,7 +885,7 @@ impl ServeBackend for LocalBackend {
                         });
                     terminal_event(payload, &sub, event.seq)
                 } else if let Some((base, category, kind)) =
-                    session_event_notification(session_id, event, run.as_deref(), None)
+                    session_event_notification(session_id, event, owner_run.as_deref(), None)
                 {
                     with_sub(base, &sub, &category, &kind)
                 } else {
@@ -776,5 +920,249 @@ impl ServeBackend for LocalBackend {
             }
         });
         Ok(())
+    }
+
+    fn approval_resolve(
+        &mut self,
+        interaction_id: &str,
+        call_id: &str,
+        root_session_id: &str,
+        policy_revision: WireRevision,
+        decision: ClientApprovalDecision,
+    ) -> BackendResult<ControlResult> {
+        self.session(root_session_id)?;
+        let pending = self.harness.interactions().pending_all();
+        let Some(item) = pending.iter().find(|p| p.id() == interaction_id) else {
+            return Ok(ControlResult::AlreadyDone);
+        };
+        let guard = item.guard();
+        let is_allow = matches!(decision, ClientApprovalDecision::AllowOnce);
+        if guard.call_id != call_id
+            || guard.root_session_id != root_session_id
+            || (is_allow && guard.policy_revision != policy_revision.0)
+        {
+            return Ok(ControlResult::Stale);
+        }
+        let core_decision = match decision {
+            ClientApprovalDecision::AllowOnce => ApprovalDecision::Allow(AllowScope::Once),
+            ClientApprovalDecision::Deny { feedback } => ApprovalDecision::Deny { feedback },
+        };
+        Ok(self.harness.resolve_approval_checked(&guard, core_decision))
+    }
+
+    fn question_resolve(
+        &mut self,
+        interaction_id: &str,
+        call_id: &str,
+        root_session_id: &str,
+        answers: Option<Vec<Vec<String>>>,
+    ) -> BackendResult<ControlResult> {
+        self.session(root_session_id)?;
+        let pending = self.harness.interactions().pending_all();
+        let Some(item) = pending.iter().find(|p| p.id() == interaction_id) else {
+            return Ok(ControlResult::AlreadyDone);
+        };
+        let guard = item.guard();
+        if guard.call_id != call_id || guard.root_session_id != root_session_id {
+            return Ok(ControlResult::Stale);
+        }
+        Ok(self.harness.resolve_question_checked(&guard, answers))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use djg_core::store::MemoryStore;
+    use djg_core::{ApprovalDecision, ApprovalRequest, ModelRef, Risk, SessionPatch, ToolKind};
+    use djg_plugins::permission::PermissionHook;
+    use tokio_util::sync::CancellationToken;
+
+    fn approval_req(id: &str, sid: &str, root_sid: &str, call_id: &str, rev: u64) -> ApprovalRequest {
+        ApprovalRequest {
+            id: id.into(),
+            session_id: sid.into(),
+            root_session_id: root_sid.into(),
+            call_id: call_id.into(),
+            tool: "bash".into(),
+            tool_kind: ToolKind::Execute,
+            summary: "审批归属测试".into(),
+            detail: Some("echo test".into()),
+            paths: Vec::new(),
+            reason: "测试".into(),
+            risk: Risk::High,
+            scope_label: None,
+            policy_revision: rev,
+            args_digest: format!("digest-{id}"),
+            restore: None,
+        }
+    }
+
+    fn test_backend(harness: Harness, root: &Path) -> LocalBackend {
+        let paths = djg_plugins::AppPaths::at(root.join("home"));
+        paths.ensure().unwrap();
+        LocalBackend {
+            root: root.to_path_buf(),
+            harness,
+            store: Arc::new(Mutex::new(RunStore::new(64))),
+            subscriptions: Arc::new(Mutex::new(Vec::new())),
+            config: ConfigStore::open(paths),
+            catalog: PriceCatalog::bundled(),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn approval_and_question_replies_belong_to_matching_session_call_and_revision() {
+        let base = std::env::temp_dir().join(format!("djg-local-approval-{}", djg_core::new_id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let ws = base.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let harness = Harness::builder(tokio::runtime::Handle::current())
+            .store(Arc::new(MemoryStore::default()))
+            .policy(Arc::new(PermissionHook::new(ConfigStore::open(djg_plugins::AppPaths::at(base.join("home"))))))
+            .build();
+        let s1 = harness.new_session(ws.clone()).unwrap().id.clone();
+        let s2 = harness.new_session(ws.clone()).unwrap().id.clone();
+        let mut backend = test_backend(harness.clone(), &base);
+        let rev = harness.policy_revision(&s1);
+        let cancel1 = CancellationToken::new();
+        let fut1 =
+            harness.interactions().request_approval(approval_req("ap-1", &s1, &s1, "call-1", rev), &cancel1, || true);
+        tokio::pin!(fut1);
+        // biased 先轮询被测 future 使其同步登记 pending，再进入 yield 分支。
+        tokio::select! {
+            biased;
+            _ = &mut fut1 => panic!("approval resolved immediately"),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert_eq!(harness.interactions().pending_all().len(), 1);
+
+        // 1. 错误 session_id（用另一个真实存在的会话）不能审批 s1 的卡片。
+        assert_eq!(
+            backend
+                .approval_resolve("ap-1", "call-1", &s2, WireRevision(rev), ClientApprovalDecision::AllowOnce)
+                .unwrap(),
+            ControlResult::Stale
+        );
+        // 2. 错误 call_id 同样拒绝。
+        assert_eq!(
+            backend
+                .approval_resolve("ap-1", "call-other", &s1, WireRevision(rev), ClientApprovalDecision::AllowOnce)
+                .unwrap(),
+            ControlResult::Stale
+        );
+        // 3. AllowOnce 权限版本不匹配拒绝，卡片仍然保留。
+        assert_eq!(
+            backend
+                .approval_resolve(
+                    "ap-1",
+                    "call-1",
+                    &s1,
+                    WireRevision(rev.wrapping_sub(1)),
+                    ClientApprovalDecision::AllowOnce,
+                )
+                .unwrap(),
+            ControlResult::Stale
+        );
+        assert_eq!(harness.interactions().pending_all().len(), 1);
+
+        // 4. 正确归属与版本批准一次。
+        assert_eq!(
+            backend
+                .approval_resolve("ap-1", "call-1", &s1, WireRevision(rev), ClientApprovalDecision::AllowOnce)
+                .unwrap(),
+            ControlResult::Accepted
+        );
+        let decision1 = tokio::time::timeout(std::time::Duration::from_secs(2), &mut fut1).await.unwrap();
+        assert!(matches!(decision1, ApprovalDecision::Allow(AllowScope::Once)));
+
+        // 再验证 Deny 归属到 s2 的卡片不影响已结束的 s1，Deny 本身不要求权限版本一致。
+        let cancel2 = CancellationToken::new();
+        let fut2 =
+            harness.interactions().request_approval(approval_req("ap-2", &s2, &s2, "call-2", rev), &cancel2, || true);
+        tokio::pin!(fut2);
+        tokio::select! {
+            biased;
+            _ = &mut fut2 => panic!("second approval resolved immediately"),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert_eq!(
+            backend
+                .approval_resolve(
+                    "ap-2",
+                    "call-2",
+                    &s2,
+                    WireRevision(0),
+                    ClientApprovalDecision::Deny { feedback: Some("no".into()) },
+                )
+                .unwrap(),
+            ControlResult::Accepted
+        );
+        let decision2 = tokio::time::timeout(std::time::Duration::from_secs(2), &mut fut2).await.unwrap();
+        assert!(matches!(decision2, ApprovalDecision::Deny { .. }));
+
+        harness.shutdown();
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_start_enforces_model_recipient_confirmation_boundary() {
+        let base = std::env::temp_dir().join(format!("djg-recipient-{}", djg_core::new_id()));
+        let home = base.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let ws = base.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            r#"
+[defaults]
+provider = "p1"
+model = "m1"
+[providers.p1]
+protocol = "openai-chat"
+base_url = "http://127.0.0.1:1/v1"
+[[providers.p1.models]]
+id = "m1"
+[providers.p2]
+protocol = "openai-chat"
+base_url = "http://127.0.0.1:2/v1"
+[[providers.p2.models]]
+id = "m2"
+"#,
+        )
+        .unwrap();
+        let paths = djg_plugins::AppPaths::at(home);
+        let config = ConfigStore::open(paths);
+        let harness = Harness::builder(tokio::runtime::Handle::current())
+            .store(Arc::new(MemoryStore::default()))
+            .providers(config.clone())
+            .build();
+        let session = harness.new_session(ws).unwrap();
+        let sid = session.id.clone();
+        let m1 = ModelRef { provider: "p1".into(), model: "m1".into() };
+        let m2 = ModelRef { provider: "p2".into(), model: "m2".into() };
+        harness.update_session(&sid, SessionPatch { model: Some(m1.clone()), ..Default::default() }).unwrap();
+        harness.confirm_model_recipient(&sid, &m1).unwrap();
+
+        // 接收方未变：run_start 通过接收方检查返回运行 target。
+        let t = backend_run_start_ok(&base, &harness, &config, &sid);
+        assert!(!t.run_id.is_empty());
+
+        // 切换接收方不同的模型（未确认新接收方）：明确拒绝 Unauthorized + "model recipient changed"。
+        harness.update_session(&sid, SessionPatch { model: Some(m2), ..Default::default() }).unwrap();
+        let mut backend = test_backend(harness.clone(), &base);
+        backend.config = config;
+        let err = backend.run_start(&sid, "second turn", None).unwrap_err();
+        assert_eq!(err.code, ClientErrorCode::Unauthorized);
+        assert_eq!(err.message, "model recipient changed");
+
+        harness.shutdown();
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    fn backend_run_start_ok(base: &Path, harness: &Harness, config: &Arc<ConfigStore>, sid: &str) -> ClientRunTarget {
+        let mut b = test_backend(harness.clone(), base);
+        b.config = Arc::clone(config);
+        b.run_start(sid, "first turn", Some("k1")).unwrap()
     }
 }

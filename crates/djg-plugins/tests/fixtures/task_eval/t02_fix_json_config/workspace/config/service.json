@@ -1,0 +1,6 @@
+{
+  "port": 8080,
+  "retries": 1,
+  "timeout_ms": 2500,
+  "features": ["metrics"]
+}

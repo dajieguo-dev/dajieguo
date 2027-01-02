@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
@@ -648,6 +648,369 @@ async fn a06_真实工具管线写前落意图回执后关闭意图() {
     let pos_out = h.recover_interrupted_tools(&session.id, None).unwrap();
     assert_eq!(pos_out.len(), 1);
     assert_eq!(pos_out[0].action, RecoveryAction::ConfirmedFromDisk);
+    h.shutdown();
+}
+
+// ---------------------------------------------------------------- A06 · 回执落盘失败 / T27 真实管线断点
+
+/// 事件日志可按开关拒绝追加；意图目录（`artifact_dir/tool-intents`）与工作区始终可写。
+/// 用于精确注入「文件写入成功、会话回执追加失败、意图文件仍可写」。
+struct ReceiptFaultStore {
+    inner: MemoryStore,
+    root: PathBuf,
+    fail_append: Arc<AtomicBool>,
+}
+
+impl SessionStore for ReceiptFaultStore {
+    fn durable(&self) -> bool {
+        false
+    }
+    fn create(&self, meta: &SessionMeta) -> std::io::Result<()> {
+        self.inner.create(meta)
+    }
+    fn append(&self, id: &str, event: &SessionEvent) -> std::io::Result<()> {
+        if self.fail_append.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other("disk full: session log"));
+        }
+        self.inner.append(id, event)
+    }
+    fn save_meta(&self, meta: &SessionMeta) -> std::io::Result<()> {
+        self.inner.save_meta(meta)
+    }
+    fn load(&self, id: &str) -> std::io::Result<Option<(SessionMeta, Vec<SessionEvent>)>> {
+        self.inner.load(id)
+    }
+    fn list(&self) -> std::io::Result<Vec<SessionMeta>> {
+        self.inner.list()
+    }
+    fn delete(&self, id: &str) -> std::io::Result<()> {
+        self.inner.delete(id)
+    }
+    fn artifact_dir(&self, id: &str) -> PathBuf {
+        self.root.join(format!("{id}.artifacts"))
+    }
+}
+
+/// 真实 `write` 工具：每次执行先向旁路日志追加一行（独立观察者，不经会话存储，重启后仍可数），
+/// 再写目标文件；可选在写入后打开「回执追加失败」开关，精确停在效果发生后、回执落盘前。
+struct ObservedWriteTool {
+    journal: PathBuf,
+    fail_append_after_write: Option<Arc<AtomicBool>>,
+}
+
+#[async_trait::async_trait]
+impl Tool for ObservedWriteTool {
+    fn name(&self) -> &str {
+        "write"
+    }
+    fn description(&self) -> String {
+        "observed write".into()
+    }
+    fn parameters(&self) -> Value {
+        json!({"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}})
+    }
+    fn kind(&self) -> ToolKind {
+        ToolKind::Edit
+    }
+    fn context_paths(&self, args: &Value, workspace: &Path) -> Vec<PathBuf> {
+        args.get("path").and_then(Value::as_str).map(|p| crate::tool::resolve_path(workspace, p)).into_iter().collect()
+    }
+    fn intent(&self, args: &Value, cx: &ToolContext) -> ToolIntent {
+        ToolIntent::new("write").path(crate::tool::resolve_path(
+            &cx.workspace,
+            args.get("path").and_then(Value::as_str).unwrap_or("target.txt"),
+        ))
+    }
+    async fn execute(&self, args: Value, cx: ToolContext) -> ToolOutput {
+        use std::io::Write;
+        let rel = args.get("path").and_then(Value::as_str).unwrap_or("target.txt");
+        let content = args.get("content").and_then(Value::as_str).unwrap_or("");
+        // 独立观察者先记账：无论后续发生什么，这一次副作用都已发生。
+        let mut journal = std::fs::OpenOptions::new().create(true).append(true).open(&self.journal).unwrap();
+        writeln!(journal, "{rel}").unwrap();
+        journal.sync_all().unwrap();
+        std::fs::write(cx.workspace.join(rel), content).unwrap();
+        if let Some(flag) = &self.fail_append_after_write {
+            flag.store(true, Ordering::SeqCst);
+        }
+        ToolOutput::ok("written")
+    }
+}
+
+fn receipt_fault_setup(tag: &str, fail: bool) -> (Arc<AtomicBool>, Arc<ReceiptFaultStore>, PathBuf) {
+    let fail_append = Arc::new(AtomicBool::new(fail));
+    let root = TempDir::new(tag);
+    let journal = root.path().join("write-journal.log");
+    let store = Arc::new(ReceiptFaultStore {
+        inner: MemoryStore::default(),
+        root: root.path().to_path_buf(),
+        fail_append: fail_append.clone(),
+    });
+    (fail_append, store, journal)
+}
+
+fn observed_write_harness(
+    store: Arc<ReceiptFaultStore>,
+    journal: PathBuf,
+    replies: Vec<Reply>,
+    fail_append_after_write: Option<Arc<AtomicBool>>,
+) -> Harness {
+    let model = MockModel::new(replies);
+    let mut b =
+        Harness::builder(tokio::runtime::Handle::current()).store(store).providers(model.clone()).settings(settings);
+    b.adapter(model);
+    b.tool(Arc::new(ObservedWriteTool { journal, fail_append_after_write }));
+    b.build()
+}
+
+/// 模拟重启：新 Harness 实例只从磁盘加载会话，内存里未落盘的事件随之消失。
+fn reopen_harness(store: Arc<ReceiptFaultStore>) -> Harness {
+    let model = MockModel::new(vec![]);
+    let mut b =
+        Harness::builder(tokio::runtime::Handle::current()).store(store).providers(model.clone()).settings(settings);
+    b.adapter(model);
+    b.build()
+}
+
+fn journal_lines(journal: &Path) -> usize {
+    std::fs::read_to_string(journal).map(|s| s.lines().filter(|l| !l.trim().is_empty()).count()).unwrap_or(0)
+}
+
+fn tool_results_for(session: &Session, call_id: &str) -> Vec<SessionEvent> {
+    session
+        .events()
+        .into_iter()
+        .filter(|e| matches!(&e.kind, EventKind::ToolResult { call_id: cid, .. } if cid == call_id))
+        .collect()
+}
+
+fn intent_of(session: &Session, call_id: &str) -> WriteIntentRecord {
+    djg_core::recovery::load_write_intent(&session.artifact_dir(), call_id).unwrap().unwrap()
+}
+
+fn write_call(call_id: &str, content: &str) -> Reply {
+    Ok(tc(call_id, "write", &format!(r#"{{"path":"target.txt","content":"{content}"}}"#)))
+}
+
+#[tokio::test]
+async fn a06_回执追加失败时保留意图_同进程恢复不补第二条回执_保存成功后按回执关闭() {
+    ensure_home();
+    let (fail_append, store, journal) = receipt_fault_setup("a06-pending-store", false);
+    let h = observed_write_harness(
+        store.clone(),
+        journal.clone(),
+        vec![write_call("w-pending", "expected-content"), Ok(text_reply("done"))],
+        Some(fail_append.clone()),
+    );
+    let ws = TempDir::new("a06-pending-ws");
+    let session = h.new_session(ws.path().to_path_buf()).unwrap();
+    run_turn(&h, &session).await;
+
+    // 故障已发生：文件写入成功（观察者记 1 次），回执追加失败只留在内存。
+    assert_eq!(journal_lines(&journal), 1);
+    assert_eq!(std::fs::read_to_string(ws.path().join("target.txt")).unwrap(), "expected-content");
+    assert!(session.save_error().is_some(), "回执追加失败应留下保存错误");
+    assert_eq!(tool_results_for(&session, "w-pending").len(), 1, "内存中有一条回执");
+    let (_, on_disk) = store.load(&session.id).unwrap().unwrap();
+    assert!(
+        !on_disk.iter().any(|e| matches!(&e.kind, EventKind::ToolResult { call_id, .. } if call_id == "w-pending")),
+        "磁盘上没有回执"
+    );
+    assert!(on_disk.iter().any(|e| matches!(&e.kind, EventKind::ToolCall { call_id, .. } if call_id == "w-pending")));
+
+    // 核心断言：意图仍然打开。修复前这里会被关闭为 completed，重启后恢复扫描直接跳过这笔写入。
+    let intent = intent_of(&session, "w-pending");
+    assert!(!intent.closed, "回执未落盘时不得关闭写前意图");
+    assert_eq!(intent.resolution, None);
+
+    // 同进程恢复：回执只在内存 → 不补第二条回执、不改意图、不核对磁盘。
+    assert!(recover_interrupted_tools(&session, None, |_| true).unwrap().is_empty());
+    assert_eq!(tool_results_for(&session, "w-pending").len(), 1, "不得补写第二条回执");
+    assert!(!intent_of(&session, "w-pending").closed);
+    assert_eq!(journal_lines(&journal), 1);
+
+    // 保存恢复后：回执落盘 → 按回执关闭意图并复用已有结果，写入次数不变。
+    fail_append.store(false, Ordering::SeqCst);
+    session.retry_save();
+    assert!(session.save_error().is_none());
+    let outcomes = recover_interrupted_tools(&session, None, |_| true).unwrap();
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].action, RecoveryAction::AlreadyRecorded);
+    assert_eq!(tool_results_for(&session, "w-pending").len(), 1, "复用回执，不追加第二条");
+    let closed = intent_of(&session, "w-pending");
+    assert!(closed.closed);
+    assert_eq!(closed.resolution.as_deref(), Some("already_recorded"));
+    assert_eq!(journal_lines(&journal), 1);
+    assert!(recover_interrupted_tools(&session, None, |_| true).unwrap().is_empty());
+    h.shutdown();
+}
+
+#[tokio::test]
+async fn a06_回执追加失败时保留意图_重启后仍能找到未确认写入并完成核对且写入恰好一次() {
+    ensure_home();
+    let (fail_append, store, journal) = receipt_fault_setup("a06-restart-store", false);
+    let h = observed_write_harness(
+        store.clone(),
+        journal.clone(),
+        vec![write_call("w-restart", "expected-content"), Ok(text_reply("done"))],
+        Some(fail_append.clone()),
+    );
+    let ws = TempDir::new("a06-restart-ws");
+    let session = h.new_session(ws.path().to_path_buf()).unwrap();
+    let session_id = session.id.clone();
+    run_turn(&h, &session).await;
+    assert!(!intent_of(&session, "w-restart").closed);
+    h.shutdown();
+
+    // 模拟重启：存储恢复，新实例只从磁盘加载——内存里那条回执随之消失。
+    fail_append.store(false, Ordering::SeqCst);
+    let h2 = reopen_harness(store.clone());
+    let restored = h2.session(&session_id).unwrap();
+    assert!(tool_results_for(&restored, "w-restart").is_empty(), "重启后内存回执不存在");
+    let target = ws.path().join("target.txt");
+    let mtime = std::fs::metadata(&target).unwrap().modified().unwrap();
+
+    let outcomes = h2.recover_interrupted_tools(&session_id, None).unwrap();
+    assert_eq!(outcomes.len(), 1, "重启后必须还能找到这笔未确认的写入");
+    assert_eq!(outcomes[0].action, RecoveryAction::ConfirmedFromDisk);
+    let results = tool_results_for(&restored, "w-restart");
+    assert_eq!(results.len(), 1, "恢复只补一条确认回执");
+    assert!(matches!(results[0].kind, EventKind::ToolResult { is_error: false, .. }));
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "expected-content");
+    assert_eq!(std::fs::metadata(&target).unwrap().modified().unwrap(), mtime, "核对不重写文件");
+    assert_eq!(journal_lines(&journal), 1, "独立观察者：整个生命周期写入恰好一次");
+    let closed = intent_of(&restored, "w-restart");
+    assert!(closed.closed);
+    assert_eq!(closed.resolution.as_deref(), Some("confirmed_from_disk"));
+    assert!(h2.recover_interrupted_tools(&session_id, None).unwrap().is_empty(), "再次扫描无事可做");
+    h2.shutdown();
+}
+
+#[tokio::test]
+async fn t27_真实管线三个断点_执行前零副作用_回执后复用不重写() {
+    ensure_home();
+
+    // 断点 1 · 执行前：会话记录已无法保存时，写工具在派发前被拒绝——零副作用、不产生意图，重启后可核对为零。
+    let (fail_append, store, journal) = receipt_fault_setup("t27-before-store", true);
+    let h = observed_write_harness(
+        store.clone(),
+        journal.clone(),
+        vec![write_call("w-before", "never"), Ok(text_reply("done"))],
+        None,
+    );
+    let ws = TempDir::new("t27-before-ws");
+    let session = h.new_session(ws.path().to_path_buf()).unwrap();
+    let session_id = session.id.clone();
+    run_turn(&h, &session).await;
+    assert_eq!(journal_lines(&journal), 0, "未派发：观察者零次写入");
+    assert!(!ws.path().join("target.txt").exists());
+    let results = tool_results_for(&session, "w-before");
+    assert_eq!(results.len(), 1);
+    assert!(matches!(results[0].kind, EventKind::ToolResult { is_error: true, .. }));
+    assert!(
+        djg_core::recovery::load_write_intent(&session.artifact_dir(), "w-before").unwrap().is_none(),
+        "派发前拒绝不产生写前意图"
+    );
+    h.shutdown();
+    fail_append.store(false, Ordering::SeqCst);
+    let h2 = reopen_harness(store.clone());
+    assert!(h2.recover_interrupted_tools(&session_id, None).unwrap().is_empty());
+    assert!(!ws.path().join("target.txt").exists(), "重启后确认零副作用");
+    assert_eq!(journal_lines(&journal), 0);
+    h2.shutdown();
+
+    // 断点 2 · 效果发生后、回执落盘前：由 a06_回执追加失败时保留意图_重启后… 覆盖（观察者计 1 次，重启后按磁盘确认）。
+
+    // 断点 3 · 回执落盘后：意图随回执关闭；若在回执落盘后、关闭意图前中断，重启后复用回执且不重写。
+    let (fail_append, store, journal) = receipt_fault_setup("t27-after-store", false);
+    let h = observed_write_harness(
+        store.clone(),
+        journal.clone(),
+        vec![write_call("w-after", "expected-content"), Ok(text_reply("done"))],
+        None,
+    );
+    let ws = TempDir::new("t27-after-ws");
+    let session = h.new_session(ws.path().to_path_buf()).unwrap();
+    let session_id = session.id.clone();
+    run_turn(&h, &session).await;
+    assert!(session.save_error().is_none());
+    assert_eq!(journal_lines(&journal), 1);
+    let intent = intent_of(&session, "w-after");
+    assert!(intent.closed, "回执已落盘 → 意图正常关闭");
+    assert_eq!(intent.resolution.as_deref(), Some("completed"));
+    h.shutdown();
+
+    let h2 = reopen_harness(store.clone());
+    assert!(h2.recover_interrupted_tools(&session_id, None).unwrap().is_empty(), "正常路径重启后无事可做");
+    h2.shutdown();
+
+    let reopened = WriteIntentRecord { closed: false, resolution: None, ..intent };
+    let target = ws.path().join("target.txt");
+    let h3 = reopen_harness(store.clone());
+    let restored = h3.session(&session_id).unwrap();
+    djg_core::recovery::begin_write_intent(&restored.artifact_dir(), &reopened).unwrap();
+    let mtime = std::fs::metadata(&target).unwrap().modified().unwrap();
+    let outcomes = h3.recover_interrupted_tools(&session_id, None).unwrap();
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].action, RecoveryAction::AlreadyRecorded);
+    assert_eq!(tool_results_for(&restored, "w-after").len(), 1, "复用已有回执，不追加第二条");
+    assert_eq!(std::fs::metadata(&target).unwrap().modified().unwrap(), mtime, "不重写文件");
+    assert_eq!(journal_lines(&journal), 1, "独立观察者：写入恰好一次");
+    assert_eq!(intent_of(&restored, "w-after").resolution.as_deref(), Some("already_recorded"));
+    assert!(!fail_append.load(Ordering::SeqCst));
+    h3.shutdown();
+}
+
+#[tokio::test]
+async fn a06_反例_意图若在回执落盘前被关闭_恢复扫描会跳过这笔写入() {
+    // 修复前的行为：回执只留在内存时意图已被关闭。保留此对照用例说明「意图关闭必须有持久回执作依据」。
+    let root = TempDir::new("a06-control-store");
+    let store = Arc::new(ArtifactStore::new(root.path().to_path_buf()));
+    let h = builder_with_model(MockModel::new(vec![])).store(store.clone()).settings(settings).build();
+    let ws = TempDir::new("a06-control-ws");
+    let session = h.new_session(ws.path().to_path_buf()).unwrap();
+    std::fs::write(ws.path().join("c.txt"), "written-but-unconfirmed").unwrap();
+    let rec = make_intent(
+        &session,
+        "call-premature",
+        "write",
+        &json!({"path": "c.txt", "content": "written-but-unconfirmed"}),
+        None,
+    );
+    djg_core::recovery::begin_write_intent(&session.artifact_dir(), &rec).unwrap();
+    djg_core::recovery::close_write_intent(&session.artifact_dir(), "call-premature", "completed").unwrap();
+    assert!(
+        recover_interrupted_tools(&session, None, |_| true).unwrap().is_empty(),
+        "被提前关闭的意图对恢复不可见——这正是修复所要避免的遗失"
+    );
+    h.shutdown();
+}
+
+#[tokio::test]
+async fn a06_命令_电脑操作与无法预知的编辑中断后均以结果未知收尾且不重跑() {
+    let root = TempDir::new("a06-unknown-store");
+    let store = Arc::new(ArtifactStore::new(root.path().to_path_buf()));
+    let h = builder_with_model(MockModel::new(vec![])).store(store.clone()).settings(settings).build();
+    let ws = TempDir::new("a06-unknown-ws");
+    let session = h.new_session(ws.path().to_path_buf()).unwrap();
+    std::fs::write(ws.path().join("dup.txt"), "a\na\n").unwrap();
+    let cases: [(&str, &Value); 3] = [
+        ("bash", &json!({"command": "git commit -am x"})),
+        ("computer", &json!({"action": "click", "x": 120, "y": 340})),
+        ("edit", &json!({"path": "dup.txt", "old_string": "a", "new_string": "b"})),
+    ];
+    for (tool, args) in cases {
+        let call_id = format!("call-unknown-{tool}");
+        let rec = make_intent(&session, &call_id, tool, args, None);
+        assert!(rec.expected.is_none(), "{tool} 无法预知写入后内容");
+        djg_core::recovery::begin_write_intent(&session.artifact_dir(), &rec).unwrap();
+        let outcomes = recover_interrupted_tools(&session, None, |_| true).unwrap();
+        assert_eq!(outcomes.len(), 1, "{tool}");
+        assert_eq!(outcomes[0].action, RecoveryAction::OutcomeUnknown, "{tool}");
+        assert_eq!(intent_of(&session, &call_id).resolution.as_deref(), Some("outcome_unknown"), "{tool}");
+    }
+    // 多处匹配的 edit 没有被重跑：文件原样。
+    assert_eq!(std::fs::read_to_string(ws.path().join("dup.txt")).unwrap(), "a\na\n");
     h.shutdown();
 }
 

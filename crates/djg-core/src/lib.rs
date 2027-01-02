@@ -41,6 +41,7 @@ pub mod skill;
 pub mod sleep;
 pub mod store;
 pub mod subagent;
+pub mod task_spec;
 pub mod template;
 pub mod tool;
 pub mod workspace_guard;
@@ -70,12 +71,14 @@ pub use event::{
     read_persisted_range,
 };
 pub use evidence::{
-    CostSummary, RunDeliveryTotals, RunEvidence, SubtaskEvidence, SubtaskEvidenceSummary, VerificationCase,
-    VerificationGrade, VerificationReport, VerificationStatus, compute_verification_grade, list_run_evidence,
-    load_run_evidence, run_evidence_dir, run_evidence_path, save_run_evidence,
+    CostSummary, EvidenceIssue, EvidenceKind, EvidenceRef, Requirement, RequirementResult, RunDeliveryTotals,
+    RunEvidence, SubtaskEvidence, SubtaskEvidenceSummary, VerificationCase, VerificationGrade, VerificationReport,
+    VerificationStatus, VerifierIdentity, bound_evidence_index, compute_verification_grade, list_run_evidence,
+    load_run_evidence, recheck_reference, run_evidence_dir, run_evidence_path, run_record_agent_run_id,
+    save_run_evidence,
 };
 pub use failure::FailureKind;
-pub use harness::{Harness, HarnessBuilder, MessageSearchHit, SessionPatch, new_id};
+pub use harness::{Harness, HarnessBuilder, MessageSearchHit, SessionPatch, model_recipient_for, new_id};
 pub use harness_profile::{
     HARNESS_PROFILE_VERSION, HarnessProfile, MAX_PROFILE_PARALLEL_TOOLS, MAX_PROFILE_STEPS, ProfileError,
 };
@@ -85,9 +88,9 @@ pub use interaction::{
     QuestionRequest, Risk,
 };
 pub use llm::{
-    BUDGET_OUTPUT_FALLBACK, ChunkStream, DEFAULT_MAX_OUTPUT_TOKENS, ImageSupportCache, KeyAccount, LlmAdapter,
-    LlmError, LlmRequest, ModelInfo, ModelRef, OutputLimit, ProviderConfig, ProviderDirectory, ProviderQuirks,
-    ReasoningEffort, StreamChunk, ToolSchema, looks_like_image_unsupported,
+    BUDGET_OUTPUT_FALLBACK, CacheHint, ChunkStream, DEFAULT_MAX_OUTPUT_TOKENS, ImageSupportCache, KeyAccount,
+    LlmAdapter, LlmError, LlmRequest, ModelInfo, ModelRef, OutputLimit, ProviderConfig, ProviderDirectory,
+    ProviderQuirks, ReasoningEffort, StreamChunk, ToolSchema, looks_like_image_unsupported,
 };
 pub use memory::{
     MAX_DRAFTS, MAX_MEMORIES, MAX_MEMORY_CHARS, MEMORY_TOKEN_BUDGET, Memory, MemoryDraft, MemoryKind, MemoryOrigin,
@@ -104,8 +107,8 @@ pub use project::{
 };
 pub use prompt::{ContextTarget, PartIssue, PromptBreakdown, PromptContext, PromptPart, PromptSection, SectionText};
 pub use recovery::{
-    RecoveryAction, ToolRecoveryOutcome, WriteExpectation, WriteIntentRecord, expected_file_change,
-    recover_interrupted_tools,
+    RecoveryAction, ToolRecoveryOutcome, WriteExpectation, WriteIntentRecord, begin_write_intent, expected_file_change,
+    pending_intents_summary, recover_interrupted_tools,
 };
 pub use redact::{CustomRedactRule, MAX_CUSTOM_RULES, RedactAction, RedactConfig, RedactHit, RedactOutcome, Redactor};
 pub use restriction::{
@@ -119,7 +122,7 @@ pub use routing_group::{
     AFFINITY_TTL, AffinityMode, GROUP_PROVIDER, GroupMember, MAX_GROUP_DEPTH, ModelHealth, RouteStrategy, RoutingGroup,
     Seat, SpeedSnapshot, expand_group, is_group_ref, order_seats, status_may_retry, validate_groups,
 };
-pub use session::{Session, SessionMeta};
+pub use session::{Session, SessionBudgetSnapshot, SessionMeta};
 pub use settings::{
     CompactionStrategy, PermissionMode, PlanModeConfig, RuntimeSettings, SandboxMode, SendMode, ToolDispatchStrategy,
     ToolGapKind, ToolMode, ToolModeSuggestion, ToolSuggestContext, TruncatedToolCallsPolicy,
@@ -130,6 +133,13 @@ pub use subagent::{
     AgentRole, EXPLORE_ROLE, GENERAL_ROLE, MAX_CUSTOM_ROLES, NoRoles, REVIEW_ROLE, RoleCatalog, RoleDirectory,
     RoleLaunch, RolePin, RoleProblem, TEST_ANALYSIS_ROLE, VERIFIER_ROLE,
 };
+pub use task_spec::{
+    BudgetSpec, CheckItemFn, CheckItemSpec, CommandCheckSpec, ExpectedFileSpec, RunCostLimitGuard, ScopeSpec,
+    TaskEvidenceInput, TaskRunSpec, TaskRunSummary, TaskScopeGuard, TaskSpecError, VerificationSpec,
+    builtin_check_item, evaluate_verification, pure_verification_grade, recommended_verify_timeout,
+    register_run_cost_limit, register_task_scope, run_cost_limit_micros, split_named_command, task_scope_for_root,
+};
+pub use tokio_util::sync::CancellationToken;
 pub use tool::{
     RestoreForecast, TodoItem, TodoStatus, Tool, ToolContext, ToolDisplay, ToolImage, ToolImageData, ToolIntent,
     ToolKind, ToolOutput, ToolSource, has_incomplete_todos, todos_all_completed,

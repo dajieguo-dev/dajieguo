@@ -178,11 +178,47 @@ pub struct State {
     shot: Option<Shot>,
     /// 最近一次界面快照里的元素，编号不复用给别的控件。
     elements: Vec<Ax>,
+    /// 当前有效的来源观测：每次截图或读取界面签发新 ID；窗口变化、切换会话或打开应用后清空。
+    /// 之后的坐标与元素动作必须带回同一个 ID，否则拒绝在原生输入前继续。
+    observation: Option<String>,
+}
+
+/// 签发观测 ID：进程号 + 进程内递增序号。辅助进程重启后进程号与序号都不同，旧 ID 不会撞上新的。
+fn next_observation() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    format!("{}:{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
 }
 
 // SAFETY: State 里的 CF 对象（AX 元素）是原子引用计数的，AX 接口可在任意线程调用；
 // 所有访问都经过 server.rs 里的 Mutex，同一时刻只有一个线程在用。
 unsafe impl Send for State {}
+
+/// 动作是否以截图坐标或元素编号指定目标；这类动作必须绑定来源观测。
+fn uses_observation(p: &Value) -> bool {
+    p.get("coordinate").is_some()
+        || p.get("start_coordinate").is_some()
+        || p.get("element").is_some()
+        || p.get("to_element").is_some()
+}
+
+/// 核对动作带回的 `_observation` 是否就是当前有效的观测。
+/// 放在所有系统查询与原生输入之前：不匹配就在这里停下，鼠标键盘不会收到任何事件。
+fn check_observation(state: &State, p: &Value) -> Res<()> {
+    let Some(current) = state.observation.as_deref() else {
+        return Err(blocked(::djg_l10n::t!(
+            "没有可用的来源观测。请先 screenshot（坐标）或 snapshot（元素编号）重新观察，再发起操作。"
+        )));
+    };
+    match p.get("_observation").and_then(Value::as_str) {
+        Some(given) if given == current => Ok(()),
+        Some(_) => Err(blocked(::djg_l10n::t!(
+            "来源观测已失效：截图或界面已被更新、窗口或会话已切换，或辅助程序已重启。坐标和元素编号只对发出它们的那次观测有效，请重新观察后再操作。"
+        ))),
+        None => {
+            Err(bad(::djg_l10n::t!("用坐标或元素编号的操作缺少来源观测（`_observation`）。请先重新观察，再发起操作。")))
+        }
+    }
+}
 
 impl State {
     fn bind(&mut self, session: &str) {
@@ -191,16 +227,25 @@ impl State {
         }
     }
 
+    /// 前台应用或窗口（含位置）是否变了。没有窗口身份时无法确认是同一扇窗口，按已变化处理。
+    fn window_changed(&self, pid: i32, window: Option<&ax::WindowStamp>) -> bool {
+        self.front_pid != Some(pid) || !self.window.as_ref().zip(window).is_some_and(|(a, b)| a.matches(b, true))
+    }
+
+    /// 作废之前看到的元素、截图与来源观测。
+    fn invalidate_observation(&mut self) {
+        self.elements.clear();
+        self.element_numbers.clear();
+        self.identities.clear();
+        self.element_pid = None;
+        self.shot = None;
+        self.shot_pid = None;
+        self.observation = None;
+    }
+
     fn record_window(&mut self, pid: i32, window: Option<ax::WindowStamp>) {
-        if self.front_pid != Some(pid)
-            || !self.window.as_ref().zip(window.as_ref()).is_some_and(|(a, b)| a.matches(b, true))
-        {
-            self.elements.clear();
-            self.element_numbers.clear();
-            self.identities.clear();
-            self.element_pid = None;
-            self.shot = None;
-            self.shot_pid = None;
+        if self.window_changed(pid, window.as_ref()) {
+            self.invalidate_observation();
         }
         self.front_pid = Some(pid);
         self.window = window;
@@ -251,6 +296,8 @@ impl State {
             .collect();
         self.elements = snap.elements;
         self.identities = snap.identities;
+        // 新的元素集合就是新的观测：之前发出的元素编号与坐标都不再可信。
+        self.observation = Some(next_observation());
         format_element_numbers(&snap.text, &self.element_numbers)
     }
 
@@ -461,7 +508,7 @@ pub fn run(state: &mut State, p: &Value, cancelled: &dyn Fn() -> bool) -> Res<Ru
             ) {
                 if state.verify_batch_window(cancelled).is_err() {
                     text.push_str(&format!("\n{}", changed_target().message));
-                    return Ok(RunResult { text, image: None, observation_failed: true });
+                    return Ok(RunResult { text, image: None, observation_failed: true, observation_id: None });
                 }
                 state.refresh_focus();
             }
@@ -469,7 +516,7 @@ pub fn run(state: &mut State, p: &Value, cancelled: &dyn Fn() -> bool) -> Res<Ru
         }
     }
     check_active(cancelled)?;
-    Ok(RunResult { text, image, observation_failed })
+    Ok(RunResult { text, image, observation_failed, observation_id: state.observation.clone() })
 }
 
 fn changed_target() -> ActionError {
@@ -603,6 +650,10 @@ fn act(state: &mut State, action: &str, p: &Value, cancelled: &dyn Fn() -> bool)
             | "set_value"
             | "menu"
     ) {
+        // 最先核对来源观测：坐标与元素编号只对发出它们的那次观测有效，不匹配就不碰任何系统状态。
+        if uses_observation(p) {
+            check_observation(state, p)?;
+        }
         guard_private()?;
         let front = apps::frontmost().ok_or_else(|| failed(::djg_l10n::t!("现在没有最前面的应用")))?;
         if p.get("app").is_some() && target_app(p)?.pid != front.pid {
@@ -783,6 +834,10 @@ fn screenshot_area(
 
 fn take_screenshot(state: &mut State, (display_index, points, full_allowed): ShotRequest) -> Res<(ImageData, String)> {
     let (displays, display, region) = screenshot_area(state, display_index, points, full_allowed)?;
+    // 从这一刻起旧截图作废：截屏失败或中途窗口变化时，不会留下一张还能用来换算坐标的旧图。
+    state.shot = None;
+    state.shot_pid = None;
+    state.observation = None;
     let front = apps::frontmost().ok_or_else(changed_target)?;
     let window = if perms::accessibility() { ax::window(front.pid) } else { None };
     let (w, h) = capture::fit_size(region.w, region.h, display.scale);
@@ -796,6 +851,7 @@ fn take_screenshot(state: &mut State, (display_index, points, full_allowed): Sho
     state.record_window(front.pid, window);
     state.shot_pid = Some(front.pid);
     state.shot = Some(Shot { display_id: display.id, display_bounds: display.bounds, region, out_w: w, out_h: h });
+    state.observation = Some(next_observation());
 
     let index = displays.iter().position(|d| d.id == display.id).map_or(1, |i| i + 1);
     let mut desc = ::djg_l10n::t!("截图：显示器 {index}{}，{w}×{h} 像素。之后所有坐标都以这张图为准。",
@@ -1189,8 +1245,7 @@ fn open_app(state: &mut State, p: &Value) -> Res<String> {
         .ok_or_else(|| bad(::djg_l10n::t!("open_app 需要 `app`（应用名或 Bundle ID）")))?;
     let app = apps::open(name).map_err(failed)?;
     state.record_window(app.pid, if perms::accessibility() { ax::window(app.pid) } else { None });
-    state.elements.clear();
-    state.shot = None;
+    state.invalidate_observation();
     Ok(::djg_l10n::t!("已打开并切到 {}", app.label()))
 }
 
@@ -1212,6 +1267,7 @@ fn menu(state: &mut State, p: &Value, cancelled: &dyn Fn() -> bool) -> Res<Strin
     let done = ax::press_menu(&app, &path, || guard_window(state, false, cancelled).map(|_| ()).map_err(|e| e.message))
         .map_err(failed)?;
     state.elements.clear();
+    state.observation = None;
     Ok(::djg_l10n::t!("在 {} 里执行了菜单「{done}」", app.name; done: done))
 }
 
@@ -1495,6 +1551,102 @@ mod tests {
         assert!(state.shot.is_some());
         state.bind("b");
         assert!(state.front_pid.is_none() && state.shot.is_none());
+    }
+
+    // ---- 来源观测 ------------------------------------------------------------------------------
+
+    #[test]
+    fn 观测id_进程内唯一且带进程号() {
+        let a = next_observation();
+        let b = next_observation();
+        assert_ne!(a, b);
+        assert!(a.starts_with(&format!("{}:", std::process::id())), "{a}");
+    }
+
+    #[test]
+    fn 坐标与元素动作需要来源观测_按键与纯文本不需要() {
+        assert!(uses_observation(&json!({"action":"left_click","coordinate":[1,2]})));
+        assert!(uses_observation(&json!({"action":"left_click_drag","start_coordinate":[1,2]})));
+        assert!(uses_observation(&json!({"action":"left_click","element":3})));
+        assert!(uses_observation(&json!({"action":"left_click_drag","to_element":3})));
+        assert!(uses_observation(&json!({"action":"type","text":"x","element":3})));
+        assert!(uses_observation(&json!({"action":"set_value","element":3,"text":"x"})));
+        assert!(!uses_observation(&json!({"action":"type","text":"x"})));
+        assert!(!uses_observation(&json!({"action":"key","text":"cmd+s"})));
+        assert!(!uses_observation(&json!({"action":"screenshot"})));
+    }
+
+    #[test]
+    fn 观测核对_匹配放行_过期缺失与不带都拒绝() {
+        let current = State { observation: Some("9:9".into()), ..Default::default() };
+        assert!(check_observation(&current, &json!({"coordinate":[1,2],"_observation":"9:9"})).is_ok());
+        // 模型试图自己编一个观测：不是当前有效的那个。
+        let stale = err_of(check_observation(&current, &json!({"coordinate":[1,2],"_observation":"9:8"})));
+        assert_eq!(stale.code, code::BLOCKED);
+        assert!(stale.message.contains("来源观测已失效"), "{}", stale.message);
+        // 没带观测：参数错误，提示重新观察。
+        let missing = err_of(check_observation(&current, &json!({"coordinate":[1,2]})));
+        assert_eq!(missing.code, code::BAD_REQUEST);
+        assert!(missing.message.contains("缺少来源观测"), "{}", missing.message);
+        // 还没有任何观测（新会话、换窗、辅助进程刚重启）：安全拒绝。
+        let none = State::default();
+        let e = err_of(check_observation(&none, &json!({"element":3,"_observation":"9:9"})));
+        assert_eq!(e.code, code::BLOCKED);
+        assert!(e.message.contains("没有可用的来源观测"), "{}", e.message);
+    }
+
+    /// 拒绝必须发生在任何系统查询与原生输入之前：用无效的 pid 让通过观测门的动作在下一道检查停下，
+    /// 而被观测门拒绝的动作连「前台应用」这一步都没走到（错误是观测错误，不是前台不符）。
+    #[test]
+    fn 观测不匹配时在触碰系统前拒绝_不会发出输入() {
+        let stale = |p: &Value| {
+            act(
+                &mut State { observation: Some("9:9".into()), front_pid: Some(i32::MIN), ..Default::default() },
+                p["action"].as_str().unwrap(),
+                p,
+                &|| false,
+            )
+        };
+        for p in [
+            json!({"action":"left_click","coordinate":[1,2],"_observation":"0:1"}),
+            json!({"action":"double_click","coordinate":[1,2],"_observation":"0:1"}),
+            json!({"action":"scroll","coordinate":[1,2],"_observation":"0:1"}),
+            json!({"action":"left_click_drag","start_coordinate":[1,2],"coordinate":[3,4],"_observation":"0:1"}),
+            json!({"action":"type","text":"x","element":3,"_observation":"0:1"}),
+            json!({"action":"set_value","element":3,"text":"x","_observation":"0:1"}),
+            json!({"action":"left_click","coordinate":[1,2]}),
+        ] {
+            let e = err_of(stale(&p));
+            assert!(e.message.contains("来源观测"), "{}: {} {}", p["action"], e.code, e.message);
+        }
+        // 观测匹配时 `check_observation` 放行（见上一个用例）；之后才轮到前台应用、窗口与焦点检查，
+        // 那些需要真实系统查询，单元测试不在此触发。
+    }
+
+    #[test]
+    fn 换会话或窗口变化后观测失效() {
+        let mut state = State::default();
+        state.bind("a");
+        state.observation = Some("1:1".into());
+        state.bind("a");
+        assert_eq!(state.observation.as_deref(), Some("1:1"), "同会话不换观测");
+        state.bind("b");
+        assert!(state.observation.is_none(), "切换会话后观测失效");
+
+        // 换了前台应用：窗口变了 → 作废。
+        let mut state = State {
+            front_pid: Some(7),
+            observation: Some("1:2".into()),
+            shot: Some(real_shot().0),
+            ..Default::default()
+        };
+        assert!(state.window_changed(8, None));
+        state.invalidate_observation();
+        assert!(state.observation.is_none() && state.shot.is_none(), "换应用后截图与观测一起作废");
+
+        // 没有窗口身份（无辅助功能权限或应用无窗口）时无法确认是同一扇窗口：同一应用也按已变化处理，保守作废。
+        let state = State { front_pid: Some(7), ..Default::default() };
+        assert!(state.window_changed(7, None));
     }
 
     #[test]

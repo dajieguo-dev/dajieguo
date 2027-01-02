@@ -11,7 +11,10 @@ mod stdio_io;
 
 pub use stdio_io::run_stdio;
 
-use djg_protocol::{ClientErrorCode, ClientRequest, ClientResponse, ClientRunTarget, SessionSummary, WireRevision};
+use djg_protocol::{
+    ClientApprovalDecision, ClientErrorCode, ClientRequest, ClientResponse, ClientRunTarget, SessionSummary,
+    StdioQueueLimits, WireRevision,
+};
 use serde_json::{Value, json};
 
 pub const MAX_LINE_BYTES: usize = 1024 * 1024;
@@ -32,12 +35,19 @@ pub struct ServeArgs {
     // 服务端保留的运行终态记录条数上限（超出后最旧终态淘汰为 result_expired）。
     #[arg(long, default_value_t = 4096)]
     pub result_capacity: usize,
+    // 事件发送车道排队字节上限（默认 4 MiB），不影响控制响应车道。
+    #[arg(long, default_value_t = djg_protocol::client::DEFAULT_EVENT_QUEUE_MAX_BYTES)]
+    pub event_queue_max_bytes: usize,
+    // 事件发送车道排队条数上限（默认 1024）。
+    #[arg(long, default_value_t = djg_protocol::client::DEFAULT_EVENT_QUEUE_MAX_ITEMS)]
+    pub event_queue_max_items: usize,
 }
 
 /// 单进程内的 stdio 服务状态机（纯逻辑，便于无子进程单元测试）。
 pub struct ServerState {
     initialized: bool,
     shutdown: bool,
+    queue_limits: StdioQueueLimits,
 }
 
 impl Default for ServerState {
@@ -48,7 +58,11 @@ impl Default for ServerState {
 
 impl ServerState {
     pub fn new() -> Self {
-        Self { initialized: false, shutdown: false }
+        Self { initialized: false, shutdown: false, queue_limits: StdioQueueLimits::default() }
+    }
+
+    pub fn set_queue_limits(&mut self, limits: StdioQueueLimits) {
+        self.queue_limits = limits;
     }
 
     #[cfg(test)]
@@ -192,7 +206,7 @@ impl ServerState {
             return rpc_error(id, -32001, ClientErrorCode::UnsupportedVersion, "unsupported protocol version");
         }
         self.initialized = true;
-        initialized_response(id, has_backend)
+        initialized_response_with_limits(id, has_backend, self.queue_limits)
     }
 }
 
@@ -255,8 +269,16 @@ fn dispatch_client_request(
         ClientRequest::RunCancel { target } => b.run_cancel(&target).map(|result| {
             json!(ClientResponse::Control { result: json!(result).as_str().unwrap_or("unknown").into() })
         }),
-        ClientRequest::EventSubscribe { session_id, after_seq, replay_until_seq, run_id, subscription_id } => {
-            b.event_subscribe(&session_id, run_id.as_deref(), after_seq, replay_until_seq, subscription_id).map(|ack| {
+        ClientRequest::EventSubscribe {
+            session_id,
+            after_seq,
+            replay_until_seq,
+            replay_limit,
+            run_id,
+            subscription_id,
+        } => b
+            .event_subscribe(&session_id, run_id.as_deref(), after_seq, replay_until_seq, replay_limit, subscription_id)
+            .map(|ack| {
                 extra.extend(ack.replay);
                 json!(ClientResponse::Subscribed {
                     session_id: ack.session_id,
@@ -264,10 +286,19 @@ fn dispatch_client_request(
                     subscription_id: Some(ack.subscription_id),
                     replay: ack.window,
                 })
-            })
-        }
+            }),
         ClientRequest::EventUnsubscribe { subscription_id, session_id } => {
             b.event_unsubscribe(subscription_id.as_deref(), session_id.as_deref()).map(|()| json!(ClientResponse::Ok))
+        }
+        ClientRequest::ApprovalResolve { interaction_id, call_id, root_session_id, policy_revision, decision } => {
+            b.approval_resolve(&interaction_id, &call_id, &root_session_id, policy_revision, decision).map(|result| {
+                json!(ClientResponse::Control { result: json!(result).as_str().unwrap_or("unknown").into() })
+            })
+        }
+        ClientRequest::QuestionResolve { interaction_id, call_id, root_session_id, answers } => {
+            b.question_resolve(&interaction_id, &call_id, &root_session_id, answers).map(|result| {
+                json!(ClientResponse::Control { result: json!(result).as_str().unwrap_or("unknown").into() })
+            })
         }
         _ => Err(ServeError {
             rpc_code: -32601,
@@ -277,12 +308,20 @@ fn dispatch_client_request(
     }
 }
 
-pub(crate) fn initialized_response(id: Value, has_backend: bool) -> String {
+pub(crate) fn initialized_response_with_limits(id: Value, has_backend: bool, limits: StdioQueueLimits) -> String {
     let mut capabilities = vec!["initialize".into(), "ping".into(), "shutdown".into()];
     if has_backend {
         capabilities.extend(METHODS.iter().map(|s| s.to_string()));
     }
-    rpc_ok(id, json!(ClientResponse::Initialized { protocol_version: djg_protocol::CLIENT_VERSION, capabilities }))
+    rpc_ok(
+        id,
+        json!({
+            "type": "initialized",
+            "protocol_version": djg_protocol::CLIENT_VERSION,
+            "capabilities": capabilities,
+            "queue_limits": limits,
+        }),
+    )
 }
 
 const METHODS: &[&str] = &[
@@ -295,8 +334,11 @@ const METHODS: &[&str] = &[
     "run/cancel",
     "event/subscribe",
     "event/unsubscribe",
+    "approval/resolve",
+    "question/resolve",
 ];
 
+#[derive(Debug)]
 pub struct ServeError {
     pub rpc_code: i32,
     pub code: ClientErrorCode,
@@ -342,9 +384,29 @@ pub trait ServeBackend {
         run_id: Option<&str>,
         after_seq: Option<WireRevision>,
         replay_until_seq: Option<WireRevision>,
+        replay_limit: Option<usize>,
         subscription_id: Option<String>,
     ) -> BackendResult<SubscribeAck>;
     fn event_unsubscribe(&mut self, subscription_id: Option<&str>, session_id: Option<&str>) -> BackendResult<()>;
+    fn approval_resolve(
+        &mut self,
+        _interaction_id: &str,
+        _call_id: &str,
+        _root_session_id: &str,
+        _policy_revision: WireRevision,
+        _decision: ClientApprovalDecision,
+    ) -> BackendResult<djg_core::ControlResult> {
+        Err(ServeError { rpc_code: -32601, code: ClientErrorCode::NotSupported, message: "method not found".into() })
+    }
+    fn question_resolve(
+        &mut self,
+        _interaction_id: &str,
+        _call_id: &str,
+        _root_session_id: &str,
+        _answers: Option<Vec<Vec<String>>>,
+    ) -> BackendResult<djg_core::ControlResult> {
+        Err(ServeError { rpc_code: -32601, code: ClientErrorCode::NotSupported, message: "method not found".into() })
+    }
 }
 
 pub(crate) fn rpc_ok(id: Value, result: Value) -> String {
@@ -466,6 +528,7 @@ mod tests {
             _run_id: Option<&str>,
             _after_seq: Option<WireRevision>,
             _replay_until_seq: Option<WireRevision>,
+            _replay_limit: Option<usize>,
             subscription_id: Option<String>,
         ) -> BackendResult<SubscribeAck> {
             Ok(SubscribeAck {

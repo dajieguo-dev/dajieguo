@@ -218,7 +218,43 @@ fn applicable(
             Scope::Run(run.to_string()),
         ));
     }
+    // 宿主为本次运行注册的金额上限：同样放进 `BEGIN IMMEDIATE` 事务内的统一预算检查，
+    // 子任务请求的 `record.run_id` 归到根 `run_id`，因此并发子任务共享同一额度、超支原子拦截。
+    if let Some(micros) = djg_core::task_spec::run_cost_limit_micros(record.root_session_id.as_deref()) {
+        let scope = match record.run_id {
+            Some(run) => Scope::Run(run.to_string()),
+            None => match &record.root_session_id {
+                Some(root) => Scope::Session(root.clone()),
+                None => return checks,
+            },
+        };
+        let id = match &scope {
+            Scope::Run(run) => format!("task-run-cost:{run}"),
+            _ => format!("task-run-cost:session:{}", record.root_session_id.as_deref().unwrap_or_default()),
+        };
+        checks.push(Check {
+            id,
+            name: ::djg_l10n::t!("单次运行金额上限").into(),
+            scope,
+            window: None,
+            currency: task_cost_limit_currency(settings),
+            limit: i128::from(micros) * 1_000_000,
+            stop: true,
+        });
+    }
     checks
+}
+
+/// 单次金额上限的币种：依次取运行上限、会话上限、首条周期预算或首条单价的币种，缺省 CNY。
+fn task_cost_limit_currency(settings: &BillingSettings) -> String {
+    settings
+        .run_limit
+        .as_ref()
+        .map(|l| l.currency.clone())
+        .or_else(|| settings.session_limit.as_ref().map(|l| l.currency.clone()))
+        .or_else(|| settings.budgets.first().map(|b| b.currency.clone()))
+        .or_else(|| settings.prices.first().map(|p| p.currency.clone()))
+        .unwrap_or_else(|| "CNY".into())
 }
 
 fn budget_check(budget: &Budget, scope: Scope, at: i64) -> Check {
@@ -452,7 +488,7 @@ impl RequestLedger for BillingLedger {
 
         if let Err(e) = self.workbench.status() {
             // 受金额限制的请求不能在账本坏掉时继续；没有限制的照常发出，只提醒一次。
-            let limited = self.limited_by_money(settings, enforce);
+            let limited = self.limited_by_money(settings, enforce, record);
             let message = ::djg_l10n::t!("本地账本不可用：{e}"; e: e);
             if limited {
                 return Err(LedgerError::Unavailable(message));
@@ -616,7 +652,7 @@ impl RequestLedger for BillingLedger {
             quote.at_most = r.reserve(plan.estimated_input, plan.output_limit).map(|units| money(units, &r.currency));
         }
 
-        let limited = self.limited_by_money(settings, enforce);
+        let limited = self.limited_by_money(settings, enforce, record);
         if let Err(e) = self.workbench.status() {
             quote.refused = limited.then(|| ::djg_l10n::t!("本地账本不可用：{e}"; e: e));
             return quote;
@@ -676,11 +712,12 @@ impl RequestLedger for BillingLedger {
 
 impl BillingLedger {
     /// `begin` 里「账本坏了」的那一段：受金额限制（有「停止」模式的预算或上限）的请求不能继续，其余照常。
-    fn limited_by_money(&self, settings: &BillingSettings, enforce: bool) -> bool {
+    fn limited_by_money(&self, settings: &BillingSettings, enforce: bool, record: &ModelRequestRecord) -> bool {
         enforce
             && (settings.all_budgets().iter().any(|b| b.mode == BudgetMode::Stop)
                 || settings.run_limit.as_ref().is_some_and(|l| l.mode == BudgetMode::Stop)
-                || settings.session_limit.as_ref().is_some_and(|l| l.mode == BudgetMode::Stop))
+                || settings.session_limit.as_ref().is_some_and(|l| l.mode == BudgetMode::Stop)
+                || djg_core::task_spec::run_cost_limit_micros(record.root_session_id.as_deref()).is_some())
     }
 }
 

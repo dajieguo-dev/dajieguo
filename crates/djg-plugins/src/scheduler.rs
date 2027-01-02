@@ -692,6 +692,9 @@ impl Inner {
                 run.status = RunStatus::Interrupted;
                 run.finished_at = Some(now);
                 run.message = ::djg_l10n::t!("软件退出时，这次运行还没做完").into();
+                if run.agent_run_id.is_none() {
+                    run.agent_run_id = run.id.as_deref().and_then(|id| uuid::Uuid::parse_str(id).ok());
+                }
             }
             // 老版本存下的任务没有记过接收方：按现在的认下来，升级不会让所有任务都停下；以后再变就要重新确认
             if task.reviewed_recipient.is_none() {
@@ -841,8 +844,11 @@ impl Inner {
             if let Some(previous) = task.last_run.take() {
                 push_recent(&mut task.recent_runs, previous);
             }
+            let record_id = djg_core::new_id();
             task.last_run = Some(RunRecord {
-                id: Some(djg_core::new_id()),
+                // 首轮 agent::begin 直接采用 schedule_run_id（即这里的 id 解析值），随占下记录同笔落盘，不额外增加写盘次数
+                agent_run_id: uuid::Uuid::parse_str(&record_id).ok(),
+                id: Some(record_id),
                 scheduled_for,
                 retry_of: retry.and_then(|previous| previous.id.clone()),
                 at: now,
@@ -1251,6 +1257,30 @@ impl Inner {
             _ => unreachable!("a claimed task always carries its session"),
         };
         let sid = session.id.clone();
+        let previous_latest = session.meta().latest_run.as_ref().map(|run| run.id);
+        let run_id_hint = session
+            .meta()
+            .schedule_run_id
+            .or_else(|| task.last_run.as_ref().and_then(|run| run.id.as_ref()?.parse().ok()));
+        // 在发消息前注册范围与金额上限；守卫随后移入收尾任务，在树空闲且验证完成后才释放。
+        let scope_guard = task
+            .task_spec
+            .as_ref()
+            .and_then(|spec| spec.scope.clone())
+            .map(|scope| djg_core::task_spec::register_task_scope(&session.meta().root_id(), scope));
+        let cost_guard =
+            match task.task_spec.as_ref().and_then(|spec| spec.budget.as_ref()).and_then(|budget| budget.budget_micros)
+            {
+                Some(micros) => match djg_core::task_spec::register_run_cost_limit(&session.meta().root_id(), micros) {
+                    Ok(guard) => Some(guard),
+                    Err(e) => {
+                        let _ = self.harness.delete_session(&sid);
+                        self.record(&task.id, "", RunStatus::Failed, e.0.clone());
+                        return Err(NotStarted { reason: e.0, recorded: true });
+                    }
+                },
+                None => None,
+            };
         let harness = &self.harness;
         if let Err(e) = harness.send_message(&sid, vec![Part::text(task.prompt.clone())], SendMode::Queue) {
             let _ = harness.delete_session(&sid);
@@ -1270,13 +1300,56 @@ impl Inner {
 
         let inner = self.clone();
         let task_id = task.id.clone();
+        let task_spec = task.task_spec.clone();
+        let prompt_text = task.prompt.clone();
         harness.spawn(async move {
             inner.harness.wait_tree_idle(&session.id).await;
+            let meta_after = session.meta();
+            let run_id = meta_after
+                .latest_run
+                .as_ref()
+                .map(|run| run.id)
+                .filter(|id| Some(*id) != previous_latest)
+                .or(run_id_hint);
             let (status, message) = if let Some(error) = session.save_error() {
                 (RunStatus::Failed, ::djg_l10n::t!("会话记录未保存，请核对运行结果：{error}"; error: error))
             } else {
                 session.run_outcome()
             };
+            // 仅配置了 task_spec 的任务写执行证据与验证报告；旧任务行为不变，不伪造验证结论。
+            if let Some(spec) = &task_spec
+                && let Some(run_id) = run_id
+            {
+                let verification = match &spec.verification {
+                    Some(vspec) => Some(
+                        djg_core::task_spec::evaluate_verification(
+                            vspec,
+                            &meta_after.workspace,
+                            None,
+                            djg_core::task_spec::recommended_verify_timeout(vspec),
+                        )
+                        .await,
+                    ),
+                    None => None,
+                };
+                let mut facts = djg_core::task_spec::run_event_facts(&inner.harness, &session, run_id);
+                facts.status = Some(status);
+                facts.message = message.clone();
+                if facts.failure.is_none() {
+                    facts.failure =
+                        meta_after.latest_run.as_ref().filter(|run| run.id == run_id).and_then(|run| run.failure);
+                }
+                let mut input =
+                    djg_core::task_spec::TaskEvidenceInput::from_facts(&session, &prompt_text, run_id, &facts);
+                input.status = status;
+                input.message = message.clone();
+                input.verification = verification;
+                if let Err(e) = djg_core::task_spec::save_task_run_evidence(&inner.harness, &input) {
+                    log::warn!("定时任务执行证据落盘失败（任务 {task_id}，运行 {run_id}）：{e}");
+                }
+            }
+            drop(scope_guard);
+            drop(cost_guard);
             inner.record(&task_id, &session.id, status, message);
         });
         Ok(sid)
@@ -1296,6 +1369,9 @@ impl Inner {
         };
         if !workspace.is_dir() {
             return Err(::djg_l10n::t!("工作文件夹不存在：{}", workspace.display()));
+        }
+        if let Some(spec) = &task.task_spec {
+            spec.validate(&workspace).map_err(|e| e.0)?;
         }
         let title = format!("{} · {}", task.name, Local::now().format("%m-%d %H:%M"));
         let session = self.harness.new_scheduled_session(workspace, task, title).map_err(|e| e.to_string())?;
@@ -1336,6 +1412,12 @@ impl Inner {
                 run.status = status;
                 run.finished_at = Some(now_ms());
                 run.message = message.clone();
+                if run.agent_run_id.is_none() {
+                    run.agent_run_id = session
+                        .as_ref()
+                        .and_then(|s| s.meta().schedule_run_id)
+                        .or_else(|| run.id.as_deref().and_then(|id| uuid::Uuid::parse_str(id).ok()));
+                }
                 if let Some(digest) = digest.as_ref() {
                     run.platform_blocked = digest.platform_blocked > 0;
                     run.commands = Some(CommandCount {

@@ -544,7 +544,7 @@ impl Model {
     pub fn stays_in_background(&self) -> bool {
         cfg!(target_os = "macos")
             && self.core.config.get().schedule.keep_running
-            && (self.core.schedules.has_active() || self.has_activity())
+            && (self.core.schedules.has_active() || self.has_activity() || self.core.gateway.is_running())
     }
 
     /// 进程级定时检查，窗口关掉而应用还在运行时也会继续。仅正式桌面入口启动。
@@ -3056,6 +3056,8 @@ impl Model {
         if self.core.permissions.has_mcp() {
             self.core.mcp.reconcile();
         }
+        // 本地模型 API 网关开关/端口/局域网设置可能刚改过：按最新配置启停或重启
+        self.core.gateway.reconcile();
         self.providers = self.core.harness.providers();
         self.window_limits.borrow_mut().clear();
         self.route_cache.borrow_mut().take();
@@ -3128,6 +3130,8 @@ impl Model {
         self.core.computer.shutdown_blocking();
         // MCP 的本机程序也是：先请它们自己退出，不行再强杀
         self.core.mcp.shutdown_blocking();
+        // 停止本地模型 API 网关监听
+        self.core.gateway.shutdown_blocking();
     }
 
     /// 窗口标题：当前对话的名字。
@@ -3473,6 +3477,7 @@ mod tests {
             memory_project: None,
             memory_mode: None,
             token_budget: None,
+            run_budget: None,
             reserved_tokens: 0,
             storage_needs_repair: false,
             pending_inputs: Vec::new(),

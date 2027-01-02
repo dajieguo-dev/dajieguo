@@ -7,11 +7,13 @@ mod sections;
 mod shards;
 mod store;
 
+pub use crate::gateway::{GatewayKeyEntry, GatewaySettings};
 pub use crate::storage::CleanupSettings;
 pub use presets::{
     DEEPSEEK_ID, PROTOCOL_ANTHROPIC, PROTOCOL_GEMINI, PROTOCOL_OPENAI_CHAT, PROTOCOL_OPENAI_RESPONSES, ProviderPreset,
     api_key_console_url, guess_limits, guess_model_info, guess_reasoning, guess_vision, is_sensitive_header,
-    output_limit, preset_entry, presets, protocol_label, protocol_short, protocols, secret_header_credential_key,
+    normalize_website_url, output_limit, preset_entry, preset_website_url, presets, protocol_label, protocol_short,
+    protocols, secret_header_credential_key,
 };
 pub use sections::{
     AgentSettings, AppMode, AuditSettings, ComputerSettings, Defaults, MemorySettings, NetworkSettings,
@@ -51,6 +53,8 @@ pub struct Config {
     pub worktree: WorktreeSettings,
     /// MCP 外部服务：总开关默认关。
     pub mcp: crate::mcp::McpSettings,
+    /// 本地模型 API 网关：默认关，开启后供其他软件调用本软件配置的模型。
+    pub gateway: crate::gateway::GatewaySettings,
     /// 技能管理与多目录软链接同步设置。
     pub skills: SkillsSettings,
     pub storage: CleanupSettings,

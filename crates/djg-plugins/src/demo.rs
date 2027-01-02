@@ -236,6 +236,7 @@ pub fn boot(rt: tokio::runtime::Handle) -> io::Result<(App, Demo)> {
     let permissions = Arc::new(PermissionHook::new(config.clone()));
     // 演示里不接 MCP：只是让 `App` 的形状和正式的一致，从不对账，也就不会启动任何服务
     let mcp = crate::mcp::McpHost::new(config.clone(), workbench.clone(), paths.clone(), rt.clone());
+    let rt_for_gw = rt.clone();
     let rt_for_sync = rt.clone();
     let mut builder = Harness::builder(rt)
         .policy(permissions.clone())
@@ -253,6 +254,7 @@ pub fn boot(rt: tokio::runtime::Handle) -> io::Result<(App, Demo)> {
     builder.hook(permissions.clone());
     let harness = builder.build();
 
+    let gateway = crate::gateway::GatewayHost::new(harness.clone(), config.clone(), billing.clone(), &paths, rt_for_gw);
     let schedules = Scheduler::new(harness.clone(), config.clone(), workbench.clone());
     let computer = Arc::new(ComputerHost::new(paths.computer_dir(), env!("CARGO_PKG_VERSION")));
     let browser = Arc::new(crate::browser::BrowserHost::new(paths.browser_dir()));
@@ -283,6 +285,7 @@ pub fn boot(rt: tokio::runtime::Handle) -> io::Result<(App, Demo)> {
             workbench,
             permissions,
             mcp,
+            gateway,
             netlog,
             auditlog,
             prices,

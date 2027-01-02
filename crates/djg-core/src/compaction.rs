@@ -377,13 +377,19 @@ impl Candidate {
         {
             return Err(::djg_l10n::t!("上下文已变更，请重新压缩。").into());
         }
+        // 有界交接：未关闭的写前意图只存在于意图目录，压缩后模型上下文里不再有它们的痕迹。
+        // 把「有写入尚未确认」这一事实附在摘要末尾（最多 8 笔），避免下一轮按旧计划重复执行。
+        let summary = match crate::recovery::pending_intents_summary(&session.artifact_dir(), &session.id) {
+            Some(pending) => format!("{}\n\n{}", self.summary, pending),
+            None => self.summary.clone(),
+        };
         let (tokens_before, tokens_after, fixed) = check_candidate_size(
             agent,
             &self.model,
             &rules,
             self.first_kept_seq,
             self.protected_user_seq,
-            &self.summary,
+            &summary,
             self.native.as_ref(),
         )?;
         let (budget, _) = harness.session_context_budget(session, &self.model);
@@ -405,7 +411,7 @@ impl Candidate {
         session
             .append_if_current(
                 EventKind::Compaction {
-                    summary: self.summary,
+                    summary,
                     native: self.native,
                     first_kept_seq: self.first_kept_seq,
                     protected_user_seq: self.protected_user_seq,

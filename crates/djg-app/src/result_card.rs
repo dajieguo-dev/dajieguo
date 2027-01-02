@@ -4,7 +4,9 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use djg_core::evidence::{RunEvidence, VerificationGrade, list_run_evidence};
+use djg_core::evidence::{
+    RunEvidence, VerificationGrade, bound_evidence_index, list_run_evidence, run_record_agent_run_id,
+};
 use djg_core::schedule::{RunRecord, RunStatus, Task};
 use djg_core::{FailureKind, Harness, ModelRef, Part, PermissionMode, SandboxMode, SendMode, SessionMeta};
 use djg_plugins::billing::Filter;
@@ -35,6 +37,31 @@ pub fn merged_files(ev: &RunEvidence) -> Vec<String> {
         }
     }
     out
+}
+
+/// 「工具与写入」统计（工具/写入合并子任务口径与旧逻辑一致）。
+pub fn tool_write_summary(ev: &RunEvidence) -> String {
+    ::djg_l10n::t!(
+        "工具 {t} 次 · 写入 {w} 次";
+        t: ev.totals_with_subtasks.tool_calls.max(ev.tool_calls),
+        w: ev.totals_with_subtasks.write_calls.max(ev.write_calls)
+    )
+}
+
+/// 回复与真实模型请求统计：`request_count` 落盘字段是根会话助手回复步数，不能标成「请求」；
+/// 模型请求派发数只取 `Harness::run_request_counts` 账本值，账本未知时明确显示未知而不拿回复数冒充。
+pub fn reply_request_summary(ev: &RunEvidence, counts: Option<djg_core::billing::RunRequestCounts>) -> String {
+    let replies = ev.request_count;
+    match counts {
+        Some(c) => ::djg_l10n::t!(
+            "回复 {r} 次 · 模型请求 {q} 次（重试 {rt} · 失败 {f}）";
+            r: replies,
+            q: c.dispatched,
+            rt: c.retried,
+            f: c.failed
+        ),
+        None => ::djg_l10n::t!("回复 {r} 次 · 模型请求次数未知"; r: replies),
+    }
 }
 
 // ---- 重试纯逻辑 -------------------------------------------------------------------------------
@@ -273,16 +300,16 @@ fn prepare_retry(
         task.as_ref().and_then(|t| t.last_run.as_ref()).map(|r| r.session_id.clone()).unwrap_or_default()
     };
 
-    let mut ev = match (sid.as_str(), run_id) {
+    let ev: Option<RunEvidence> = match (sid.as_str(), run_id) {
         (s, Some(rid)) if !s.is_empty() => harness.run_evidence(s, rid).ok().flatten(),
-        _ => None,
+        _ => {
+            let candidate_record: Option<&RunRecord> = task.as_ref().and_then(|t| {
+                let records: Vec<&RunRecord> = t.recent_runs.iter().chain(&t.last_run).collect();
+                if at_ms > 0 { records.into_iter().min_by_key(|r| (r.at - at_ms).abs()) } else { t.last_run.as_ref() }
+            });
+            candidate_record.and_then(|r| harness.task_run_evidence(r).ok().flatten())
+        }
     };
-    if ev.is_none() && !sid.is_empty() {
-        let list = list_run_evidence(&harness.artifact_dir(&sid), Some(&sid)).unwrap_or_default();
-        ev = list
-            .into_iter()
-            .min_by_key(|e| if at_ms > 0 { (e.finished_at_ms.max(e.started_at_ms) - at_ms).abs() } else { i64::MIN });
-    }
 
     let prompt = task.as_ref().map(|t| t.prompt.clone()).filter(|p| !p.trim().is_empty()).unwrap_or_else(|| {
         let found = session_prompt_text(harness, &sid, ev.as_ref().map(|e| e.run_id).or(run_id));
@@ -388,55 +415,44 @@ pub fn load_result_card(core: &djg_plugins::App, seed: &ResultCardSeed) -> Resul
     if let Some(task) = &task {
         let candidates: Vec<&RunRecord> = task.recent_runs.iter().chain(&task.last_run).collect();
         if let Some(rid) = seed.run_id {
-            run_record = candidates.iter().find(|r| r.id.as_deref() == Some(&rid.to_string())).copied().cloned();
-        }
-        if run_record.is_none() && seed.at_ms > 0 {
-            run_record = candidates.iter().min_by_key(|r| (r.at - seed.at_ms).abs()).copied().cloned();
-        }
-        if sid.is_empty() {
-            if let Some(r) = &run_record {
-                sid = r.session_id.clone();
-            } else if let Some(r) = task.last_run.as_ref() {
-                sid = r.session_id.clone();
+            // 指定了 Agent 运行号：只认显式绑定的运行记录，不按时间或 last_run 借用别轮记录
+            run_record = candidates.iter().find(|r| run_record_agent_run_id(r) == Some(rid)).copied().cloned();
+        } else {
+            if seed.at_ms > 0 {
+                run_record = candidates.iter().min_by_key(|r| (r.at - seed.at_ms).abs()).copied().cloned();
             }
-        }
-        if run_record.is_none() {
-            run_record = task.last_run.clone().filter(|r| r.session_id == sid);
-        }
-    }
-
-    let mut ev: Option<RunEvidence> = match (sid.as_str(), seed.run_id) {
-        (s, Some(rid)) if !s.is_empty() => harness.run_evidence(s, rid).ok().flatten(),
-        _ => None,
-    };
-    if ev.is_none() && !sid.is_empty() {
-        let list = list_run_evidence(&harness.artifact_dir(&sid), Some(&sid)).unwrap_or_default();
-        ev = list.into_iter().min_by_key(|e| {
-            if let Some(rid) = seed.run_id
-                && rid == e.run_id
+            if run_record.is_none() {
+                run_record = task.last_run.clone().filter(|r| r.session_id == sid || sid.is_empty());
+            }
+            if sid.is_empty()
+                && let Some(r) = &run_record
             {
-                return 0;
+                sid = r.session_id.clone();
             }
-            let reference = run_record
-                .as_ref()
-                .and_then(|r| r.finished_at)
-                .or_else(|| (seed.at_ms > 0).then_some(seed.at_ms))
-                .unwrap_or(0);
-            (e.finished_at_ms.max(e.started_at_ms) - reference).abs()
-        });
+        }
     }
 
+    let ev: Option<RunEvidence> = if sid.is_empty() {
+        None
+    } else if let Some(rid) = seed.run_id {
+        // 指定了 run_id 就只读该 run_id 的证据，缺失时不回退到会话里最近一份证据
+        harness.run_evidence(&sid, rid).ok().flatten()
+    } else if let Some(r) = run_record.as_ref() {
+        harness.task_run_evidence(r).ok().flatten()
+    } else if seed.at_ms > 0 {
+        let list = list_run_evidence(&harness.artifact_dir(&sid), Some(&sid)).unwrap_or_default();
+        bound_evidence_index(&list, &sid, None, seed.status, seed.at_ms, None).map(|ix| list[ix].clone())
+    } else {
+        None
+    };
+
+    // 本轮有匹配证据才取证据状态；否则保留运行记录/调用方给出的真实执行终态（Failed 不被上一轮 Done 覆盖）
     let status = ev.as_ref().map(|e| e.status).or_else(|| run_record.as_ref().map(|r| r.status)).unwrap_or(seed.status);
-    let grade = ev.as_ref().map(RunEvidence::grade).unwrap_or_else(|| {
-        run_record
-            .as_ref()
-            .map(|r| {
-                harness
-                    .task_run_verification_grade(r)
-                    .unwrap_or(djg_core::compute_verification_grade(r.status, None, None))
-            })
-            .unwrap_or_else(|| djg_core::compute_verification_grade(status, None, None))
-    });
+    let grade = ev
+        .as_ref()
+        .and_then(|e| e.verification.as_ref())
+        .map(crate::verification::pure_verification_grade)
+        .unwrap_or(VerificationGrade::Unverified);
 
     let meta: Option<SessionMeta> = if sid.is_empty() {
         None
@@ -492,7 +508,11 @@ pub fn load_result_card(core: &djg_plugins::App, seed: &ResultCardSeed) -> Resul
     ResultCardData {
         seed: ResultCardSeed {
             session_id: sid,
-            run_id: ev.as_ref().map(|e| e.run_id).or(seed.run_id),
+            run_id: ev
+                .as_ref()
+                .map(|e| e.run_id)
+                .or(seed.run_id)
+                .or_else(|| run_record.as_ref().and_then(run_record_agent_run_id)),
             title,
             ..seed.clone()
         },
@@ -760,9 +780,15 @@ impl ResultCardDialog {
             .child(note(cost_note, cx))
             .child(kv(::djg_l10n::t!("Token"), token_text))
             .when_some(ev, |col, e| {
-                col.child(kv(::djg_l10n::t!("工具与写入"), ::djg_l10n::t!("工具 {t} 次 · 写入 {w} 次 · 请求 {r} 次"; t: e.totals_with_subtasks.tool_calls.max(e.tool_calls), w: e.totals_with_subtasks.write_calls.max(e.write_calls), r: e.totals_with_subtasks.request_count.max(e.request_count))))
-                    .when(!e.termination_reason.is_empty(), |c| c.child(note(::djg_l10n::t!("终止说明：{r}"; r: e.termination_reason.as_str()), cx)))
-                    .when_some(e.failure, |c, f: FailureKind| c.child(note(::djg_l10n::t!("失败类别：{f}"; f: f.label()), cx)))
+                let counts = self.model.read(cx).core.harness.run_request_counts(e.run_id);
+                col.child(kv(::djg_l10n::t!("工具与写入"), tool_write_summary(e)))
+                    .child(kv(::djg_l10n::t!("模型请求"), reply_request_summary(e, counts)))
+                    .when(!e.termination_reason.is_empty(), |c| {
+                        c.child(note(::djg_l10n::t!("终止说明：{r}"; r: e.termination_reason.as_str()), cx))
+                    })
+                    .when_some(e.failure, |c, f: FailureKind| {
+                        c.child(note(::djg_l10n::t!("失败类别：{f}"; f: f.label()), cx))
+                    })
             });
 
         // 交付文件（合并子任务去重，点击系统打开）
@@ -885,7 +911,10 @@ fn short_id(id: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_retry_plan, merged_files, retry_side_effect_message, retry_side_effect_summary};
+    use super::{
+        ResultCardSeed, build_retry_plan, load_result_card, merged_files, reply_request_summary,
+        retry_side_effect_message, retry_side_effect_summary, tool_write_summary,
+    };
     use djg_core::evidence::{CostSummary, RunEvidence, VerificationReport};
     use djg_core::schedule::{RunStatus, Task};
     use djg_core::{ModelRef, PermissionMode, SandboxMode, SessionMeta};
@@ -903,8 +932,18 @@ mod tests {
             verification: Some(VerificationReport::failed(
                 "1 个用例失败",
                 vec![
-                    djg_core::VerificationCase { name: "t1".into(), passed: false, detail: "assert!(t".into() },
-                    djg_core::VerificationCase { name: "t2".into(), passed: true, detail: String::new() },
+                    djg_core::VerificationCase {
+                        name: "t1".into(),
+                        passed: false,
+                        detail: "assert!(t".into(),
+                        ..Default::default()
+                    },
+                    djg_core::VerificationCase {
+                        name: "t2".into(),
+                        passed: true,
+                        detail: String::new(),
+                        ..Default::default()
+                    },
                 ],
             )),
             ..Default::default()
@@ -971,6 +1010,7 @@ mod tests {
             memory_project: None,
             memory_mode: None,
             token_budget: None,
+            run_budget: None,
             reserved_tokens: 0,
             storage_needs_repair: false,
             pending_inputs: Vec::new(),
@@ -1016,8 +1056,167 @@ mod tests {
     }
 
     #[test]
+    fn 结果卡片与生命周期与任务记录跨轮查询不串证据() {
+        use djg_core::VerificationGrade;
+        use djg_core::evidence::VerificationCase;
+        use djg_core::schedule::RunRecord;
+        use serde_json::json;
+
+        let day_ms = 86_400_000i64;
+        let now = chrono::Local::now().timestamp_millis();
+        let base = now - day_ms - 60_000;
+        let r1 = uuid::Uuid::now_v7();
+        let r2 = uuid::Uuid::now_v7();
+        let sid = format!("sess-{}", djg_core::new_id());
+
+        let rec1: RunRecord = serde_json::from_value(json!({
+            "id": r1.simple().to_string(),
+            "agent_run_id": r1,
+            "session_id": sid,
+            "status": "done",
+            "at": base,
+            "finished_at": base + 5_000,
+            "message": "round 1 ok"
+        }))
+        .unwrap();
+        let rec2: RunRecord = serde_json::from_value(json!({
+            "id": r2.simple().to_string(),
+            "agent_run_id": r2,
+            "session_id": sid,
+            "status": "failed",
+            "at": base + day_ms,
+            "finished_at": base + day_ms + 5_000,
+            "message": "round 2 failed"
+        }))
+        .unwrap();
+
+        let mut task = crate::testkit::task("p0-bind", Path::new("/tmp"), None);
+        task.reviewed_policy = true;
+        task.recent_runs = vec![rec1.clone()];
+        task.last_run = Some(rec2.clone());
+        let task_id = task.id.clone();
+
+        let (_rig, core) = crate::testkit::boot(std::slice::from_ref(&task));
+        let harness = &core.harness;
+        harness
+            .save_run_evidence(&RunEvidence {
+                session_id: sid.clone(),
+                run_id: r1,
+                status: RunStatus::Done,
+                verification: Some(VerificationReport::passed("round1 verified", Vec::new())),
+                started_at_ms: base + 100,
+                finished_at_ms: base + 4_900,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let seed1 = ResultCardSeed {
+            session_id: sid.clone(),
+            run_id: Some(r1),
+            task_id: Some(task_id.clone()),
+            at_ms: base,
+            status: RunStatus::Done,
+            title: "round1".into(),
+        };
+        let seed2 = ResultCardSeed {
+            session_id: sid.clone(),
+            run_id: Some(r2),
+            task_id: Some(task_id.clone()),
+            at_ms: base + day_ms,
+            status: RunStatus::Failed,
+            title: "round2".into(),
+        };
+
+        // 第一轮有自身通过证据 → Passed / Done
+        let d1 = load_result_card(&core, &seed1);
+        assert_eq!(d1.grade, VerificationGrade::Passed);
+        assert_eq!(d1.status, RunStatus::Done);
+        assert_eq!(d1.evidence.as_ref().map(|e| e.run_id), Some(r1));
+
+        // 第二轮相隔一天、Failed 无自身证据 → 保留 Failed 执行终态，验证结论 Unverified，绝不 Passed
+        let d2 = load_result_card(&core, &seed2);
+        assert_eq!(d2.status, RunStatus::Failed);
+        assert_eq!(d2.grade, VerificationGrade::Unverified);
+        assert!(d2.evidence.is_none());
+
+        // 即使调用方没传 seed.run_id，也不能按时间最近回退到第一轮的证据
+        let seed2_no_rid = ResultCardSeed { run_id: None, ..seed2.clone() };
+        let d2b = load_result_card(&core, &seed2_no_rid);
+        assert_eq!(d2b.status, RunStatus::Failed);
+        assert_ne!(d2b.grade, VerificationGrade::Passed);
+
+        // 任务记录直接查分级（SDK 同名 API 也走这里）
+        assert_eq!(harness.task_run_verification_grade(&rec2).unwrap(), VerificationGrade::Unverified);
+        assert_eq!(harness.task_run_verification_grade(&rec1).unwrap(), VerificationGrade::Passed);
+
+        // 生命周期数据层
+        let life = crate::schedule_history::load_lifecycle(&core, &task_id);
+        let l1 = life.runs.iter().find(|r| r.run_id == Some(r1)).expect("round 1 row");
+        let l2 = life.runs.iter().find(|r| r.run_id == Some(r2)).expect("round 2 row");
+        assert_eq!(l1.grade, VerificationGrade::Passed);
+        assert_eq!(l2.grade, VerificationGrade::Unverified);
+        assert_eq!(l2.status, RunStatus::Failed);
+
+        // 第二轮自身补上验证失败证据 → 返回 Failed 验证结论（不借第一轮 Passed），第一轮仍 Passed
+        harness
+            .save_run_evidence(&RunEvidence {
+                session_id: sid.clone(),
+                run_id: r2,
+                status: RunStatus::Done,
+                verification: Some(VerificationReport::failed(
+                    "round2 verifier failed",
+                    vec![VerificationCase {
+                        name: "t".into(),
+                        passed: false,
+                        detail: String::new(),
+                        ..Default::default()
+                    }],
+                )),
+                started_at_ms: base + day_ms + 100,
+                finished_at_ms: base + day_ms + 4_900,
+                ..Default::default()
+            })
+            .unwrap();
+        let d2_after = load_result_card(&core, &seed2);
+        assert_eq!(d2_after.grade, VerificationGrade::Failed);
+        assert_eq!(load_result_card(&core, &seed1).grade, VerificationGrade::Passed);
+        assert_eq!(harness.task_run_verification_grade(&rec2).unwrap(), VerificationGrade::Failed);
+
+        // 无显式 run_id 的旧路径：load_result_card 在无匹配任务记录时仅窗口唯一且终态一致才采用证据
+        let core_no_task = &core;
+        let legacy_unique = ResultCardSeed {
+            session_id: sid.clone(),
+            run_id: None,
+            task_id: None,
+            at_ms: base,
+            status: RunStatus::Done,
+            title: String::new(),
+        };
+        // sid 由 meta.schedule_task_id 反查不到 task 时走 bound_evidence_index：种子 task_id 为空且缓存 meta 无 schedule_task_id
+        let card_legacy = load_result_card(core_no_task, &legacy_unique);
+        assert_eq!(card_legacy.grade, VerificationGrade::Passed);
+
+        core.harness.shutdown();
+    }
+
+    #[test]
     fn 合并交付文件去重保序() {
         let ev = sample_evidence();
         assert_eq!(merged_files(&ev), vec!["a.rs", "b.rs", "sub/c.rs"]);
+    }
+
+    #[test]
+    fn 请求统计只取账本且不把回复步数标成请求() {
+        let mut ev = sample_evidence();
+        ev.request_count = 3;
+        ev.totals_with_subtasks.request_count = 9;
+        let text = reply_request_summary(
+            &ev,
+            Some(djg_core::billing::RunRequestCounts { dispatched: 7, retried: 2, failed: 1 }),
+        );
+        assert!(text.contains("回复 3 次") && text.contains("模型请求 7 次"), "{text}");
+        let unknown = reply_request_summary(&ev, None);
+        assert!(unknown.contains("模型请求次数未知") && !unknown.contains("模型请求 9 次"), "{unknown}");
+        assert!(tool_write_summary(&ev).contains("工具 "));
     }
 }

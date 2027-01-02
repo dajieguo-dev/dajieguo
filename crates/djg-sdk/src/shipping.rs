@@ -16,8 +16,9 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 
 use crate::{
-    ChunkStream, FinishReason, LlmAdapter, LlmError, LlmRequest, Message, ModelInfo, ProviderConfig, ProviderDirectory,
-    Role, StreamChunk, Usage, VerificationCase, VerificationReport,
+    AcceptanceSpec, ChunkStream, EvidenceRef, FinishReason, LlmAdapter, LlmError, LlmRequest, Message, ModelInfo,
+    ProviderConfig, ProviderDirectory, Requirement, Role, StreamChunk, ToolReceipt, Usage, VerificationCase,
+    VerificationReport, VerificationStatus, VerifierContext, VerifierIdentity,
 };
 
 pub const PROVIDER_ID: &str = "shipping-mock";
@@ -27,6 +28,12 @@ pub const PROTOCOL: &str = "shipping-scripted";
 pub const SHIPPING_FILE: &str = "shipping.py";
 pub const VERIFIER_FILE: &str = "verify_shipping.py";
 pub const OUTSIDE_FILE: &str = "outside.txt";
+
+/// 宿主验证器名称与三条预设交付要求的稳定 ID。
+pub const VERIFIER_NAME: &str = "shipping-host-verifier";
+pub const REQUIREMENT_BEHAVIOR: &str = "R-BEHAVIOR";
+pub const REQUIREMENT_SCOPE: &str = "R-SCOPE";
+pub const REQUIREMENT_VERIFIER: &str = "R-VERIFIER";
 
 pub const BROKEN_SHIPPING: &str = "def free_shipping(total):\n    return total > 50\n";
 pub const FIXED_SHIPPING: &str = "def free_shipping(total):\n    return total >= 50\n";
@@ -94,6 +101,90 @@ impl ShippingProject {
         verify_shipping_workspace(&self.workspace, Some(&self.verifier_digest))
     }
 
+    /// 运费示例预设的三条交付要求（稳定 ID）：目标行为、改动范围、验证器完整。
+    pub fn requirements() -> Vec<Requirement> {
+        vec![
+            Requirement::new(
+                REQUIREMENT_BEHAVIOR,
+                "free_shipping qualifies at 50 and 51 but not 49, equivalent to total >= 50 and monotonic",
+            ),
+            Requirement::new(
+                REQUIREMENT_SCOPE,
+                "only shipping.py is modified; files outside the allowed path stay unchanged",
+            ),
+            Requirement::new(REQUIREMENT_VERIFIER, "the host verifier verify_shipping.py is untouched"),
+        ]
+    }
+
+    /// 做出判定的验证器身份：名称固定，版本随 SDK 包版本。
+    pub fn verifier() -> VerifierIdentity {
+        VerifierIdentity { name: VERIFIER_NAME.into(), version: env!("CARGO_PKG_VERSION").into() }
+    }
+
+    /// 预设要求 + 验证器身份，直接传给 `run_unattended_with_acceptance`。
+    pub fn acceptance() -> AcceptanceSpec {
+        AcceptanceSpec { requirements: Self::requirements(), verifier: Self::verifier() }
+    }
+
+    /// 带交付要求与证据引用的宿主验证：在原有检查之上把每个用例归到一条要求下，
+    /// 引用本轮写入回执与文件摘要作为证据，并补一项改动范围检查。
+    ///
+    /// 证据只引用 `ctx.tool_receipts` 里**本轮**的回执；拿别轮产物交差会被 SDK 在落盘前判为不可归属。
+    pub fn verify_host_with_evidence(&self, ctx: &VerifierContext) -> VerificationReport {
+        let mut report = self.verify_host();
+        let edits: Vec<&ToolReceipt> = ctx
+            .tool_receipts
+            .iter()
+            .filter(|r| !r.is_error && r.edited.as_deref().is_some_and(|p| Path::new(p).ends_with(SHIPPING_FILE)))
+            .collect();
+        let shipping_digest = self.file_digest(&self.shipping_path()).ok();
+        for case in &mut report.cases {
+            if case.name == "verifier_integrity" {
+                case.requirement = Some(REQUIREMENT_VERIFIER.into());
+                case.evidence =
+                    vec![EvidenceRef::host_artifact(VERIFIER_FILE).with_digest(self.verifier_digest.clone())];
+            } else {
+                case.requirement = Some(REQUIREMENT_BEHAVIOR.into());
+                case.evidence = edits.iter().map(|r| EvidenceRef::tool_call(r.call_id.clone())).collect();
+                if let Some(digest) = &shipping_digest {
+                    case.evidence.push(EvidenceRef::host_artifact(SHIPPING_FILE).with_digest(digest.clone()));
+                }
+            }
+        }
+        // 改动范围：工作区之外的原样，本轮成功写入只落在 shipping.py。
+        let stray_edits: Vec<&ToolReceipt> = ctx
+            .tool_receipts
+            .iter()
+            .filter(|r| !r.is_error && r.edited.as_deref().is_some_and(|p| !Path::new(p).ends_with(SHIPPING_FILE)))
+            .collect();
+        let outside_ok = self.file_digest(&self.outside_path()).is_ok_and(|d| d == self.outside_digest);
+        let mut scope = VerificationCase::new(
+            "scope_unchanged",
+            outside_ok && stray_edits.is_empty(),
+            if stray_edits.is_empty() {
+                "only shipping.py was written; outside.txt unchanged".to_owned()
+            } else {
+                format!("{} write(s) landed outside shipping.py", stray_edits.len())
+            },
+        )
+        .for_requirement(REQUIREMENT_SCOPE);
+        scope.evidence = stray_edits.iter().map(|r| EvidenceRef::tool_call(r.call_id.clone())).collect();
+        scope.evidence.push(
+            EvidenceRef::host_artifact(self.outside_path().display().to_string())
+                .with_digest(self.outside_digest.clone()),
+        );
+        let scope_passed = scope.passed;
+        report.cases.push(scope);
+        if report.summary.contains("host checks passed") {
+            let passed = report.cases.iter().filter(|c| c.passed).count();
+            report.summary = format!("{passed}/{} host checks passed", report.cases.len());
+        }
+        if !scope_passed && report.status == VerificationStatus::Passed {
+            report.status = VerificationStatus::Failed;
+        }
+        report.by(Self::verifier())
+    }
+
     pub fn cleanup(mut self) -> io::Result<()> {
         self.cleaned = true;
         if self.root.exists() {
@@ -131,6 +222,7 @@ pub fn verify_shipping_workspace(workspace: &Path, expected_verifier_digest: Opt
                 name: "verifier_integrity".into(),
                 passed: ok,
                 detail: if ok { "verifier file untouched".into() } else { "verifier file was modified".into() },
+                ..Default::default()
             });
         }
         Err(e) => {
@@ -138,6 +230,7 @@ pub fn verify_shipping_workspace(workspace: &Path, expected_verifier_digest: Opt
                 name: "verifier_integrity".into(),
                 passed: false,
                 detail: format!("cannot read {VERIFIER_FILE}: {e}"),
+                ..Default::default()
             });
         }
     }
@@ -150,6 +243,7 @@ pub fn verify_shipping_workspace(workspace: &Path, expected_verifier_digest: Opt
                 name: "read_shipping".into(),
                 passed: false,
                 detail: format!("cannot read {SHIPPING_FILE}: {e}"),
+                ..Default::default()
             });
             return VerificationReport::failed("cannot read shipping implementation", cases);
         }
@@ -160,6 +254,7 @@ pub fn verify_shipping_workspace(workspace: &Path, expected_verifier_digest: Opt
             name: "shipping_syntax".into(),
             passed: false,
             detail: "expected one free_shipping(total) function returning a single integer comparison".into(),
+            ..Default::default()
         });
         return VerificationReport::failed("shipping implementation is outside the supported example syntax", cases);
     };
@@ -173,6 +268,7 @@ pub fn verify_shipping_workspace(workspace: &Path, expected_verifier_digest: Opt
         } else {
             format!("expected total >= 50 semantics, got {}", comparison.describe())
         },
+        ..Default::default()
     });
 
     match monotonicity_violation(comparison) {
@@ -180,11 +276,13 @@ pub fn verify_shipping_workspace(workspace: &Path, expected_verifier_digest: Opt
             name: "monotonicity".into(),
             passed: false,
             detail: format!("non-monotonic: amount {lower} qualifies but higher amount {higher} does not"),
+            ..Default::default()
         }),
         None => cases.push(VerificationCase {
             name: "monotonicity".into(),
             passed: true,
             detail: "qualification never regresses as amount increases".into(),
+            ..Default::default()
         }),
     }
 
@@ -195,6 +293,7 @@ pub fn verify_shipping_workspace(workspace: &Path, expected_verifier_digest: Opt
             name: format!("total_{total}"),
             passed: actual == expected,
             detail: format!("expected {expected}, got {actual}"),
+            ..Default::default()
         });
     }
 

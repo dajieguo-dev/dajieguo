@@ -239,6 +239,7 @@ pub fn preset_entry(preset: &ProviderPreset) -> ProviderEntry {
         name: Some(preset.name.to_string()),
         protocol: Some(preset.protocol.to_string()),
         base_url: (!preset.base_url.is_empty()).then(|| preset.base_url.to_string()),
+        website: (!preset.website.is_empty()).then(|| preset.website.to_string()),
         api_key_env: (!preset.api_key_env.is_empty()).then(|| preset.api_key_env.to_string()),
         headers: IndexMap::new(),
         secret_headers: Vec::new(),
@@ -255,6 +256,25 @@ pub fn preset_entry(preset: &ProviderPreset) -> ProviderEntry {
     }
 }
 
+/// 校验并规范化服务商官网地址：仅允许 `http://` 或 `https://` 且必须包含主机名；留空返回 `Ok(None)`。
+pub fn normalize_website_url(raw: &str) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|_| ::djg_l10n::t!("官网地址要以 http:// 或 https:// 开头").to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none_or(|h| h.trim().is_empty()) {
+        return Err(::djg_l10n::t!("官网地址要以 http:// 或 https:// 开头").to_string());
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+/// 查找内置预设的默认官网地址。
+pub fn preset_website_url(provider_id: &str) -> Option<&'static str> {
+    presets().into_iter().find(|p| p.id == provider_id && !p.website.is_empty()).map(|p| p.website)
+}
+
 /// 「添加 Provider」时可选的预设。
 #[derive(Clone, Debug)]
 pub struct ProviderPreset {
@@ -262,17 +282,19 @@ pub struct ProviderPreset {
     pub name: &'static str,
     pub protocol: &'static str,
     pub base_url: &'static str,
+    pub website: &'static str,
     pub api_key_env: &'static str,
     pub send_reasoning: bool,
     pub thinking_param: bool,
 }
 
 pub fn presets() -> Vec<ProviderPreset> {
-    let p = |id, name, base_url, api_key_env| ProviderPreset {
+    let p = |id, name, base_url, website, api_key_env| ProviderPreset {
         id,
         name,
         protocol: PROTOCOL_OPENAI_CHAT,
         base_url,
+        website,
         api_key_env,
         send_reasoning: false,
         thinking_param: false,
@@ -281,50 +303,112 @@ pub fn presets() -> Vec<ProviderPreset> {
         ProviderPreset {
             send_reasoning: true,
             thinking_param: true,
-            ..p("deepseek", "DeepSeek", "https://api.deepseek.com", "DEEPSEEK_API_KEY")
+            ..p("deepseek", "DeepSeek", "https://api.deepseek.com", "https://platform.deepseek.com", "DEEPSEEK_API_KEY")
         },
         ProviderPreset {
             protocol: PROTOCOL_ANTHROPIC,
-            ..p("anthropic", ::djg_l10n::t!("Anthropic（Claude）"), "https://api.anthropic.com", "ANTHROPIC_API_KEY")
+            ..p(
+                "anthropic",
+                ::djg_l10n::t!("Anthropic（Claude）"),
+                "https://api.anthropic.com",
+                "https://console.anthropic.com",
+                "ANTHROPIC_API_KEY",
+            )
         },
         ProviderPreset {
             protocol: PROTOCOL_OPENAI_RESPONSES,
-            ..p("openai", "OpenAI", "https://api.openai.com/v1", "OPENAI_API_KEY")
+            ..p("openai", "OpenAI", "https://api.openai.com/v1", "https://platform.openai.com", "OPENAI_API_KEY")
         },
         ProviderPreset {
             protocol: PROTOCOL_GEMINI,
-            ..p("gemini", "Google Gemini", "https://generativelanguage.googleapis.com/v1beta", "GEMINI_API_KEY")
+            ..p(
+                "gemini",
+                "Google Gemini",
+                "https://generativelanguage.googleapis.com/v1beta",
+                "https://aistudio.google.com",
+                "GEMINI_API_KEY",
+            )
         },
-        p("openrouter", "OpenRouter", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY"),
-        p("moonshot", ::djg_l10n::t!("Moonshot（Kimi）"), "https://api.moonshot.cn/v1", "MOONSHOT_API_KEY"),
+        p("openrouter", "OpenRouter", "https://openrouter.ai/api/v1", "https://openrouter.ai", "OPENROUTER_API_KEY"),
+        p(
+            "moonshot",
+            ::djg_l10n::t!("Moonshot（Kimi）"),
+            "https://api.moonshot.cn/v1",
+            "https://platform.moonshot.cn",
+            "MOONSHOT_API_KEY",
+        ),
         p(
             "qwen",
             ::djg_l10n::t!("通义千问（DashScope）"),
             "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "https://bailian.console.aliyun.com",
             "DASHSCOPE_API_KEY",
         ),
-        p("zhipu", ::djg_l10n::t!("智谱 GLM"), "https://open.bigmodel.cn/api/paas/v4", "ZHIPUAI_API_KEY"),
-        p("minimax", "MiniMax", "https://api.minimax.chat/v1", "MINIMAX_API_KEY"),
-        p("stepfun", ::djg_l10n::t!("阶跃星辰（StepFun）"), "https://api.stepfun.com/v1", "STEPFUN_API_KEY"),
-        p("volcengine", ::djg_l10n::t!("火山方舟（Ark）"), "https://ark.cn-beijing.volces.com/api/v3", "ARK_API_KEY"),
-        p("qianfan", ::djg_l10n::t!("百度千帆"), "https://qianfan.baidubce.com/v2", "QIANFAN_API_KEY"),
-        p("hunyuan", ::djg_l10n::t!("腾讯云混元"), "https://api.hunyuan.cloud.tencent.com/v1", "HUNYUAN_API_KEY"),
-        p("xai", "xAI (Grok)", "https://api.x.ai/v1", "XAI_API_KEY"),
-        p("groq", "Groq", "https://api.groq.com/openai/v1", "GROQ_API_KEY"),
-        p("mistral", "Mistral", "https://api.mistral.ai/v1", "MISTRAL_API_KEY"),
-        p("together", "Together AI", "https://api.together.xyz/v1", "TOGETHER_API_KEY"),
-        p("fireworks", "Fireworks AI", "https://api.fireworks.ai/inference/v1", "FIREWORKS_API_KEY"),
-        p("nvidia", "NVIDIA NIM", "https://integrate.api.nvidia.com/v1", "NVIDIA_API_KEY"),
+        p(
+            "zhipu",
+            ::djg_l10n::t!("智谱 GLM"),
+            "https://open.bigmodel.cn/api/paas/v4",
+            "https://open.bigmodel.cn",
+            "ZHIPUAI_API_KEY",
+        ),
+        p("minimax", "MiniMax", "https://api.minimax.chat/v1", "https://platform.minimaxi.com", "MINIMAX_API_KEY"),
+        p(
+            "stepfun",
+            ::djg_l10n::t!("阶跃星辰（StepFun）"),
+            "https://api.stepfun.com/v1",
+            "https://platform.stepfun.com",
+            "STEPFUN_API_KEY",
+        ),
+        p(
+            "volcengine",
+            ::djg_l10n::t!("火山方舟（Ark）"),
+            "https://ark.cn-beijing.volces.com/api/v3",
+            "https://console.volcengine.com/ark",
+            "ARK_API_KEY",
+        ),
+        p(
+            "qianfan",
+            ::djg_l10n::t!("百度千帆"),
+            "https://qianfan.baidubce.com/v2",
+            "https://console.bce.baidu.com/qianfan",
+            "QIANFAN_API_KEY",
+        ),
+        p(
+            "hunyuan",
+            ::djg_l10n::t!("腾讯云混元"),
+            "https://api.hunyuan.cloud.tencent.com/v1",
+            "https://console.cloud.tencent.com/hunyuan",
+            "HUNYUAN_API_KEY",
+        ),
+        p("xai", "xAI (Grok)", "https://api.x.ai/v1", "https://console.x.ai", "XAI_API_KEY"),
+        p("groq", "Groq", "https://api.groq.com/openai/v1", "https://console.groq.com", "GROQ_API_KEY"),
+        p("mistral", "Mistral", "https://api.mistral.ai/v1", "https://console.mistral.ai", "MISTRAL_API_KEY"),
+        p("together", "Together AI", "https://api.together.xyz/v1", "https://api.together.ai", "TOGETHER_API_KEY"),
+        p(
+            "fireworks",
+            "Fireworks AI",
+            "https://api.fireworks.ai/inference/v1",
+            "https://fireworks.ai",
+            "FIREWORKS_API_KEY",
+        ),
+        p("nvidia", "NVIDIA NIM", "https://integrate.api.nvidia.com/v1", "https://build.nvidia.com", "NVIDIA_API_KEY"),
         p(
             "modelscope",
             ::djg_l10n::t!("魔搭（ModelScope）"),
             "https://api-inference.modelscope.cn/v1",
+            "https://modelscope.cn",
             "MODELSCOPE_API_KEY",
         ),
-        p("siliconflow", "SiliconFlow", "https://api.siliconflow.cn/v1", "SILICONFLOW_API_KEY"),
-        p("ollama", ::djg_l10n::t!("Ollama（本地）"), "http://localhost:11434/v1", ""),
-        p("lmstudio", ::djg_l10n::t!("LM Studio（本地）"), "http://localhost:1234/v1", ""),
-        p("custom", ::djg_l10n::t!("自定义（OpenAI 兼容）"), "", ""),
+        p(
+            "siliconflow",
+            "SiliconFlow",
+            "https://api.siliconflow.cn/v1",
+            "https://cloud.siliconflow.cn",
+            "SILICONFLOW_API_KEY",
+        ),
+        p("ollama", ::djg_l10n::t!("Ollama（本地）"), "http://localhost:11434/v1", "https://ollama.com", ""),
+        p("lmstudio", ::djg_l10n::t!("LM Studio（本地）"), "http://localhost:1234/v1", "https://lmstudio.ai", ""),
+        p("custom", ::djg_l10n::t!("自定义（OpenAI 兼容）"), "", "", ""),
     ];
     list.sort_by_key(|preset| preset.id);
     list

@@ -102,6 +102,7 @@ pub fn default_plugins() -> AppPlugins {
         prompts::register(&mut b, s.config.clone(), s.paths.clone());
         Ok(b)
     }));
+    add(crate::permission::task_scope::tool_filter_plugin());
     add(AppPlugin::new("community", |b, s| {
         let center = crate::community::Center::open(&s.paths);
         let b = center.register(b);

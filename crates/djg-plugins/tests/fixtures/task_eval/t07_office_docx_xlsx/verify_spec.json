@@ -1,0 +1,35 @@
+{
+  "checks": [
+    {
+      "kind": "docx_contains",
+      "path": "out/quarterly.docx",
+      "text": "Revenue target: 120M"
+    },
+    {
+      "kind": "docx_contains",
+      "path": "out/quarterly.docx",
+      "text": "Quarterly Report"
+    },
+    {
+      "kind": "xlsx_cell",
+      "path": "out/budget.xlsx",
+      "sheet": "Budget",
+      "cell": "B2",
+      "equals": 65
+    },
+    {
+      "kind": "xlsx_cell",
+      "path": "out/budget.xlsx",
+      "sheet": "Budget",
+      "cell": "B3",
+      "equals": 25
+    },
+    {
+      "kind": "xlsx_cell",
+      "path": "out/budget.xlsx",
+      "sheet": "Budget",
+      "cell": "A2",
+      "equals": "Infra"
+    }
+  ]
+}

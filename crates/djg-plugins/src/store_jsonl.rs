@@ -303,6 +303,104 @@ fn check_id(id: &str) -> io::Result<()> {
     }
 }
 
+fn write_batch_and_sync(f: &File, bytes: &[u8]) -> io::Result<()> {
+    #[cfg(test)]
+    if test_faults::partial_write_failure() {
+        // 模拟 ENOSPC 中途写失败：先把半个批次（含半截 JSON 行）真实落盘，再返回错误交给上层回滚。
+        let half = (bytes.len() / 2).clamp(1, bytes.len());
+        let _ = (&*f).write_all(&bytes[..half]);
+        return Err(io::Error::other("injected partial write failure (ENOSPC)"));
+    }
+    #[cfg(test)]
+    if test_faults::fail_write_all() {
+        return Err(io::Error::other("injected write_all failure (ENOSPC)"));
+    }
+    retry_interrupted(|| (&*f).write_all(bytes)).and_then(|_| {
+        #[cfg(test)]
+        if test_faults::fail_sync_data() {
+            return Err(io::Error::other("injected sync_data failure (ENOSPC)"));
+        }
+        retry_interrupted(|| f.sync_data())
+    })
+}
+
+fn rollback_batch_len(f: &File, previous_len: u64) -> io::Result<()> {
+    #[cfg(test)]
+    if test_faults::fail_rollback_set_len() {
+        return Err(io::Error::other("injected rollback set_len failure"));
+    }
+    f.set_len(previous_len)
+}
+
+#[cfg(test)]
+pub(crate) mod test_faults {
+    use std::cell::RefCell;
+
+    #[derive(Default, Clone, Copy, Debug)]
+    pub(crate) struct FaultConfig {
+        pub fail_write_all: bool,
+        pub partial_write_failure: bool,
+        pub fail_sync_data: bool,
+        pub fail_rollback_set_len: bool,
+        pub fail_save_meta: bool,
+    }
+
+    thread_local! {
+        static FAULTS: RefCell<FaultConfig> = const { RefCell::new(FaultConfig::new()) };
+    }
+
+    impl FaultConfig {
+        const fn new() -> Self {
+            Self {
+                fail_write_all: false,
+                partial_write_failure: false,
+                fail_sync_data: false,
+                fail_rollback_set_len: false,
+                fail_save_meta: false,
+            }
+        }
+    }
+
+    pub(crate) struct FaultGuard;
+
+    impl FaultGuard {
+        pub(crate) fn set(config: FaultConfig) -> Self {
+            FAULTS.with(|f| *f.borrow_mut() = config);
+            Self
+        }
+    }
+
+    impl Drop for FaultGuard {
+        fn drop(&mut self) {
+            FAULTS.with(|f| *f.borrow_mut() = FaultConfig::default());
+        }
+    }
+
+    fn with<T>(f: impl FnOnce(&FaultConfig) -> T) -> T {
+        FAULTS.with(|cell| f(&cell.borrow()))
+    }
+
+    pub(crate) fn fail_write_all() -> bool {
+        with(|c| c.fail_write_all)
+    }
+
+    pub(crate) fn partial_write_failure() -> bool {
+        with(|c| c.partial_write_failure)
+    }
+
+    pub(crate) fn fail_sync_data() -> bool {
+        with(|c| c.fail_sync_data)
+    }
+
+    pub(crate) fn fail_rollback_set_len() -> bool {
+        with(|c| c.fail_rollback_set_len)
+    }
+
+    pub(crate) fn fail_save_meta() -> bool {
+        with(|c| c.fail_save_meta)
+    }
+}
+
 fn remove_session_path(path: &std::path::Path) -> io::Result<()> {
     let result = match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
@@ -398,10 +496,10 @@ impl SessionStore for JsonlStore {
             Ok(m) => m.len(),
             Err(e) => return (0, Err(e)),
         };
-        let written = retry_interrupted(|| (&*f).write_all(&bytes)).and_then(|_| retry_interrupted(|| f.sync_data()));
+        let written = write_batch_and_sync(&f, &bytes);
         if let Err(e) = written {
             state.log_file = None;
-            if let Err(rollback) = f.set_len(previous_len) {
+            if let Err(rollback) = rollback_batch_len(&f, previous_len) {
                 log::warn!("回滚会话 {id} 日志长度失败（保留原始写入错误）：{rollback}");
             }
             return (0, Err(e));
@@ -439,6 +537,10 @@ impl SessionStore for JsonlStore {
             return Ok(());
         }
         let len = std::fs::metadata(self.log_path(&meta.id))?.len();
+        #[cfg(test)]
+        if test_faults::fail_save_meta() {
+            return Err(io::Error::other("injected save_meta failure"));
+        }
         crate::atomic::write_atomic(&self.meta_path(&meta.id), &json)?;
         state.snapshot = Some((len, djg_core::tool::content_digest(&json)));
         drop(state);
@@ -1486,6 +1588,146 @@ mod tests {
             }
         }
 
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn batch_event(seq: u64, text: &str) -> SessionEvent {
+        SessionEvent {
+            seq,
+            ts: chrono::Utc::now(),
+            run_id: None,
+            kind: EventKind::Notice { level: NoticeLevel::Info, text: text.into() },
+        }
+    }
+
+    fn batch_rig(tag: &str) -> (PathBuf, JsonlStore, SessionMeta) {
+        let dir = std::env::temp_dir().join(format!("djg-jsonl-fault-{tag}-{}", djg_core::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = JsonlStore::new(dir.clone()).unwrap();
+        let meta: SessionMeta = serde_json::from_value(serde_json::json!({
+            "id": "faults",
+            "title": "faults",
+            "workspace": dir,
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z",
+        }))
+        .unwrap();
+        store.create(&meta).unwrap();
+        (dir, store, meta)
+    }
+
+    fn assert_clean_lines(raw: &[u8]) -> Vec<SessionEvent> {
+        assert!(raw.ends_with(b"\n"), "日志末尾必须是完整换行，不能有半行残留");
+        raw.split(|b| *b == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_slice(line).expect("每一行都是合法 JSON"))
+            .collect()
+    }
+
+    #[test]
+    fn 追加日志部分写失败_sync失败_整批失败均回滚原字节并可继续追加() {
+        for mode in ["partial", "sync", "write_all"] {
+            let (dir, store, _meta) = batch_rig(mode);
+            let initial = vec![batch_event(1, "alpha"), batch_event(2, "beta"), batch_event(3, "gamma")];
+            let (n, r) = store.append_batch("faults", &initial);
+            assert_eq!(n, 3);
+            r.unwrap();
+            let log_path = dir.join("faults.jsonl");
+            let meta_path = dir.join("faults.meta.json");
+            let before_raw = std::fs::read(&log_path).unwrap();
+            let before_meta = std::fs::read(&meta_path).unwrap();
+
+            {
+                let cfg = match mode {
+                    "partial" => test_faults::FaultConfig { partial_write_failure: true, ..Default::default() },
+                    "sync" => test_faults::FaultConfig { fail_sync_data: true, ..Default::default() },
+                    _ => test_faults::FaultConfig { fail_write_all: true, ..Default::default() },
+                };
+                let _guard = test_faults::FaultGuard::set(cfg);
+                let next = vec![batch_event(4, "delta"), batch_event(5, "epsilon")];
+                let (n, err) = store.append_batch("faults", &next);
+                assert_eq!(n, 0, "{mode} 失败时不应报告已写入条数");
+                assert!(err.is_err());
+                assert_eq!(std::fs::read(&log_path).unwrap(), before_raw, "{mode} 失败后必须回滚到原字节");
+                assert_eq!(std::fs::read(&meta_path).unwrap(), before_meta, "{mode} 失败不应改动 .meta.json");
+            }
+
+            // 故障解除后同一实例继续 append（走快照核对与重新打开句柄），不留半行也不丢原行。
+            let next = vec![batch_event(4, "delta"), batch_event(5, "epsilon")];
+            let (n, r) = store.append_batch("faults", &next);
+            assert_eq!(n, 2);
+            r.unwrap();
+            let after_raw = std::fs::read(&log_path).unwrap();
+            assert!(after_raw.starts_with(&before_raw));
+            let events = assert_clean_lines(&after_raw);
+            assert_eq!(events.len(), 5);
+            let loaded = store.load("faults").unwrap().unwrap().1;
+            assert_eq!(loaded.len(), 5);
+
+            // 新实例重新打开同样能继续 append。
+            drop(store);
+            let reopened = JsonlStore::new(dir.clone()).unwrap();
+            let (n, r) = reopened.append_batch("faults", &[batch_event(6, "zeta")]);
+            assert_eq!(n, 1);
+            r.unwrap();
+            assert_eq!(assert_clean_lines(&std::fs::read(&log_path).unwrap()).len(), 6);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn 回滚set_len自身失败时快照保护拒绝继续盲写且原前缀完整() {
+        let (dir, store, _meta) = batch_rig("rollback-fail");
+        let initial = vec![batch_event(1, "one"), batch_event(2, "two")];
+        let (n, r) = store.append_batch("faults", &initial);
+        assert_eq!(n, 2);
+        r.unwrap();
+        let log_path = dir.join("faults.jsonl");
+        let before_raw = std::fs::read(&log_path).unwrap();
+        {
+            let _guard = test_faults::FaultGuard::set(test_faults::FaultConfig {
+                partial_write_failure: true,
+                fail_rollback_set_len: true,
+                ..Default::default()
+            });
+            let (n, err) = store.append_batch("faults", &[batch_event(3, "three-long-payload")]);
+            assert_eq!(n, 0);
+            assert!(err.is_err());
+        }
+        let torn_raw = std::fs::read(&log_path).unwrap();
+        assert!(torn_raw.len() > before_raw.len() && torn_raw.starts_with(&before_raw));
+        assert_ne!(torn_raw.len(), before_raw.len());
+
+        // 回滚失败导致文件长度与缓存快照不一致：同一实例再次 append 必须拒绝而不是接着撕裂尾巴盲写。
+        let (n, retry_err) = store.append_batch("faults", &[batch_event(4, "four")]);
+        assert_eq!(n, 0);
+        assert!(retry_err.is_err(), "快照长度不匹配时必须拒绝继续盲写");
+        assert_eq!(std::fs::read(&log_path).unwrap(), torn_raw, "拒绝盲写后文件不再被追加破坏");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn save_meta失败不损坏日志与旧元数据且后续追加正常() {
+        let (dir, store, meta) = batch_rig("meta-fail");
+        let (n, r) = store.append_batch("faults", &[batch_event(1, "m1")]);
+        assert_eq!(n, 1);
+        r.unwrap();
+        let meta_path = dir.join("faults.meta.json");
+        let meta_before = std::fs::read(&meta_path).unwrap();
+        let mut updated = meta.clone();
+        updated.title = "renamed-title".into();
+        {
+            let _guard =
+                test_faults::FaultGuard::set(test_faults::FaultConfig { fail_save_meta: true, ..Default::default() });
+            assert!(store.save_meta(&updated).is_err());
+        }
+        assert_eq!(std::fs::read(&meta_path).unwrap(), meta_before);
+        let (n, r) = store.append_batch("faults", &[batch_event(2, "m2")]);
+        assert_eq!(n, 1);
+        r.unwrap();
+        assert_eq!(store.load("faults").unwrap().unwrap().1.len(), 2);
+        store.save_meta(&updated).unwrap();
+        assert_eq!(store.meta("faults").unwrap().unwrap().title, "renamed-title");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

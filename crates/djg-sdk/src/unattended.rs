@@ -11,9 +11,10 @@ use std::time::Duration;
 
 use djg_core::agent::VerificationOffer;
 use djg_core::evidence::{
-    CostSummary, RunDeliveryTotals, RunEvidence, SubtaskEvidenceSummary, accumulate_cost, compute_verification_grade,
+    CostSummary, EvidenceKind, Requirement, RequirementResult, RunDeliveryTotals, RunEvidence, SubtaskEvidenceSummary,
+    VerifierIdentity, accumulate_cost, compute_verification_grade,
 };
-pub use djg_core::evidence::{VerificationCase, VerificationReport, VerificationStatus};
+pub use djg_core::evidence::{EvidenceIssue, EvidenceRef, VerificationCase, VerificationReport, VerificationStatus};
 use djg_core::schedule::{RunRecord, Task};
 use djg_core::workspace_guard::WorkspaceWriteTracker;
 use djg_core::{
@@ -33,6 +34,49 @@ pub struct VerifierOptions {
 impl Default for VerifierOptions {
     fn default() -> Self {
         Self { timeout: DEFAULT_VERIFIER_TIMEOUT }
+    }
+}
+
+/// 本次运行里一条已落盘的工具回执摘要，供验证器引用为证据。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolReceipt {
+    pub call_id: String,
+    pub tool: String,
+    pub is_error: bool,
+    /// 成功写入时为改动文件（相对工作区）。
+    pub edited: Option<String>,
+}
+
+/// 验证器可用的本次运行上下文：工作区、运行号与本轮工具回执。
+/// 验证器只能据此引用本轮证据；引用其他运行或其他会话的记录会在落盘前被判为不可归属。
+#[derive(Clone, Debug)]
+pub struct VerifierContext {
+    pub workspace: PathBuf,
+    pub run_id: uuid::Uuid,
+    pub session_id: String,
+    pub tool_receipts: Vec<ToolReceipt>,
+    /// 本轮最后一条非空助手消息（只读审查这类任务的交付物）。
+    pub final_message: String,
+}
+
+impl VerifierContext {
+    /// 本轮指定工具的成功回执，按发生顺序。
+    pub fn receipts_for(&self, tool: &str) -> Vec<&ToolReceipt> {
+        self.tool_receipts.iter().filter(|r| r.tool == tool && !r.is_error).collect()
+    }
+}
+
+/// 宿主为一次无人值守任务预设的交付要求与验证器身份。
+/// 每条要求都要有至少一个用例覆盖，否则运行不能判通过。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcceptanceSpec {
+    pub requirements: Vec<Requirement>,
+    pub verifier: VerifierIdentity,
+}
+
+impl AcceptanceSpec {
+    pub fn new(verifier_name: impl Into<String>, version: impl Into<String>, requirements: Vec<Requirement>) -> Self {
+        Self { requirements, verifier: VerifierIdentity { name: verifier_name.into(), version: version.into() } }
     }
 }
 
@@ -67,12 +111,16 @@ pub struct UnattendedReport {
     pub subtasks: SubtaskEvidenceSummary,
     pub totals_with_subtasks: RunDeliveryTotals,
     pub evidence_path: Option<PathBuf>,
+    /// 每条预设交付要求的独立判定（未预设要求时为空）。
+    pub requirements: Vec<RequirementResult>,
+    /// 本轮按发生顺序的工具回执摘要（宿主据此检测重复写入等副作用）。
+    pub tool_receipts: Vec<ToolReceipt>,
 }
 
-struct CollectedRun {
-    session: Arc<djg_core::Session>,
-    run_id: uuid::Uuid,
-    outcome: RunOutcome,
+pub(crate) struct CollectedRun {
+    pub(crate) session: Arc<djg_core::Session>,
+    pub(crate) run_id: uuid::Uuid,
+    pub(crate) outcome: RunOutcome,
     approval_events: usize,
     question_events: usize,
     edited_files: Vec<String>,
@@ -81,13 +129,15 @@ struct CollectedRun {
     restriction_details: Vec<RestrictionDetail>,
     tool_calls: usize,
     write_calls: usize,
-    request_count: u64,
+    pub(crate) request_count: u64,
     total_usage: djg_core::Usage,
     cost: Option<CostSummary>,
     started_at_ms: i64,
     finished_at_ms: i64,
     last_event_seq: u64,
     seen_seqs: HashSet<u64>,
+    tool_receipts: Vec<ToolReceipt>,
+    final_message: String,
 }
 
 impl CollectedRun {
@@ -102,8 +152,11 @@ impl CollectedRun {
         }
         self.last_event_seq = self.last_event_seq.max(event.seq);
         match &event.kind {
-            EventKind::AssistantMessage { finish, usage, model, .. } => {
+            EventKind::AssistantMessage { finish, usage, model, text, .. } => {
                 self.request_count += 1;
+                if !text.trim().is_empty() {
+                    self.final_message = text.clone();
+                }
                 if *finish == FinishReason::LoopAborted {
                     self.outcome.loop_aborted = true;
                 }
@@ -120,6 +173,16 @@ impl CollectedRun {
                 self.tool_calls += 1;
             }
             EventKind::ToolResult { name, content, is_error, display, status, call_id, .. } => {
+                let edited = match display {
+                    Some(djg_core::ToolDisplay::Diff { path, .. }) if !*is_error => Some(path.clone()),
+                    _ => None,
+                };
+                self.tool_receipts.push(ToolReceipt {
+                    call_id: call_id.clone(),
+                    tool: name.clone(),
+                    is_error: *is_error,
+                    edited,
+                });
                 if *is_error {
                     self.restrictions.push(format!("{name}: {content}"));
                     self.restriction_details.push(djg_core::restriction::restriction_from_tool_result(
@@ -254,7 +317,7 @@ impl Client {
         let (mut collected, offer, target) = self.collect_unattended(session_id, text.clone(), false).await?;
         drop(offer);
         let verification = VerificationReport::unverified();
-        Ok(self.finish_unattended(&text, &mut collected, target.run_id, verification).await)
+        Ok(self.finish_unattended(&text, &mut collected, target.run_id, verification, None).await)
     }
 
     /// 在同一会话的下一轮开始前调用宿主验证器。错过取证时机时返回 `NeedsReview`。
@@ -277,7 +340,7 @@ impl Client {
             Some(guard) => verify(guard.workspace()),
             None => VerificationReport::needs_review("run evidence is unavailable", Vec::new()),
         };
-        Ok(self.finish_unattended(&text, &mut collected, target.run_id, verification).await)
+        Ok(self.finish_unattended(&text, &mut collected, target.run_id, verification, None).await)
     }
 
     /// 带验证器回调超时的独立验证入口（超时时长可配置）。
@@ -341,6 +404,7 @@ impl Client {
                                 name: "verifier_timeout".into(),
                                 passed: false,
                                 detail: format!("run_id={guard_run_id} generation={guard_gen}"),
+                                ..Default::default()
                             }],
                         )
                     }
@@ -348,10 +412,97 @@ impl Client {
             }
             None => VerificationReport::needs_review("run evidence is unavailable", Vec::new()),
         };
-        Ok(self.finish_unattended(&text, &mut collected, target.run_id, verification).await)
+        Ok(self.finish_unattended(&text, &mut collected, target.run_id, verification, None).await)
     }
 
-    async fn collect_unattended(
+    /// 带预设交付要求的独立验证：验证器拿到本次运行上下文（工作区、运行号、本轮工具回执），
+    /// 每条用例归到一条要求下并可引用本轮证据。落盘前核对证据归属——引用本轮之外的工具回执、
+    /// 失败的工具结果，或预设要求没有用例覆盖，都不能判通过，按需人工核对处理。
+    pub async fn run_unattended_with_acceptance<F>(
+        &self,
+        session_id: &str,
+        text: impl Into<String>,
+        spec: AcceptanceSpec,
+        verify: F,
+    ) -> Result<UnattendedReport>
+    where
+        F: FnOnce(&VerifierContext) -> VerificationReport,
+    {
+        let text = text.into();
+        let (mut collected, offer, target) = self.collect_unattended(session_id, text.clone(), true).await?;
+        let verification = match offer.and_then(VerificationOffer::claim) {
+            Some(guard) => verify(&self.verifier_context(&collected, guard.workspace())),
+            None => VerificationReport::needs_review("run evidence is unavailable", Vec::new()),
+        };
+        Ok(self.finish_unattended(&text, &mut collected, target.run_id, verification, Some(spec)).await)
+    }
+
+    /// 同 [`Self::run_unattended_with_acceptance`]，验证器回调带超时（默认 30 秒由 `VerifierOptions::default` 提供）。
+    pub async fn run_unattended_with_acceptance_and_options<F>(
+        &self,
+        session_id: &str,
+        text: impl Into<String>,
+        spec: AcceptanceSpec,
+        options: VerifierOptions,
+        verify: F,
+    ) -> Result<UnattendedReport>
+    where
+        F: FnOnce(&VerifierContext) -> VerificationReport + Send + 'static,
+    {
+        let text = text.into();
+        let (mut collected, offer, target) = self.collect_unattended(session_id, text.clone(), true).await?;
+        let verification = match offer.and_then(VerificationOffer::claim) {
+            Some(guard) => {
+                let context = self.verifier_context(&collected, guard.workspace());
+                let guard_run_id = guard.run_id();
+                let guard_gen = guard.generation();
+                // 注意 guard 留在当前异步任务中，闭包只捕获 context 与 verify。
+                let handle = tokio::task::spawn_blocking(move || verify(&context));
+                match tokio::time::timeout(options.timeout, handle).await {
+                    Ok(Ok(report)) => {
+                        drop(guard);
+                        report
+                    }
+                    Ok(Err(join_err)) => {
+                        drop(guard);
+                        if join_err.is_panic() {
+                            std::panic::resume_unwind(join_err.into_panic());
+                        }
+                        VerificationReport::needs_review(format!("verifier failed: {join_err}"), Vec::new())
+                    }
+                    Err(_) => {
+                        drop(guard);
+                        VerificationReport::needs_review(
+                            format!(
+                                "verifier timed out after {} ms (run_id={guard_run_id}, generation={guard_gen})",
+                                options.timeout.as_millis()
+                            ),
+                            vec![VerificationCase {
+                                name: "verifier_timeout".into(),
+                                passed: false,
+                                detail: format!("run_id={guard_run_id} generation={guard_gen}"),
+                                ..Default::default()
+                            }],
+                        )
+                    }
+                }
+            }
+            None => VerificationReport::needs_review("run evidence is unavailable", Vec::new()),
+        };
+        Ok(self.finish_unattended(&text, &mut collected, target.run_id, verification, Some(spec)).await)
+    }
+
+    fn verifier_context(&self, collected: &CollectedRun, workspace: &Path) -> VerifierContext {
+        VerifierContext {
+            workspace: workspace.to_path_buf(),
+            run_id: collected.run_id,
+            session_id: collected.session.id.clone(),
+            tool_receipts: collected.tool_receipts.clone(),
+            final_message: collected.final_message.clone(),
+        }
+    }
+
+    pub(crate) async fn collect_unattended(
         &self,
         session_id: &str,
         text: String,
@@ -392,6 +543,8 @@ impl Client {
             finished_at_ms: 0,
             last_event_seq: 0,
             seen_seqs: HashSet::new(),
+            tool_receipts: Vec::new(),
+            final_message: String::new(),
         };
         let mut interaction_error: Option<String> = None;
         let mut handoff: Option<Option<VerificationOffer>> = None;
@@ -496,17 +649,29 @@ impl Client {
         Ok((collected, offer, target))
     }
 
-    async fn finish_unattended(
+    pub(crate) async fn finish_unattended(
         &self,
         text: &str,
         collected: &mut CollectedRun,
         run_id: uuid::Uuid,
-        verification: VerificationReport,
+        mut verification: VerificationReport,
+        acceptance: Option<AcceptanceSpec>,
     ) -> UnattendedReport {
+        // 落盘前核对证据归属：预设要求与证据引用都必须能回到本轮记录。
+        let requirements = acceptance
+            .map(|spec| {
+                if verification.verifier.is_none() {
+                    verification.verifier = Some(spec.verifier);
+                }
+                bind_evidence(&mut verification, &collected.tool_receipts, &spec.requirements);
+                spec.requirements
+            })
+            .unwrap_or_default();
         let subtasks = self.harness.collect_subtask_evidence(&collected.session.id, run_id);
         let workspace_conflicts = WorkspaceWriteTracker::global().conflicts_for_run(&collected.session.id, run_id);
         let needs_review = workspace_conflicts.iter().any(|c| !c.blocked);
-        let verification_timed_out = verification.cases.iter().any(|c| c.name == "verifier_timeout");
+        let verification_timed_out =
+            verification.cases.iter().any(|c| c.name == "verifier_timeout" || c.name.starts_with("command_timeout:"));
         let (prompt_sha256, prompt_chars, prompt_excerpt) = RunEvidence::prompt_fingerprint(text);
         let finished_at_ms = if collected.finished_at_ms > 0 { collected.finished_at_ms } else { now_ms() };
         let totals_with_subtasks = RunDeliveryTotals::compute(
@@ -549,7 +714,9 @@ impl Client {
             started_at_ms: collected.started_at_ms,
             finished_at_ms,
             last_event_seq: collected.last_event_seq,
+            requirements: requirements.clone(),
         };
+        let requirement_results = evidence.requirement_results();
         let evidence_path = self.harness.save_run_evidence(&evidence).ok();
         UnattendedReport {
             outcome: collected.outcome.clone(),
@@ -568,8 +735,120 @@ impl Client {
             subtasks,
             totals_with_subtasks,
             evidence_path,
+            requirements: requirement_results,
+            tool_receipts: collected.tool_receipts.clone(),
         }
     }
+}
+
+/// 核对验证报告里的证据能否回到本轮记录，并检查预设要求是否都有用例覆盖。
+///
+/// - 引用的工具回执必须是**本轮**的（拿同会话下一轮或其他会话的产物交差会被识别）；
+/// - 被引用为「通过」依据的工具结果不能是失败结果；同轮成功但什么都没改的回执（读取、搜索、
+///   命令输出）只能作补充，一个通过的用例若只靠它们支撑，同样不算有可归属的证据；
+/// - 用例归到未声明的要求 ID，或预设要求没有任何用例，都是归属问题。
+///
+/// 被判为证据不可归属的用例 `passed` 置 false 并记录原因；验证器给出 `Passed` 而存在归属问题时，
+/// 整份报告降为 `NeedsReview`——缺少可归属的证据不能算通过，也不武断算失败。
+fn bind_evidence(verification: &mut VerificationReport, receipts: &[ToolReceipt], requirements: &[Requirement]) {
+    let declared: HashSet<&str> = requirements.iter().map(|r| r.id.as_str()).collect();
+    let mut report_issues = Vec::new();
+    // 验证器超时：没有做完任何断言，每条预设要求都要人工核对，而不是落成「未验证」。
+    if verification.cases.iter().any(|c| c.name == "verifier_timeout") {
+        for requirement in requirements {
+            verification.cases.push(
+                VerificationCase::new(
+                    format!("verifier_timeout/{requirement}", requirement = requirement.id),
+                    false,
+                    "verifier timed out before asserting this requirement",
+                )
+                .for_requirement(requirement.id.clone())
+                .with_evidence_issues(["verifier timed out".into()]),
+            );
+        }
+    }
+    for case in &mut verification.cases {
+        if let Some(id) = case.requirement.as_deref()
+            && !declared.contains(id)
+        {
+            let issue = format!("requirement `{id}` was not declared for this task");
+            report_issues.push(format!("{}: {issue}", case.name));
+            case.evidence_issues.push(issue);
+        }
+        for reference in &case.evidence {
+            let problem = match reference.kind {
+                EvidenceKind::ToolCall => match receipts.iter().find(|r| r.call_id == reference.target) {
+                    None => Some(format!("tool receipt `{}` is not part of this run", reference.target)),
+                    Some(r) if r.is_error => {
+                        Some(format!("tool receipt `{}` ({}) is an error result", reference.target, r.tool))
+                    }
+                    Some(_) => None,
+                },
+                // 宿主产物在回读时按路径与摘要核对；此刻只要求引用非空。
+                EvidenceKind::HostArtifact if reference.target.trim().is_empty() => {
+                    Some("artifact path is empty".into())
+                }
+                EvidenceKind::HostArtifact => None,
+            };
+            if let Some(problem) = problem {
+                case.evidence_issues.push(problem);
+            }
+        }
+        // 同轮成功但什么都没改的回执（读取、搜索、命令输出）只是观测，不是交付证据：
+        // 可以挂在有用例支撑的通过上作补充，但一个通过的用例若只靠它们，就没有可归属的证据。
+        if case.passed && case.evidence_issues.is_empty() && !case.evidence.is_empty() {
+            let supported = case.evidence.iter().any(|r| match r.kind {
+                EvidenceKind::HostArtifact => true,
+                EvidenceKind::ToolCall => {
+                    receipts.iter().find(|x| x.call_id == r.target).is_some_and(|x| x.edited.is_some())
+                }
+            });
+            if !supported {
+                let observed: Vec<String> = case
+                    .evidence
+                    .iter()
+                    .filter(|r| r.kind == EvidenceKind::ToolCall)
+                    .filter_map(|r| receipts.iter().find(|x| x.call_id == r.target))
+                    .map(|x| format!("{} {}", x.tool, x.call_id))
+                    .collect();
+                let issue = format!(
+                    "case passes only on tool receipts that changed nothing ({observed:?}); host evidence or a write receipt is required"
+                );
+                report_issues.push(format!("{}: {issue}", case.name));
+                case.evidence_issues.push(issue);
+            }
+        }
+        if !case.evidence_issues.is_empty() && case.passed {
+            case.passed = false;
+        }
+    }
+    let covered: HashSet<&str> = verification.cases.iter().filter_map(|c| c.requirement.as_deref()).collect();
+    for requirement in requirements {
+        if !covered.contains(requirement.id.as_str()) {
+            report_issues.push(format!("requirement `{}` has no verification case", requirement.id));
+        }
+    }
+    let case_issues = verification.cases.iter().any(|c| !c.evidence_issues.is_empty());
+    if !report_issues.is_empty() || case_issues {
+        if verification.status == VerificationStatus::Passed {
+            verification.status = VerificationStatus::NeedsReview;
+        }
+        if !verification.summary.is_empty() && !verification.summary.ends_with(']') {
+            verification
+                .summary
+                .push_str(&format!(" [{} evidence issue(s)]", report_issues.len() + usize::from(case_issues)));
+        }
+    }
+    verification.evidence_issues = report_issues;
+}
+
+/// 回读某次运行的证据引用并逐条核对（记录被清理、文件被改动、引用的是失败结果）。
+pub fn recheck_evidence(
+    harness: &djg_core::Harness,
+    session_id: &str,
+    run_id: uuid::Uuid,
+) -> Result<Vec<EvidenceIssue>> {
+    Ok(harness.recheck_evidence(session_id, run_id)?)
 }
 
 pub fn report_verification_grade(report: &UnattendedReport) -> djg_core::VerificationGrade {

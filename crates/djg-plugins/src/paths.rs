@@ -86,6 +86,21 @@ impl AppPaths {
         self.audit_dir().join("events.jsonl")
     }
 
+    /// 本地模型 API 网关数据目录（脱敏审计明细与永久数值统计）。
+    pub fn gateway_dir(&self) -> PathBuf {
+        self.home.join("gateway")
+    }
+
+    /// 网关脱敏审计明细文件（JSONL，定期清理并压缩为数值统计）。
+    pub fn gateway_audit_file(&self) -> PathBuf {
+        self.gateway_dir().join("audit.jsonl")
+    }
+
+    /// 网关数值统计汇总文件（JSON，可选永久留存，不含正文或密钥）。
+    pub fn gateway_rollup_file(&self) -> PathBuf {
+        self.gateway_dir().join("usage-rollups.json")
+    }
+
     /// 电脑操作辅助进程的工作目录：socket、令牌、日志。
     pub fn computer_dir(&self) -> PathBuf {
         self.home.join("computer")

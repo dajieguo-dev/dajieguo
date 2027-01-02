@@ -240,9 +240,16 @@ impl Agent {
             }
         }
         let failed = self.record_result(&done.call, done.out, done.started, cancel).await;
-        if let Err(e) = crate::recovery::close_write_intent(&self.0.session.artifact_dir(), &done.call.id, "completed")
-        {
-            log::warn!("关闭工具写前意图记录失败 {}: {e}", done.call.id);
+        // 只有回执已落盘才关闭写前意图。写入已经发生而回执追加失败（只留在内存）时必须保留未关闭的意图，
+        // 否则进程重启后恢复扫描会跳过这笔未确认的写入；待保存成功或下次恢复扫描再按回执关闭。
+        if self.0.session.tool_receipt_state(&done.call.id, self.run_id()) == crate::session::ReceiptState::Saved {
+            if let Err(e) =
+                crate::recovery::close_write_intent(&self.0.session.artifact_dir(), &done.call.id, "completed")
+            {
+                log::warn!("关闭工具写前意图记录失败 {}: {e}", done.call.id);
+            }
+        } else {
+            log::warn!("工具 {} 的回执尚未落盘，保留写前意图待恢复核对", done.call.id);
         }
         failed
     }

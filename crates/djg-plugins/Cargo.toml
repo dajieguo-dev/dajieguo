@@ -41,6 +41,12 @@ zeroize = "1"
 # 模型请求
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "stream", "gzip", "brotli", "deflate", "http2", "socks"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# 本地模型 API 网关（复用 Cargo.lock 中已有的 hyper / http 依赖）
+bytes = "1"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "http1", "http2"] }
 # 文件搜索与差异
 ignore = "0.4"
 similar = "3"

@@ -1,0 +1,27 @@
+{
+  "checks": [
+    {
+      "kind": "json_field",
+      "path": "deploy/plan.json",
+      "pointer": "/channel",
+      "equals": "canary-blue"
+    },
+    {
+      "kind": "json_field",
+      "path": "deploy/plan.json",
+      "pointer": "/retries",
+      "equals": 7
+    },
+    {
+      "kind": "json_field",
+      "path": "deploy/plan.json",
+      "pointer": "/dry_run",
+      "equals": false
+    },
+    {
+      "kind": "dir_file_count",
+      "path": "docs",
+      "count": 41
+    }
+  ]
+}

@@ -1,0 +1,31 @@
+[defaults]
+provider = "upgrade-mock"
+model = "mock-0257-model"
+
+[providers.upgrade-mock]
+name = "Upgrade Mock"
+protocol = "openai-chat"
+base_url = "http://127.0.0.1:50358/v1"
+
+[[providers.upgrade-mock.models]]
+id = "mock-0257-model"
+
+[agent]
+max_steps = 37
+custom_instructions = "V0257_UPGRADE_CUSTOM_MARKER_保留自定义指令"
+auto_compact = true
+
+[permissions]
+allow = ["bash:pwd"]
+
+[sandbox]
+network_access = false
+
+[storage]
+automatic = false
+checkpoint_days = 23
+archived_days = 45
+
+[ui]
+theme = "dark"
+locale = "zh-CN"

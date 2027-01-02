@@ -14,7 +14,7 @@
   <a href="README.zh-CN.md">简体中文</a> ·
   <a href="https://dajieguo.dev/en/download">Download</a> ·
   <a href="https://dajieguo.dev/updates/">Release Notes</a> ·
-  <a href="docs/roadmap.md">Roadmap (中文)</a> ·
+  <a href="docs/design.md#unattended-verification">Design (中文)</a> ·
   <a href="examples/README.md">Examples</a> ·
   <a href="CONTRIBUTING.md">Contributing</a> ·
   <a href="SECURITY.md">Security</a>
@@ -36,7 +36,7 @@
 
 ## Built for Unattended, Long-Running Delivery
 
-Many coding agents are designed around constant human check-ins, so long tasks stall the moment you step away. Dajieguo flips the workflow: **define the rules before launch, let the agent execute autonomously within them, and judge the outcome by deliverables, evidence and spend.** That is our north-star direction on the [roadmap](docs/roadmap.md) (Chinese): maximizing the share of tasks completed with zero human intervention and verified independently.
+Many coding agents are designed around constant human check-ins, so long tasks stall the moment you step away. Dajieguo flips the workflow: **define the rules before launch, let the agent execute autonomously within them, and judge the outcome by deliverables, evidence and spend.** That is our north-star direction on the [unattended verification design](docs/design.md#unattended-verification) (Chinese): maximizing the share of tasks completed with zero human intervention and verified independently.
 
 <table>
   <tr>
@@ -52,7 +52,7 @@ Many coding agents are designed around constant human check-ins, so long tasks s
 </table>
 
 - **Auto mode never waits on a person** — `--mode auto` executes permitted operations immediately and refuses out-of-policy actions on the spot: no blocking questions, no simulated user consent, no automatic permission widening. If a compliant alternative exists, the agent takes it; otherwise it stops cleanly with the reason.
-- **Bounded for long horizons** — An event-sourced Rust loop with hard runtime limits: `max_steps`, `turn_timeout_secs`, `idle_timeout_secs`, `max_model_requests`, `session_token_budget`, and bounded subagent depth/count (`subagent_max_depth`, `subagent_max_count`) inherited down the task tree. Reusable **Harness Profiles** (`minimal`, `reviewer`, `plan-execute-verify`, or your own JSON profile) bundle driver choice, tool rules and step/concurrency caps, with `--preview-profile` to inspect effective rules before spending a single token.
+- **Bounded for long horizons** — An event-sourced Rust loop with hard runtime limits: `max_steps`, `turn_timeout_secs`, `idle_timeout_secs`, `max_model_requests`, `session_token_budget`, and bounded subagent depth/count (`subagent_max_depth`, `subagent_max_count`) inherited down the task tree. Reusable **Harness Profiles** (`minimal`, `reviewer`, `plan-execute-verify`, or your own JSON profile) bundle driver choice, tool rules and step/concurrency caps, with `--preview-profile` to inspect effective rules before spending a single token; `plan-execute-verify` is a confirmation and step/concurrency preset only and attaches no independent verifier (pair it with host `VerificationSpec` or CLI verification flags, otherwise the verification grade stays unverified).
 - **Lean context & local cost ledger** — Two-stage compaction (zero-cost local micro-compaction before structured summarization), a default effective context soft cap to protect prompt-cache TTLs, and four tool modes (`Full`, `Code`, `Minimal` 4-tool Pi mode, `Chat` 0-tool) cut wasted tool-schema tokens. Atomic spending caps live in a local SQLite (`i128`) ledger — over budget means no model request.
 - **Isolated workspaces & sandboxes** — Seatbelt on macOS and Bubblewrap on Linux for OS command sandboxing, isolated **Git worktrees**, **multi-folder workspaces** (link up to 32 directories with dedicated `workspace.md` memory), and file-level checkpoints for supported edits to audit and restore afterward. Interactive `plan` / `ask` / `auto_edit` modes remain available if you explicitly choose step-by-step driving.
 - **Pure Rust Office & PDF Suite** — Switch to Work mode to read, create, and edit `.docx`, `.xlsx`, and `.pptx` files and read `.pdf` documents natively in Rust — no Microsoft Office, LibreOffice, or Python runtime required.
@@ -132,7 +132,7 @@ djg doctor
 | **Skills Hub & symlink sync** | Manage reusable skills and symlink-sync them cleanly across AI tools, with on-demand `skill_search` discovery. |
 | **Composable Rust plugins** | Open **Settings → Plugin Center** to inspect the bundled `evidence`, `no-exec`, `tdd` and `concise` add-ons. Use `djg plugins list` for add-ons and `djg plugins` for the host dependency graph. See the [plugin guide (中文)](docs/plugin-development.md) and [community plugins](https://github.com/dajieguo-dev/dajieguo-plugins). |
 
-> **Status note:** Items marked *preview* above — the Rust SDK, stdio server, Harness Profiles and the run monitor — are post-[v0.24.0](packaging/release-notes/0.24.0.html) development-branch additions. Defaults of existing desktop and CLI runs are unchanged. End-to-end unattended delivery with independent verification is our active engineering focus; see [docs/roadmap.md](docs/roadmap.md) (Chinese) and [docs/design.md#runtime-preview](docs/design.md#runtime-preview) (Chinese) for current guarantees and preview limits.
+> **Status note:** Items marked *preview* above — the Rust SDK, stdio server, Harness Profiles and the run monitor — are post-[v0.24.0](packaging/release-notes/0.24.0.html) development-branch additions. Defaults of existing desktop and CLI runs are unchanged. End-to-end unattended delivery with independent verification is our active engineering focus; see [docs/design.md#unattended-verification](docs/design.md#unattended-verification) (Chinese) and [docs/design.md#runtime-preview](docs/design.md#runtime-preview) (Chinese) for current guarantees and preview limits.
 
 ---
 
@@ -178,7 +178,7 @@ For deeper module boundaries and event invariants, see [docs/design.md](docs/des
 
 ## Contributing, Security & License
 
-- **Contribute** — Start with [CONTRIBUTING.md](CONTRIBUTING.md), explore [examples/README.md](examples/README.md) and check the [roadmap](docs/roadmap.md) and [todo list](todo.md).
+- **Contribute** — Start with [CONTRIBUTING.md](CONTRIBUTING.md), explore [examples/README.md](examples/README.md) and check the [unattended verification design](docs/design.md#unattended-verification).
 - **Community** — Please follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 - **Security** — Report sensitive issues privately via [SECURITY.md](SECURITY.md).
 - **Changelog** — See [CHANGELOG.md](CHANGELOG.md) for recent changes.

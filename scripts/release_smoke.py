@@ -45,6 +45,7 @@ def clean_env(home_dir, fake_home):
         "RUSTC_WRAPPER", "CARGO_BUILD_RUSTFLAGS",
         "SDKROOT", "DEVELOPER_DIR", "MACOSX_DEPLOYMENT_TARGET", "DYLD_LIBRARY_PATH", "LD_LIBRARY_PATH",
         "CC", "CXX", "CFLAGS", "CXXFLAGS", "AR", "PKG_CONFIG", "PKG_CONFIG_PATH", "LIBCLANG_PATH",
+        "GOPATH", "GOCACHE", "GOMODCACHE", "GOPROXY",
     }
     real_home = pathlib.Path(os.environ.get("HOME") or str(pathlib.Path.home()))
     env = {}
@@ -145,16 +146,32 @@ def step_unattended(ctx):
     return "unattended-shipping binary exited 0 with marker ALL T07/T09/T06 CHECKS PASSED"
 
 
-class StdioSession:
-    """按行 JSON-RPC stdio 客户端：严格校验帧边界、id 配对与优雅关闭退出。"""
+STDERR_RING_BYTES = 64 * 1024
 
-    def __init__(self, cmd, env, cwd):
-        self.proc = subprocess.Popen(
-            [str(c) for c in cmd], cwd=str(cwd), env=env,
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
-        )
+
+class StdioSession:
+    """按行 JSON-RPC stdio 客户端：按 id 路由并发响应、写锁防帧交错、有界 stderr 尾部与三阶段超时。"""
+
+    def __init__(self, cmd, env, cwd, startup_timeout=30.0):
+        started = time.monotonic()
+        try:
+            self.proc = subprocess.Popen(
+                [str(c) for c in cmd], cwd=str(cwd), env=env,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=65536,
+            )
+        except Exception as exc:
+            raise StepFailure(
+                f"stdio startup failed: phase=startup waited={time.monotonic() - started:.3f}s "
+                f"budget={startup_timeout:.3f}s error={type(exc).__name__}: {exc}"
+            ) from exc
+        self.startup_timeout = startup_timeout
         self.lines = queue.Queue()
-        self.stderr_parts = []
+        self._pending = {}
+        self._state_lock = threading.Lock()
+        self._write_lock = threading.Lock()
+        self._stderr_lock = threading.Lock()
+        self._stderr_buf = bytearray()
+        self._eof = False
         self.stdout_seen = []
         self.notifications = []
         self.closed = False
@@ -164,53 +181,128 @@ class StdioSession:
         self.err_thread.start()
 
     def _read_stdout(self):
-        for raw in self.proc.stdout:
-            text = raw.decode("utf-8", errors="replace").rstrip("\r\n")
-            if text:
-                self.lines.put(text)
-        self.lines.put(None)
+        try:
+            for raw in self.proc.stdout:
+                text = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+                if not text:
+                    continue
+                try:
+                    obj = json.loads(text)
+                except json.JSONDecodeError:
+                    obj = {"__stdio_failure__": f"stdout line is not valid JSON: {text[:200]!r}"}
+                if isinstance(obj, dict) and "__stdio_failure__" not in obj and obj.get("jsonrpc") != "2.0":
+                    obj = {"__stdio_failure__": f"unexpected JSON-RPC envelope: {text[:200]!r}"}
+                target = None
+                with self._state_lock:
+                    self.stdout_seen.append(obj)
+                    if isinstance(obj, dict) and "__stdio_failure__" not in obj and obj.get("id") in self._pending:
+                        target = self._pending.get(obj.get("id"))
+                    else:
+                        self.notifications.append(obj)
+                if target is not None:
+                    target.put(obj)
+                elif isinstance(obj, dict) and "__stdio_failure__" in obj:
+                    with self._state_lock:
+                        for q in list(self._pending.values()):
+                            q.put(obj)
+        except (OSError, ValueError):
+            pass
+        finally:
+            with self._state_lock:
+                self._eof = True
+                pending = list(self._pending.values())
+            for q in pending:
+                q.put(None)
+            self.lines.put(None)
 
     def _read_stderr(self):
-        for chunk in iter(lambda: self.proc.stderr.read(65536), b""):
-            if chunk:
-                self.stderr_parts.append(chunk.decode("utf-8", errors="replace"))
+        try:
+            while True:
+                chunk = self.proc.stderr.read(16384)
+                if not chunk:
+                    break
+                with self._stderr_lock:
+                    self._stderr_buf.extend(chunk)
+                    if len(self._stderr_buf) > STDERR_RING_BYTES:
+                        del self._stderr_buf[: len(self._stderr_buf) - STDERR_RING_BYTES]
+        except (OSError, ValueError):
+            pass
 
     def stderr_text(self):
-        self.err_thread.join(timeout=5)
-        return "".join(self.stderr_parts)
+        # 只读环形缓冲快照，绝不 join 仍在运行的读线程导致每次报错额外卡 5 秒。
+        with self._stderr_lock:
+            data = bytes(self._stderr_buf)
+        return data.decode("utf-8", errors="replace")
 
-    def call(self, req_id, method, params, timeout=45):
+    def _child_state(self):
+        rc = self.proc.poll()
+        return (rc is not None), (f"true(returncode={rc})" if rc is not None else "false")
+
+    def _write_frame(self, data):
+        with self._write_lock:
+            view = memoryview(data)
+            offset = 0
+            while offset < len(view):
+                written = self.proc.stdin.write(view[offset:])
+                if written is None:
+                    written = len(view) - offset
+                if written <= 0:
+                    raise BrokenPipeError("stdio stdin returned zero-byte write")
+                offset += written
+            self.proc.stdin.flush()
+
+    def call(self, req_id, method, params, timeout=45.0, phase=None):
+        phase = phase or ("initialize" if method == "initialize" else "request")
+        started = time.monotonic()
+        budget = float(timeout)
         frame = {"jsonrpc": "2.0", "id": req_id, "method": method}
         if params is not None:
             frame["params"] = params
+        data = (json.dumps(frame, ensure_ascii=False) + "\n").encode("utf-8")
+        q = queue.Queue(maxsize=8)
+        with self._state_lock:
+            self._pending[req_id] = q
         try:
-            self.proc.stdin.write((json.dumps(frame) + "\n").encode("utf-8"))
-            self.proc.stdin.flush()
-        except (BrokenPipeError, OSError) as exc:
-            raise StepFailure(f"stdio broken pipe on {method}", stderr=self.stderr_text()) from exc
-        deadline = time.monotonic() + timeout
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise StepFailure(f"stdio response timeout for {method} (id={req_id})", stderr=self.stderr_text())
             try:
-                line = self.lines.get(timeout=remaining)
-            except queue.Empty as exc:
-                raise StepFailure(f"stdio queue timeout for {method}", stderr=self.stderr_text()) from exc
-            if line is None:
-                raise StepFailure(f"stdio EOF before response for {method} (id={req_id})", stderr=self.stderr_text())
-            try:
-                obj = json.loads(line)
-            except json.JSONDecodeError as exc:
-                raise StepFailure(f"stdout line is not valid JSON (frame misaligned): {line[:200]!r}", stderr=self.stderr_text()) from exc
-            if not isinstance(obj, dict) or obj.get("jsonrpc") != "2.0":
-                raise StepFailure(f"unexpected JSON-RPC frame shape: {line[:200]!r}", stderr=self.stderr_text())
-            self.stdout_seen.append(obj)
-            if obj.get("id") == req_id:
+                self._write_frame(data)
+            except (BrokenPipeError, OSError) as exc:
+                _, exited_text = self._child_state()
+                raise StepFailure(
+                    f"stdio broken pipe: phase={phase} method={method} waited={time.monotonic() - started:.3f}s "
+                    f"child_exited={exited_text} stderr_tail={tail(self.stderr_text())[-2000:]!r} ({exc})",
+                    stderr=self.stderr_text(),
+                ) from exc
+            while True:
+                remaining = budget - (time.monotonic() - started)
+                if remaining <= 0:
+                    _, exited_text = self._child_state()
+                    raise StepFailure(
+                        f"stdio response timeout: phase={phase} method={method} id={req_id} "
+                        f"waited={time.monotonic() - started:.3f}s budget={budget:.3f}s "
+                        f"child_exited={exited_text} stderr_tail={tail(self.stderr_text())[-2000:]!r}",
+                        stderr=self.stderr_text(),
+                    )
+                try:
+                    obj = q.get(timeout=min(remaining, 5.0))
+                except queue.Empty:
+                    continue
+                if obj is None:
+                    _, exited_text = self._child_state()
+                    raise StepFailure(
+                        f"stdio EOF before response: phase={phase} method={method} id={req_id} "
+                        f"waited={time.monotonic() - started:.3f}s child_exited={exited_text} "
+                        f"stderr_tail={tail(self.stderr_text())[-2000:]!r}",
+                        stderr=self.stderr_text(),
+                    )
+                if "__stdio_failure__" in obj:
+                    raise StepFailure(f"{obj['__stdio_failure__']} (method={method})", stderr=self.stderr_text())
                 if "error" in obj:
                     raise StepFailure(f"{method} returned JSON-RPC error: {obj['error']}", stderr=self.stderr_text())
                 return obj.get("result")
-            self.notifications.append(obj)
+        finally:
+            with self._state_lock:
+                if self._pending.get(req_id) is q:
+                    self._pending.pop(req_id, None)
 
     def shutdown_and_wait(self, timeout=30):
         result = self.call(99, "shutdown", None, timeout=timeout)
@@ -226,18 +318,9 @@ class StdioSession:
         except subprocess.TimeoutExpired as exc:
             raise StepFailure("djg serve did not exit within timeout after shutdown/stdin EOF", stderr=self.stderr_text()) from exc
         self.reader_thread.join(timeout=5)
-        # 排空剩余行，验证全部仍是合法 JSON 帧，无尾部非协议输出。
-        while True:
-            try:
-                line = self.lines.get_nowait()
-            except queue.Empty:
-                break
-            if line is None:
-                continue
-            obj = json.loads(line)
-            if not isinstance(obj, dict) or obj.get("jsonrpc") != "2.0":
-                raise StepFailure(f"invalid trailing stdio frame: {line[:200]!r}", stderr=self.stderr_text())
-            self.stdout_seen.append(obj)
+        for obj in list(self.stdout_seen):
+            if not isinstance(obj, dict) or obj.get("jsonrpc") != "2.0" or "__stdio_failure__" in obj:
+                raise StepFailure(f"invalid trailing stdio frame: {str(obj)[:200]!r}", stderr=self.stderr_text())
         if rc != 0:
             raise StepFailure(f"djg serve exited with {rc} after shutdown", stderr=self.stderr_text())
         return rc
@@ -258,6 +341,14 @@ class StdioSession:
                     self.proc.wait(timeout=5)
                 except OSError:
                     pass
+        for stream in (self.proc.stdout, self.proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        self.reader_thread.join(timeout=2)
+        self.err_thread.join(timeout=2)
 
 
 def step_sdk_stdio(ctx):
@@ -270,7 +361,10 @@ def step_sdk_stdio(ctx):
 
     client = StdioSession([binary, "serve"], ctx["env"]("home-stdio"), stdio_cwd)
     try:
-        init = client.call(1, "initialize", {"protocol_version": {"major": 1, "minor": 0}, "client_name": "release-smoke"})
+        init = client.call(
+            1, "initialize", {"protocol_version": {"major": 1, "minor": 0}, "client_name": "release-smoke"},
+            timeout=ctx.get("initialize_timeout", 60.0), phase="initialize",
+        )
         if not isinstance(init, dict) or "protocol_version" not in init or not isinstance(init.get("capabilities"), list):
             raise StepFailure(f"invalid initialize result: {init!r}", stderr=client.stderr_text())
         if "ping" not in init["capabilities"]:
@@ -315,9 +409,320 @@ def step_bindings_sdk(ctx):
     return f"bindings/test_sdk.py passed ({len(out.splitlines())} output lines)"
 
 
+PY_HANDSHAKE_PROBE = r'''
+import asyncio
+import os
+from pathlib import Path
+import shutil
+import sys
+import time
+
+sys.path.insert(0, os.environ["SDK_PYTHON_PATH"])
+from dajieguo_sdk import Client, TimeoutError as DjgTimeoutError  # noqa: E402
+
+
+def make_launcher(fake_script, work_dir):
+    py = sys.executable
+    if os.name == "nt":
+        script = Path(work_dir) / "fake_stdio_server.py"
+        shutil.copy2(fake_script, script)
+        launcher = Path(work_dir) / "fake-djg.cmd"
+        launcher.write_bytes(f'@echo off\r\n"{py}" "{script}" %*\r\n'.encode("utf-8"))
+    else:
+        launcher = Path(work_dir) / "fake-djg"
+        launcher.write_text(f'#!/bin/sh\nexec "{py}" "{fake_script}" "$@"\n', encoding="utf-8")
+        launcher.chmod(0o755)
+    return launcher
+
+
+async def main():
+    binary, fake_script, rounds_s, work_dir = sys.argv[1:5]
+    rounds = int(rounds_s)
+    home = Path(work_dir) / "home"
+    home.mkdir(parents=True, exist_ok=True)
+    env = {"DAJIEGUO_HOME": str(home)}
+    max_init_ms = 0.0
+
+    for _ in range(rounds):
+        t0 = time.monotonic()
+        c = await Client.connect(work_dir, executable=binary, env=env, timeout=5.0, initialize_timeout=30.0)
+        max_init_ms = max(max_init_ms, (time.monotonic() - t0) * 1000)
+        if not await c.ping():
+            raise RuntimeError("real djg ping failed")
+        await c.close()
+    batch = await asyncio.gather(*(
+        Client.connect(work_dir, executable=binary, env=env, timeout=5.0, initialize_timeout=30.0)
+        for _ in range(min(max(rounds, 4), 24))
+    ))
+    await asyncio.gather(*(c.close() for c in batch))
+
+    launcher = make_launcher(fake_script, work_dir)
+
+    slow = await Client.connect(
+        work_dir, executable=launcher, env={"FAKE_MODE": "slow_init_ok"}, timeout=0.25, initialize_timeout=10.0
+    )
+    if not await slow.ping(timeout=1.0):
+        raise RuntimeError("slow_init_ok ping failed")
+    await slow.close()
+
+    t0 = time.monotonic()
+    try:
+        await Client.connect(
+            work_dir, executable=launcher, env={"FAKE_MODE": "init_hang"},
+            timeout=5.0, initialize_timeout=3.0,
+        )
+    except DjgTimeoutError as e:
+        msg = str(e)
+        if e.phase != "initialize" or "phase=initialize" not in msg or "child_exited=false" not in msg or "marker-123" not in msg:
+            raise RuntimeError(f"bad initialize timeout message: {msg}") from e
+        if time.monotonic() - t0 > 4.0:
+            raise RuntimeError("initialize timeout did not fire on initialize budget") from e
+    else:
+        raise RuntimeError("expected initialize timeout")
+
+    normal = await Client.connect(
+        work_dir, executable=launcher, env={"FAKE_MODE": "unresponsive"}, timeout=2.0, initialize_timeout=5.0
+    )
+    try:
+        await normal.ping(timeout=0.15)
+        raise RuntimeError("expected request timeout")
+    except DjgTimeoutError as e:
+        if e.phase != "request" or "phase=request" not in str(e):
+            raise RuntimeError(f"bad request timeout phase: {e}") from e
+    finally:
+        await normal.close()
+
+    flooded = await asyncio.gather(*(
+        Client.connect(
+            work_dir, executable=launcher, env={"FAKE_MODE": "stderr_flood"},
+            timeout=5.0, initialize_timeout=20.0,
+        )
+        for _ in range(4)
+    ))
+    await asyncio.gather(*(c.close() for c in flooded))
+    print(f"BINDINGS_HANDSHAKE_PY PASS rounds={rounds} max_init_ms={max_init_ms:.1f}", flush=True)
+
+
+asyncio.run(main())
+'''
+
+GO_HANDSHAKE_PROBE = r'''
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+
+	dajieguo "github.com/dajieguo-dev/dajieguo/bindings/go"
+)
+
+func makeLauncher(fakeScript, dir string) string {
+	py := os.Getenv("PYTHON")
+	if py == "" {
+		py = "python3"
+	}
+	if runtime.GOOS == "windows" {
+		p := filepath.Join(dir, "fake-djg.cmd")
+		_ = os.WriteFile(p, []byte(fmt.Sprintf("@echo off\r\n\"%s\" \"%s\" %%*\r\n", py, fakeScript)), 0700)
+		return p
+	}
+	p := filepath.Join(dir, "fake-djg")
+	_ = os.WriteFile(p, []byte(fmt.Sprintf("#!/bin/sh\nexec \"%s\" \"%s\" \"$@\"\n", py, fakeScript)), 0700)
+	return p
+}
+
+func main() {
+	if len(os.Args) < 6 {
+		fmt.Fprintln(os.Stderr, "usage: probe <djg> <fake_script> <rounds> <work_dir> <python>")
+		os.Exit(2)
+	}
+	bin, fakeScript, rounds := os.Args[1], os.Args[2], 5
+	_, _ = fmt.Sscanf(os.Args[3], "%d", &rounds)
+	workDir := os.Args[4]
+	home := filepath.Join(workDir, "go-home")
+	_ = os.MkdirAll(home, 0700)
+
+	for i := 0; i < rounds; i++ {
+		c, err := dajieguo.Connect(context.Background(), dajieguo.Options{
+			Workspace: workDir, Executable: bin, Timeout: 5 * time.Second, InitializeTimeout: 30 * time.Second,
+			Env: []string{"DAJIEGUO_HOME=" + home},
+		})
+		if err != nil {
+			panic(fmt.Sprintf("real sequential handshake %d failed: %v", i, err))
+		}
+		c.Close()
+	}
+	var wg sync.WaitGroup
+	errCh := make(chan error, 24)
+	for i := 0; i < 24; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c, err := dajieguo.Connect(context.Background(), dajieguo.Options{
+				Workspace: workDir, Executable: bin, Timeout: 5 * time.Second, InitializeTimeout: 30 * time.Second,
+				Env: []string{"DAJIEGUO_HOME=" + home},
+			})
+			if err != nil {
+				errCh <- err
+				return
+			}
+			c.Close()
+			errCh <- nil
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		if err != nil {
+			panic(fmt.Sprintf("real concurrent handshake failed: %v", err))
+		}
+	}
+
+	launcher := makeLauncher(fakeScript, workDir)
+
+	slow, err := dajieguo.Connect(context.Background(), dajieguo.Options{
+		Workspace: workDir, Executable: launcher, Timeout: 250 * time.Millisecond, InitializeTimeout: 10 * time.Second,
+		Env: []string{"FAKE_MODE=slow_init_ok"},
+	})
+	if err != nil {
+		panic(fmt.Sprintf("slow_init_ok should succeed with separate initialize budget: %v", err))
+	}
+	slow.Close()
+
+	t0 := time.Now()
+	_, err = dajieguo.Connect(context.Background(), dajieguo.Options{
+		Workspace: workDir, Executable: launcher, Timeout: 5 * time.Second, InitializeTimeout: 3 * time.Second,
+		Env: []string{"FAKE_MODE=init_hang"},
+	})
+	var te *dajieguo.TimeoutError
+	if err == nil || !errors.As(err, &te) {
+		panic(fmt.Sprintf("expected initialize TimeoutError, got %v", err))
+	}
+	if te.Phase != "initialize" || !strings.Contains(te.Message, "phase=initialize") ||
+		!strings.Contains(te.Message, "child_exited=false") || !strings.Contains(te.Message, "marker-123") ||
+		time.Since(t0) > 4*time.Second {
+		panic(fmt.Sprintf("bad initialize timeout diagnostics: %+v", te))
+	}
+
+	normal, err := dajieguo.Connect(context.Background(), dajieguo.Options{
+		Workspace: workDir, Executable: launcher, Timeout: 2 * time.Second, InitializeTimeout: 5 * time.Second,
+		Env: []string{"FAKE_MODE=unresponsive"},
+	})
+	if err != nil {
+		panic(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	_, err = normal.Ping(ctx)
+	cancel()
+	var rpte *dajieguo.TimeoutError
+	if !errors.As(err, &rpte) || rpte.Phase != "request" {
+		panic(fmt.Sprintf("expected request phase timeout, got %v", err))
+	}
+	normal.Close()
+
+	var floodWg sync.WaitGroup
+	floodErr := make(chan error, 4)
+	for i := 0; i < 4; i++ {
+		floodWg.Add(1)
+		go func() {
+			defer floodWg.Done()
+			c, ferr := dajieguo.Connect(context.Background(), dajieguo.Options{
+				Workspace: workDir, Executable: launcher, Timeout: 5 * time.Second, InitializeTimeout: 20 * time.Second,
+				Env: []string{"FAKE_MODE=stderr_flood"},
+			})
+			if ferr != nil {
+				floodErr <- ferr
+				return
+			}
+			c.Close()
+			floodErr <- nil
+		}()
+	}
+	floodWg.Wait()
+	close(floodErr)
+	for ferr := range floodErr {
+		if ferr != nil {
+			panic(fmt.Sprintf("stderr flood handshake failed: %v", ferr))
+		}
+	}
+	fmt.Printf("BINDINGS_HANDSHAKE_GO PASS rounds=%d\n", rounds)
+}
+'''
+
+
+def step_bindings_handshake(ctx):
+    binary = ctx["target"] / "debug" / f"djg{EXE_SUFFIX}"
+    if not binary.is_file():
+        raise StepFailure(f"djg binary not found for binding handshake: {binary}")
+    fake_script = ROOT / "bindings/fixtures/fake_stdio_server.py"
+    rounds = int(ctx.get("handshake_rounds", 5))
+    work_py = ctx["root"] / "binding-hs-py"
+    work_go = ctx["root"] / "binding-hs-go"
+    work_py.mkdir(parents=True, exist_ok=True)
+    work_go.mkdir(parents=True, exist_ok=True)
+
+    env_py = ctx["env"]("home-binding-hs-py")
+    env_py["SDK_PYTHON_PATH"] = str(ROOT / "bindings/python")
+    out_py, _ = run_checked(
+        [sys.executable, "-B", "-c", PY_HANDSHAKE_PROBE, str(binary), str(fake_script), str(rounds), str(work_py)],
+        env_py, ROOT, 600, marker="BINDINGS_HANDSHAKE_PY PASS", label="Python binding handshake probe",
+    )
+
+    go_dir = work_go / "mod"
+    go_dir.mkdir(parents=True, exist_ok=True)
+    go_mod = (
+        "module djg_binding_hs_probe\n\n"
+        "go 1.22\n\n"
+        "require github.com/dajieguo-dev/dajieguo/bindings/go v0.0.0\n\n"
+        f"replace github.com/dajieguo-dev/dajieguo/bindings/go => {(ROOT / 'bindings/go').resolve()}\n"
+    )
+    (go_dir / "go.mod").write_text(go_mod, encoding="utf-8")
+    (go_dir / "main.go").write_text(GO_HANDSHAKE_PROBE, encoding="utf-8")
+    probe_bin = work_go / f"go-probe{EXE_SUFFIX}"
+    env_go = ctx["env"]("home-binding-hs-go")
+    env_go["GOPROXY"] = "off"
+    env_go["PYTHON"] = sys.executable
+    # 复用调用方 Go 编译缓存加速；缓存目录只读/增量编译，数据目录仍为临时目录。
+    real_home = pathlib.Path(os.environ.get("HOME") or str(Path.home()))
+    if os.environ.get("GOCACHE"):
+        env_go["GOCACHE"] = os.environ["GOCACHE"]
+    elif (real_home / "Library/Caches/go-build").is_dir():
+        env_go["GOCACHE"] = str(real_home / "Library/Caches/go-build")
+    elif (real_home / ".cache/go-build").is_dir():
+        env_go["GOCACHE"] = str(real_home / ".cache/go-build")
+    if os.environ.get("GOPATH"):
+        env_go["GOPATH"] = os.environ["GOPATH"]
+    elif (real_home / "go").is_dir():
+        env_go["GOPATH"] = str(real_home / "go")
+    if os.environ.get("GOMODCACHE"):
+        env_go["GOMODCACHE"] = os.environ["GOMODCACHE"]
+    run_checked(
+        ["go", "build", "-o", str(probe_bin), "."], env_go, go_dir, CARGO_TIMEOUT,
+        label="build Go binding handshake probe",
+    )
+    out_go, _ = run_checked(
+        [str(probe_bin), str(binary), str(fake_script), str(rounds), str(work_go), sys.executable],
+        env_go, work_go, 600, marker="BINDINGS_HANDSHAKE_GO PASS", label="Go binding handshake probe",
+    )
+    py_line = next((l for l in out_py.splitlines() if l.startswith("BINDINGS_HANDSHAKE_PY PASS")), "py pass")
+    go_line = next((l for l in out_go.splitlines() if l.startswith("BINDINGS_HANDSHAKE_GO PASS")), "go pass")
+    return f"{py_line}; {go_line}; fake stderr-flood/slow-init/init-hang/request-timeout all verified"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--no-build", action="store_true", help="reuse compiled binaries instead of running cargo build")
+    parser.add_argument(
+        "--handshake-rounds", type=int, default=5,
+        help="bindings-handshake 串行真子进程握手轮数（默认 5，压测可传 20-50），另含并发批次与模拟异常握手",
+    )
     parser.add_argument("--keep", action="store_true", help="keep temporary directories for debugging instead of cleaning")
     parser.add_argument(
         "--with-bindings-sdk", action="store_true",
@@ -344,13 +749,17 @@ def main():
             env_cache[name] = clean_env(home_dir, fake_home)
         return env_cache[name]
 
-    ctx = {"root": tmp_root, "target": target_dir(), "no_build": args.no_build, "env": env_for}
+    ctx = {
+        "root": tmp_root, "target": target_dir(), "no_build": args.no_build, "env": env_for,
+        "handshake_rounds": max(1, args.handshake_rounds), "initialize_timeout": 60.0,
+    }
 
     steps = [
         ("model-offline", step_model_offline),
         ("storage-cleanup", step_storage_cleanup),
         ("unattended-shipping", step_unattended),
         ("sdk-stdio", step_sdk_stdio),
+        ("bindings-handshake", step_bindings_handshake),
     ]
     if args.with_bindings_sdk:
         steps.append(("bindings-sdk", step_bindings_sdk))

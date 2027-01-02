@@ -37,6 +37,8 @@ pub struct App {
     pub permissions: Arc<PermissionHook>,
     /// MCP 外部服务：设置页看状态、重启，退出时停掉它们都走它。
     pub mcp: Arc<crate::mcp::McpHost>,
+    /// 本地模型 API 网关：默认关闭，开启后供其他软件调用本软件配置的模型。
+    pub gateway: Arc<crate::gateway::GatewayHost>,
     /// 网络访问监控记录器（默认关闭，开启后记录全部网络请求）。
     pub netlog: Arc<crate::netlog::NetworkLog>,
     /// 运行操作审计记录器（默认关闭，开启后记录工具调用、权限审批、配置变更与系统事件）。
@@ -127,10 +129,13 @@ pub fn boot_with_plugins(paths: AppPaths, rt: tokio::runtime::Handle, plugins: A
         let catalog = skills.clone();
         sync.set_skills_invalidate(std::sync::Arc::new(move || catalog.invalidate()));
     }
+    let gateway =
+        crate::gateway::GatewayHost::new(harness.clone(), config.clone(), billing.clone(), &paths, rt.clone());
     // 开着的服务现在就启动；总开关默认关，什么都不会发生
     if permissions.has_mcp() {
         mcp.reconcile();
     }
+    gateway.reconcile();
     Ok(App {
         community: services.community,
         harness,
@@ -144,6 +149,7 @@ pub fn boot_with_plugins(paths: AppPaths, rt: tokio::runtime::Handle, plugins: A
         workbench,
         permissions,
         mcp,
+        gateway,
         netlog,
         auditlog,
         prices,
@@ -152,14 +158,16 @@ pub fn boot_with_plugins(paths: AppPaths, rt: tokio::runtime::Handle, plugins: A
     })
 }
 
-/// stdio 预览只接收本进程新建的内存会话。复用接收方、模型、权限和账本，
-/// 不注册工具、工作区提示、外部服务或桌面生命周期任务。
+/// stdio 预览会话落盘到 `sessions_dir()`，支持进程重启后恢复历史与终态。
+/// 复用接收方、模型、权限和账本，不注册工具、工作区提示、外部服务或桌面生命周期任务。
 pub fn headless(paths: AppPaths, rt: tokio::runtime::Handle) -> djg_core::Result<Harness> {
     paths.ensure().map_err(|e| djg_core::Error::msg(e.to_string()))?;
+    let store =
+        crate::store_jsonl::JsonlStore::new(paths.sessions_dir()).map_err(|e| djg_core::Error::msg(e.to_string()))?;
     let config = ConfigStore::open(paths.clone());
     let workbench = crate::workbench::Workbench::open(&paths);
     let permissions = Arc::new(PermissionHook::new(config.clone()));
-    let b = Harness::builder(rt);
+    let b = Harness::builder(rt).store(Arc::new(store));
     let billing = crate::billing::BillingLedger::new(config.clone(), workbench.clone())
         .with_bus(b.bus())
         .with_price_catalog(crate::pricing::PriceCatalog::bundled());

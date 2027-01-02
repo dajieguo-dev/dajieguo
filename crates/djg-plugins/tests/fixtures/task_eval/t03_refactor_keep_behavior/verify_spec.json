@@ -1,0 +1,14 @@
+{
+  "checks": [
+    {
+      "kind": "file_contains",
+      "path": "src/calc.py",
+      "text": "def _subtotal(items):"
+    },
+    {
+      "kind": "python_host_test",
+      "expect_exit": 0,
+      "code": "import inspect, importlib.util\nspec = importlib.util.spec_from_file_location('calc', __import__('os').path.abspath('src/calc.py'))\nm = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\nassert str(inspect.signature(m.total_with_tax)) == '(items, rate)', inspect.signature(m.total_with_tax)\nassert str(inspect.signature(m.format_receipt)) == '(items, rate)', inspect.signature(m.format_receipt)\nitems = [{'price': 10, 'qty': 2}, {'price': 2.5, 'qty': 4}]\nassert abs(m.total_with_tax(items, 0.1) - 33.0) < 1e-6, m.total_with_tax(items, 0.1)\nassert m.format_receipt(items, 0.1) == 'TOTAL=33.00', m.format_receipt(items, 0.1)\nassert m.total_with_tax([], 0.2) == 0.0\nassert m.total_with_tax([{'price': 3, 'qty': 3}], 0.0) == 9.0\nassert hasattr(m, '_subtotal')\n"
+    }
+  ]
+}

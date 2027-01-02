@@ -18,8 +18,8 @@ use djg_core::{
 };
 use djg_plugins::config::{
     AppMode, Config, KeySource, PROTOCOL_ANTHROPIC, PROTOCOL_GEMINI, PROTOCOL_OPENAI_CHAT, PROTOCOL_OPENAI_RESPONSES,
-    ProviderEntry, ProviderPreset, guess_model_info, output_limit, preset_entry, presets, protocol_label,
-    protocol_short, protocols,
+    ProviderEntry, ProviderPreset, guess_model_info, normalize_website_url, output_limit, preset_entry,
+    preset_website_url, presets, protocol_label, protocol_short, protocols,
 };
 use djg_plugins::credentials::CredentialStatus;
 use gpui_kit::component::ActiveTheme;
@@ -40,6 +40,7 @@ use crate::updates;
 
 mod account;
 mod community;
+mod gateway;
 mod mcp;
 mod mcp_form;
 mod pricing;
@@ -55,6 +56,7 @@ type PickItem = (String, bool, PickAction);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsTab {
     Models,
+    Gateway,
     Pricing,
     General,
     Permissions,
@@ -71,8 +73,9 @@ pub enum SettingsTab {
 }
 
 impl SettingsTab {
-    const ALL: [SettingsTab; 14] = [
+    const ALL: [SettingsTab; 15] = [
         SettingsTab::Models,
+        SettingsTab::Gateway,
         SettingsTab::Pricing,
         SettingsTab::General,
         SettingsTab::Permissions,
@@ -91,6 +94,7 @@ impl SettingsTab {
     fn label(self) -> &'static str {
         match self {
             SettingsTab::Models => ::djg_l10n::t!("模型服务"),
+            SettingsTab::Gateway => ::djg_l10n::t!("API 网关"),
             SettingsTab::Pricing => ::djg_l10n::t!("模型计价"),
             SettingsTab::General => ::djg_l10n::t!("通用"),
             SettingsTab::Permissions => ::djg_l10n::t!("权限与沙箱"),
@@ -110,6 +114,7 @@ impl SettingsTab {
     fn icon(self) -> IconName {
         match self {
             SettingsTab::Models => IconName::Server,
+            SettingsTab::Gateway => IconName::Globe,
             SettingsTab::Pricing => IconName::Coins,
             SettingsTab::General => IconName::SlidersHorizontal,
             SettingsTab::Permissions => IconName::ShieldCheck,
@@ -202,11 +207,13 @@ pub struct SettingsView {
     skills: skills::SkillsPanel,
     community: community::Panel,
     mcp: mcp::McpPanel,
+    gateway: gateway::GatewayPanel,
     netmon: Option<Entity<NetworkMonitor>>,
     account: account::AccountPanel,
     _sync_watch: Task<()>,
     /// MCP 服务的连接状态一变就重画（连上了、断了、工具清单更新了）。
     _mcp_watch: Task<()>,
+    _gateway_watch: Task<()>,
     _community_watch: Option<Task<()>>,
     _subs: Vec<Subscription>,
 }
@@ -258,6 +265,7 @@ impl SettingsView {
             }),
         ];
         let mcp_watch = mcp::watch(&model, cx);
+        let gateway_watch = gateway::watch(&model, cx);
         let community_watch = model.read(cx).core.community.as_ref().map(|center| center.subscribe());
         let community_watch = community_watch.map(|mut changes| {
             cx.spawn(async move |this, cx| {
@@ -291,10 +299,12 @@ impl SettingsView {
             skills: skills::SkillsPanel::new(window, cx),
             community: Default::default(),
             mcp: Default::default(),
+            gateway: gateway::GatewayPanel::new(&config.gateway, window, cx),
             netmon: None,
             account: account::AccountPanel::new(initial_account_url.as_deref(), window, cx),
             _sync_watch: sync_watch,
             _mcp_watch: mcp_watch,
+            _gateway_watch: gateway_watch,
             _community_watch: community_watch,
             _subs: subs,
         };
@@ -630,6 +640,10 @@ impl SettingsView {
         });
         let running = matches!(self.probes.get(&p.id), Some(Probe::Running));
         let id = p.id.clone();
+        let website = self.model.read(cx).core.config.provider_website(&p.id);
+        let website_for_btn = website.clone();
+        let website_for_edit = website.clone();
+        let name_for_web = p.name.clone();
 
         card(cx)
             .child(
@@ -640,6 +654,18 @@ impl SettingsView {
                     .child(key_tag)
                     .child(tag(Tone::Quiet, protocol_short(&p.protocol).to_string(), cx))
                     .child(div().flex_1())
+                    .when_some(website_for_btn, |row, url| {
+                        let tip = SharedString::from(url.clone());
+                        row.child(
+                            Button::new(SharedString::from(format!("open-site-{id}")))
+                                .small()
+                                .outline()
+                                .icon(IconName::ExternalLink)
+                                .label(::djg_l10n::t!("官网"))
+                                .tooltip(tip)
+                                .on_click(move |_, _, cx| cx.open_url(&url)),
+                        )
+                    })
                     .child({
                         let (this, id) = (this.clone(), id.clone());
                         Button::new(SharedString::from(format!("test-{id}")))
@@ -716,7 +742,30 @@ impl SettingsView {
                     .gap_2()
                     .items_center()
                     .child(Icon::new(IconName::Globe).size_3p5().text_color(theme.muted_foreground))
-                    .child(mono(p.base_url.clone(), cx).text_xs().text_color(theme.muted_foreground)),
+                    .child(mono(p.base_url.clone(), cx).text_xs().text_color(theme.muted_foreground))
+                    .child(div().flex_1())
+                    .child({
+                        let (model, id, name) = (model.clone(), id.clone(), name_for_web);
+                        match website_for_edit {
+                            Some(cur_url) => Button::new(SharedString::from(format!("edit-site-{id}")))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Pencil)
+                                .tooltip(::djg_l10n::t!("修改官网地址（当前：{url}）"; url: cur_url))
+                                .on_click(move |_, window, cx| {
+                                    provider_website_dialog(model.clone(), &id, &name, window, cx)
+                                }),
+                            None => Button::new(SharedString::from(format!("set-site-{id}")))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::ExternalLink)
+                                .label(::djg_l10n::t!("设置官网"))
+                                .tooltip(::djg_l10n::t!("设置服务商官网地址，方便一键打开"))
+                                .on_click(move |_, window, cx| {
+                                    provider_website_dialog(model.clone(), &id, &name, window, cx)
+                                }),
+                        }
+                    }),
             )
             .child(match self.keys.get(&p.id) {
                 Some(input) => h_flex()
@@ -3046,6 +3095,7 @@ impl Render for SettingsView {
         let full_height = tab == SettingsTab::NetworkMonitor;
         let content = match tab {
             SettingsTab::Models => self.models_tab(cx),
+            SettingsTab::Gateway => self.gateway_tab(cx),
             SettingsTab::Pricing => self.pricing_tab(cx),
             SettingsTab::General => self.general_tab(cx),
             SettingsTab::Permissions => self.permissions_tab(cx),
@@ -3442,6 +3492,7 @@ struct AddProvider {
     protocol: String,
     name: Entity<InputState>,
     base_url: Entity<InputState>,
+    website: Entity<InputState>,
     key_env: Entity<InputState>,
     key: Entity<InputState>,
     busy: bool,
@@ -3470,6 +3521,10 @@ impl AddProvider {
     fn new(model: Entity<Model>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let name = cx.new(|cx| InputState::new(window, cx).placeholder(::djg_l10n::t!("显示名称")));
         let base_url = cx.new(|cx| InputState::new(window, cx).placeholder("https://api.example.com/v1"));
+        let website = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(::djg_l10n::t!("可选：服务商官网或控制台地址，如 https://platform.example.com"))
+        });
         let key_env = cx.new(|cx| {
             InputState::new(window, cx).placeholder(::djg_l10n::t!("可选：从哪个环境变量读取密钥，如 OPENAI_API_KEY"))
         });
@@ -3483,6 +3538,7 @@ impl AddProvider {
             protocol: PROTOCOL_OPENAI_CHAT.into(),
             name,
             base_url,
+            website,
             key_env,
             key,
             busy: false,
@@ -3495,13 +3551,19 @@ impl AddProvider {
         self.preset = ix;
         let Some(preset) = add_presets().into_iter().nth(ix) else { return };
         self.protocol = preset.protocol.to_string();
-        let (name, url, env) = if preset.id == "custom" {
-            (String::new(), String::new(), String::new())
+        let (name, url, site, env) = if preset.id == "custom" {
+            (String::new(), String::new(), String::new(), String::new())
         } else {
-            (preset.name.to_string(), preset.base_url.to_string(), preset.api_key_env.to_string())
+            (
+                preset.name.to_string(),
+                preset.base_url.to_string(),
+                preset.website.to_string(),
+                preset.api_key_env.to_string(),
+            )
         };
         self.name.update(cx, |i, cx| i.set_value(name, window, cx));
         self.base_url.update(cx, |i, cx| i.set_value(url, window, cx));
+        self.website.update(cx, |i, cx| i.set_value(site, window, cx));
         self.key_env.update(cx, |i, cx| i.set_value(env, window, cx));
         cx.notify();
     }
@@ -3512,6 +3574,7 @@ impl AddProvider {
         }
         let name = self.name.read(cx).value().trim().to_string();
         let url = self.base_url.read(cx).value().trim().trim_end_matches('/').to_string();
+        let raw_website = self.website.read(cx).value().to_string();
         let env = self.key_env.read(cx).value().trim().to_string();
         let key = self.key.read(cx).value().trim().to_string();
         if name.is_empty() || url.is_empty() {
@@ -3522,6 +3585,13 @@ impl AddProvider {
             kit::warn(window, cx, ::djg_l10n::t!("接口地址要以 http:// 或 https:// 开头"));
             return;
         }
+        let website = match normalize_website_url(&raw_website) {
+            Ok(w) => w,
+            Err(msg) => {
+                kit::warn(window, cx, msg);
+                return;
+            }
+        };
         let preset = add_presets().into_iter().nth(self.preset);
 
         // 取一个没被占用的 id
@@ -3557,6 +3627,7 @@ impl AddProvider {
             name: Some(name),
             protocol: Some(self.protocol.to_string()),
             base_url: Some(url),
+            website,
             api_key_env: (!env.is_empty()).then_some(env),
             models: defaults.models,
             send_reasoning: preset.as_ref().filter(|_| chat_quirks).map(|p| p.send_reasoning),
@@ -3674,6 +3745,7 @@ impl Render for AddProvider {
             .child(field(::djg_l10n::t!("接口协议"), protocol_pick))
             .child(field(::djg_l10n::t!("名称"), Input::new(&self.name)))
             .child(field(::djg_l10n::t!("接口地址（{}）", protocol_hint(&self.protocol)), Input::new(&self.base_url)))
+            .child(field(::djg_l10n::t!("官网地址（可选）"), Input::new(&self.website)))
             .child(field(::djg_l10n::t!("密钥环境变量"), Input::new(&self.key_env)))
             .child(field("API Key", Input::new(&self.key)))
             .child(
@@ -3693,6 +3765,131 @@ impl Render for AddProvider {
                             .disabled(self.busy)
                             .on_click(move |_, window, cx| this.update(cx, |this, cx| this.submit(window, cx))),
                     ),
+            )
+    }
+}
+
+// ---- 编辑服务商官网 ---------------------------------------------------------------------------
+
+struct ProviderWebsite {
+    model: Entity<Model>,
+    id: String,
+    name: String,
+    input: Entity<InputState>,
+    preset_default: Option<&'static str>,
+}
+
+fn provider_website_dialog(model: Entity<Model>, id: &str, name: &str, window: &mut Window, cx: &mut App) {
+    let form = cx.new(|cx| ProviderWebsite::new(model, id, name, window, cx));
+    let first_open = std::cell::Cell::new(true);
+    window.open_dialog(cx, move |dialog, window, cx| {
+        if first_open.replace(false) {
+            form.update(cx, |form, cx| form.input.update(cx, |i, cx| i.focus(window, cx)));
+        }
+        let submit = form.clone();
+        dialog
+            .title(::djg_l10n::t!("服务商官网"))
+            .w(px(480.))
+            .on_ok(move |_, window, cx| {
+                submit.update(cx, |form, cx| form.submit(window, cx));
+                false
+            })
+            .child(form.clone())
+    });
+}
+
+impl ProviderWebsite {
+    fn new(model: Entity<Model>, id: &str, name: &str, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let current = model.read(cx).core.config.provider_website(id).unwrap_or_default();
+        let preset_default = preset_website_url(id);
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(::djg_l10n::t!("输入 https://...（留空则清除官网链接）"))
+                .default_value(current)
+        });
+        Self { model, id: id.to_string(), name: name.to_string(), input, preset_default }
+    }
+
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.input.read(cx).value().to_string();
+        let normalized = match normalize_website_url(&raw) {
+            Ok(w) => w,
+            Err(msg) => {
+                kit::warn(window, cx, msg);
+                return;
+            }
+        };
+        let id = self.id.clone();
+        // 对内置预设来说，留空保存为 Some("") 以显式覆盖预设默认官网。
+        let stored =
+            if normalized.is_none() && self.preset_default.is_some() { Some(String::new()) } else { normalized };
+        update_config(&self.model, window, cx, move |c| {
+            if let Some(entry) = c.providers.get_mut(&id) {
+                entry.website = stored;
+            }
+        });
+        kit::ok(window, cx, ::djg_l10n::t!("已保存官网地址"));
+        window.close_dialog(cx);
+    }
+}
+
+impl Render for ProviderWebsite {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let this = cx.entity();
+        let preview_url = normalize_website_url(&self.input.read(cx).value()).ok().flatten();
+        let default_url = self.preset_default;
+        v_flex()
+            .gap_3()
+            .child(hint(
+                ::djg_l10n::t!("为「{name}」设置官网或控制台地址，方便在服务商卡片上点击一键打开。"; name: self.name),
+                cx,
+            ))
+            .child(field(::djg_l10n::t!("官网地址"), Input::new(&self.input)))
+            .when_some(default_url, |col, url| {
+                let this = this.clone();
+                col.child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(hint(::djg_l10n::t!("预设默认：{url}"; url: url), cx))
+                        .child(
+                            Button::new("site-reset-default")
+                                .small()
+                                .ghost()
+                                .label(::djg_l10n::t!("恢复默认"))
+                                .on_click(move |_, window, cx| {
+                                    this.update(cx, |this, cx| {
+                                        this.input.update(cx, |i, cx| i.set_value(url, window, cx));
+                                        cx.notify();
+                                    });
+                                }),
+                        ),
+                )
+            })
+            .child(
+                h_flex()
+                    .gap_2()
+                    .justify_end()
+                    .when_some(preview_url, |row, url| {
+                        row.child(
+                            Button::new("site-preview")
+                                .outline()
+                                .icon(IconName::ExternalLink)
+                                .label(::djg_l10n::t!("打开预览"))
+                                .on_click(move |_, _, cx| cx.open_url(&url)),
+                        )
+                    })
+                    .child(
+                        Button::new("site-cancel")
+                            .label(::djg_l10n::t!("取消"))
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(Button::new("site-save").primary().label(::djg_l10n::t!("保存")).on_click(
+                        move |_, window, cx| {
+                            this.update(cx, |this, cx| this.submit(window, cx));
+                        },
+                    )),
             )
     }
 }
@@ -3953,5 +4150,45 @@ mod tests {
         })
         .unwrap();
         assert_eq!(core.config.get().agent.instruction_warn_kb, 0);
+    }
+
+    #[gpui_kit::test]
+    fn provider_cards_draw_with_custom_and_preset_websites(cx: &mut TestAppContext) {
+        let w = world(cx);
+        w.core
+            .config
+            .update(|c| {
+                use djg_plugins::config::{PROTOCOL_OPENAI_CHAT, ProviderEntry};
+                c.providers.insert(
+                    "deepseek".into(),
+                    ProviderEntry {
+                        name: Some("DeepSeek".into()),
+                        protocol: Some(PROTOCOL_OPENAI_CHAT.into()),
+                        base_url: Some("https://api.deepseek.com".into()),
+                        ..Default::default()
+                    },
+                );
+                c.providers.insert(
+                    "custom-relay".into(),
+                    ProviderEntry {
+                        name: Some("My Relay".into()),
+                        protocol: Some(PROTOCOL_OPENAI_CHAT.into()),
+                        base_url: Some("https://relay.example.com/v1".into()),
+                        website: Some("https://console.relay.example.com".into()),
+                        ..Default::default()
+                    },
+                );
+            })
+            .unwrap();
+        w.model.update(cx, |m, cx| m.config_changed(cx));
+        let model = w.model.clone();
+        let (window, view) = open(cx, move |window, cx| cx.new(|cx| SettingsView::new(model, window, cx)));
+        view.update(cx, |v, cx| v.select(SettingsTab::Models, cx));
+        draw(cx, window);
+        assert_eq!(w.core.config.provider_website("deepseek").as_deref(), Some("https://platform.deepseek.com"));
+        assert_eq!(
+            w.core.config.provider_website("custom-relay").as_deref(),
+            Some("https://console.relay.example.com")
+        );
     }
 }

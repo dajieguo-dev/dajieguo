@@ -189,7 +189,6 @@ pub fn recover_interrupted_tools(
         .collect();
     paths.sort();
 
-    let existing = session.events();
     let mut results = Vec::new();
     for path in paths {
         let Ok(bytes) = std::fs::read(&path) else { continue };
@@ -206,22 +205,28 @@ pub fn recover_interrupted_tools(
             continue;
         }
 
-        let has_receipt = existing.iter().any(|ev| {
-            matches!(&ev.kind, EventKind::ToolResult { call_id, .. } if *call_id == record.call_id)
-                && (record.run_id.is_none() || ev.run_id == record.run_id)
-        });
-        if has_receipt {
-            let mut closed = record.clone();
-            closed.closed = true;
-            closed.resolution = Some("already_recorded".into());
-            write_json_atomic(&path, &closed)?;
-            results.push(ToolRecoveryOutcome {
-                call_id: record.call_id.clone(),
-                tool: record.tool.clone(),
-                action: RecoveryAction::AlreadyRecorded,
-                message: ::djg_l10n::t!("回执已落盘，直接复用已确认结果，未重复执行").into(),
-            });
-            continue;
+        match session.tool_receipt_state(&record.call_id, record.run_id) {
+            // 回执已落盘：直接复用已确认结果，不核对磁盘也不重写。
+            crate::session::ReceiptState::Saved => {
+                let mut closed = record.clone();
+                closed.closed = true;
+                closed.resolution = Some("already_recorded".into());
+                write_json_atomic(&path, &closed)?;
+                results.push(ToolRecoveryOutcome {
+                    call_id: record.call_id.clone(),
+                    tool: record.tool.clone(),
+                    action: RecoveryAction::AlreadyRecorded,
+                    message: ::djg_l10n::t!("回执已落盘，直接复用已确认结果，未重复执行").into(),
+                });
+                continue;
+            }
+            // 回执只在内存里：保留意图、不补写第二条回执，等保存成功后再按回执关闭；
+            // 此刻若去核对磁盘，进程重启后内存回执消失，会留下两条互相矛盾的回执。
+            crate::session::ReceiptState::Pending => {
+                log::info!("工具 {} 的回执尚未落盘，保留写前意图待保存后核对", record.call_id);
+                continue;
+            }
+            crate::session::ReceiptState::Missing => {}
         }
 
         if !authorize(&record) {
@@ -321,6 +326,47 @@ pub fn recover_interrupted_tools(
 
 pub fn is_file_write_tool(tool: &str, kind: ToolKind) -> bool {
     tool == "write" || tool == "edit" || kind == ToolKind::Edit
+}
+
+/// 压缩交接用：列出会话里仍未关闭的写前意图（已发起、尚无完成回执的写入）。
+/// 摘要有界——最多列 8 笔，其余只报数量；压缩后模型至少知道「有写入尚未确认，先核对别重跑」。
+pub fn pending_intents_summary(artifact_dir: &Path, session_id: &str) -> Option<String> {
+    let dir = intent_dir(artifact_dir);
+    let entries = std::fs::read_dir(&dir).ok()?;
+    let mut lines: Vec<String> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|ext| ext == "json"))
+        .filter_map(|path| std::fs::read(&path).ok())
+        .filter_map(|bytes| serde_json::from_slice::<WriteIntentRecord>(&bytes).ok())
+        .filter(|r| r.session_id == session_id && !r.closed)
+        .map(|r| {
+            format!(
+                "- {} {} ({})",
+                r.call_id,
+                r.tool,
+                r.path.as_ref().map(|p| p.display().to_string()).unwrap_or_default()
+            )
+        })
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    lines.sort();
+    let total = lines.len();
+    lines.truncate(8);
+    let mut summary = ::djg_l10n::t!(
+        "待核对的写入：以下 {} 笔写入已经发起但没有完成回执，内容可能已经落盘。恢复时先用 recover 核对磁盘，不要重复执行。",
+        total
+    );
+    for line in &lines {
+        summary.push('\n');
+        summary.push_str(line);
+    }
+    if total > 8 {
+        summary.push('\n');
+        summary.push_str(&::djg_l10n::t!("另有 {} 笔未列出", total - 8));
+    }
+    Some(summary)
 }
 
 #[cfg(test)]

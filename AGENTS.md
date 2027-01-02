@@ -38,6 +38,10 @@ cargo test --workspace               # 单元测试（发布脚本会先跑）
 scripts/cargo-test.sh --workspace    # 跑测试并自动按上限清理 target/（保留活跃与近期可复用缓存）
 python3 -B scripts/smoke-scheduler.py target/debug/dajieguo --seconds 38   # 定时任务冒烟（先 cargo build -p djg-app，约 1.5 分钟）
 python3 -B scripts/release_smoke.py [--no-build]   # 发布前四合一冒烟（离线模型、存储清理、无人值守示例、stdio SDK），全程临时目录
+cargo test -p djg-plugins --test task_eval --test upgrade_from_release --test onboarding_flow   # 10 固定任务离线评测、真实 v0.25.7 数据升级、真实本地 HTTP 模型「改→看差异→还原」（kill_recovery 仅 Unix）
+python3 -B scripts/upgrade_smoke.py               # 真实旧版 v0.25.7 二进制生成数据目录 → 当前版升级冒烟（全程临时目录，--old-djg 可指定旧二进制）
+python3 -B scripts/onboarding_smoke.py            # 干净环境 CLI 安装/doctor/demo→本地模型小任务→差异与还原冒烟（--write-checklist 生成 3 人真人实测表）
+python3 -B scripts/eval_live.py --self-test       # 真实模型基线 runner 离线自测；真实跑加 --model/--base-url/--api-key-env，结果写指定报告文件
 cargo run -p djg-plugins --example storage_bench -- --sessions 10000 --files 100000   # 大规模存储扫描基准（默认自清理临时数据）
 ```
 
@@ -50,6 +54,7 @@ cargo run -p djg-plugins --example storage_bench -- --sessions 10000 --files 100
 - **不碰真实数据 `~/.dajieguo`**（含会话与 API Key）；开发测试用 `DAJIEGUO_HOME=/tmp/xxx`（`scripts/cargo-test.sh` 未设时自动用临时目录并在结束后删除）。
 - **编译产物清理**：Cargo 1.101 新布局产物在 `target/<profile>/build/<包>/<哈希>/`，旧 `deps/`、`.fingerprint/` 与旧哈希单元目录 Cargo 不会及时回收，容易涨到近百 GB。用 `scripts/cargo-test.sh` 跑测试（结束自动调 `scripts/target_clean.py`，用 `cargo --message-format=json` 精确保护活跃单元及 build-script `out_dir`，另保留最近 `DJG_CLEAN_KEEP_HOURS`（默认 4）小时与每组最新 `keep_variants`（默认 2）个变体，60 分钟内改动为硬保护窗口；旧 `deps` 等遗留默认超 6 小时清除；`incremental` 子预算默认 8 GiB；总量上限 `DJG_TARGET_MAX_GB` 默认 30 GiB、超限时按 LRU 回收到 0.85 低水位）。手动预览/清理：`python3 -B scripts/target_clean.py --dry-run` / 去掉 `--dry-run`；`DJG_SKIP_CLEAN=1` 跳过收尾清理；`python3 -B scripts/test_target_clean.py` 跑清理器自身单测。勿用 `cargo clean` 清共享工作区。
 - **禁用 `git stash`**。可能多助手并发改同一工作区：改前重读文件，勿回退他人改动，只提交自己的部分。
+- **任务评测与微基准区分**：`benchmarks/strategy-bench` 只做主循环策略性能/开销微基准，不能单独作为无人值守任务策略或默认参数优劣的证据；任务级结论以 `crates/djg-plugins/tests/task_eval.rs` 的 10 个固定任务和真实模型基线报告为准。未实际跑过真实模型时不编造基线通过率或成本。
 - **测试脚本/临时文件用完即删**，放 `/tmp`；除非用户要求，不主动写文档。
 - **GitHub Actions 触发约定**：`ci.yml` 监听 `main` 的 `push`/`pull_request` 及手动触发；`release.yml` 监听 `v*` tag 推送及手动触发；`windows.yml` 仅手动触发及被 `release.yml` 通过 `workflow_call` 复用。不要添加 `schedule` 等定时触发器。
 - **GitHub Actions 触发后必须定时复查最终结果**：推送 `main`、`v*` tag 或手动触发 `ci.yml` / `release.yml` / `windows.yml` 后，不得在看到 `queued`/`in_progress` 就结束；必须立即设置定时检查任务（用助手自身的定时器/周期任务，勿用 shell `sleep`）跟踪对应 `gh run view <id>`，直到全部 job 结束并核对最终结论；若任意 job 失败，拉取 `gh run view <id> --log-failed` 定位根因。
@@ -99,36 +104,66 @@ macOS「屏幕录制」「辅助功能」授权**按发起进程记账**。截�
 
 五个目标：`macos-arm64`、`macos-x64`、`windows-x64`、`linux-x64`、`linux-arm64`。三平台并行（macOS 约 12 min 等公证；Windows 在 GitHub Actions 约 20–30 min；Linux 在 Docker，跨架构模拟较慢）。**放到后台跑并轮询输出**；推送发布提交后可先 `gh workflow run windows.yml --ref main` 预热 Windows 编译。
 
+正式发行（`channel=release`）顺序：**推 main 并等该提交 `ci.yml` 全绿 → 推 `vX.Y.Z` tag（或手动选 `channel=release`）→ `preflight` 前置门禁 → 五平台并行构建 → `publish` 全部上传草稿并回下载验收 → 最后一步 `--draft=false` 发布 → 匿名线上验收**。
+
 ```bash
-scripts/version.sh set 0.8.0         # 唯一版本源：改根 Cargo.toml 并同步 Cargo.lock（也支持 bump patch|minor|major）
+scripts/version.sh set 0.8.0         # 唯一版本源：改根 Cargo.toml 并同步 Cargo.lock（只支持稳定 X.Y.Z 发版）
 # 写好 packaging/release-notes/0.8.0.html（更新窗口与 GitHub Release 说明都会使用）
 python3 -B scripts/l10n.py check
 git add Cargo.toml Cargo.lock packaging/release-notes/0.8.0.html && git commit -m "Dajieguo 0.8.0"
-git push origin main                 # Windows CI 编译的是推上去的提交（推前扫密钥）
-# 推送 v<版本> tag 触发 .github/workflows/release.yml 自动构建 5 平台并发布 GitHub Release
+git push origin main                 # 必须先推 main，让 ci.yml 在该提交上跑出绿灯
+# 等目标提交 ci.yml（含 Windows）全部成功后，再推 v<版本> tag 触发正式发行
 git tag v0.8.0 && git push origin v0.8.0
 ```
 
-GitHub Actions 发版（`.github/workflows/release.yml`）可选 Secrets：
-- macOS 签名与公证（齐全且存在 `packaging/release-notes/<版本>.html` 时自动启用 `--sparkle`；缺失则自动降级为 ad-hoc 签名打 `.dmg`）：`APPLE_CERTIFICATE`、`APPLE_CERTIFICATE_PASSWORD`、`APPLE_SIGNING_IDENTITY`（可选），以及公证凭据二选一：`APPLE_API_KEY` + `APPLE_API_ISSUER` + `APPLE_API_KEY_BASE64`，或 `APPLE_ID` + `APPLE_PASSWORD` + `APPLE_TEAM_ID`。
-- Sparkle 更新源签名（可选）：`SPARKLE_PRIVATE_KEY`（通过 stdin 传给 `sign_update --ed-key-file -`，不落盘）；配置后 `release.yml` 会同时生成并上传 `appcast-arm64.xml` / `appcast-x64.xml`；各平台 `<target>.json` 由 `scripts/generate-release-feeds.py` 自动生成并上传至 GitHub Release。
-- Cloudflare 域名转发与代理：`packaging/release-proxy/`（`dajieguo-releases` Worker）使用 `cd packaging/release-proxy && cf build && cf deploy` 部署，将 `dajieguo.dev/releases/*`、`dajieguo.dev/download/*`（及 `www.`）和 `download.dajieguo.dev/*` 转发到 GitHub Releases（安装包由 Worker 服务端拉取流式回传 `200`/`206`，不 302 跳 GitHub），未发布到 GitHub 的旧版本/元数据自动回退原 `dajieguo-site` 与 R2。
-- 推送带预发布后缀的 tag（如 `v0.8.0-rc.1`）会自动标记为 GitHub Pre-release；也可手动触发 `release.yml` 并选择 `draft` / `prerelease`。
+### 正式发行（`channel=release`）与手动安装构建（`channel=manual`）
+
+- **触发与渠道**：推 `v*` tag 一律按 `release` 处理，tag 必须严格等于 `v<根 Cargo.toml 版本>` 且版本号只能是 `X.Y.Z`（不支持 `vX.Y.Z-rc.1` 后缀 tag）。`workflow_dispatch` 新增 `channel` 选择（`release` / `manual`，默认 `manual`），保持推 tag 为正式 release 不变。
+- **正式发行 Secrets（全部必需，缺任何一个在构建前 preflight 直接失败，绝不降级 ad-hoc）**：
+  - Apple 签名：`APPLE_CERTIFICATE` + `APPLE_CERTIFICATE_PASSWORD`（`APPLE_SIGNING_IDENTITY` 可选，默认选临时钥匙串的 Developer ID Application）。
+  - Apple 公证二选一：`APPLE_API_KEY` + `APPLE_API_ISSUER` + `APPLE_API_KEY_BASE64`，或 `APPLE_ID` + `APPLE_PASSWORD` + `APPLE_TEAM_ID`。
+  - Sparkle 更新包签名：`SPARKLE_PRIVATE_KEY`（`generate_keys -x` 导出的私钥文件内容，经 stdin 传给 `sign_update --ed-key-file -`，不落盘）。若 base64 解码为 32 字节种子，preflight 还会派生公钥并与 `packaging/macos/sparkle-public-key.txt` 比对。同时要求 `packaging/release-notes/<版本>.html` 非空。
+  - 正式 macOS 两个架构都强制 `package.sh --sparkle --notarize`，生成 dmg、带 Sparkle 的 zip 和 `.sparkle-ed-sig`；`publish` 用 `scripts/generate-release-feeds.py --require-complete` 生成五份 `<target>.json` 与 `appcast-arm64.xml` / `appcast-x64.xml`（appcast 含 `sparkle:version`/`shortVersionString`、`minimumSystemVersion`、`hardwareRequirements`、`length` 与非空 64 字节 `sparkle:edSignature`），上传为该 Release 的 GitHub 附件。
+- **手动安装构建（`manual`）**：用于手动下载测试，**绝不推送自动更新**。tag 留空时自动取 `v<版本>-manual.<短SHA>`（手填 manual tag 也必须符合 `v<版本>-manual.<hex>`）；Release 强制标记为 GitHub Pre-release、标题带 `manual-only`，说明顶部标明「仅供手动安装，不推送自动更新」。只上传 10 个安装包与 `SHA256SUMS.txt`，**不生成也不上传正式 `<target>.json` 或 `appcast-*.xml`**。macOS 有完整 Apple 凭据时正常签名公证，缺凭据时允许 ad-hoc dmg（仅限本渠道）。GitHub `releases/latest` 排除 Pre-release，Worker 也不会切到 manual tag。
+
+### 前置门禁（`scripts/release_gate.py`）
+
+`release.yml` 的 `preflight` job 在 `macos` / `linux` / `windows` 三个构建 job 之前执行（三个构建 job 都 `needs: preflight`，`publish` 再 `needs` 全部五个 job）：
+1. **凭据与版本/tag/Release preflight**（在任何构建前失败）：校验凭据齐全；远端 tag 若已存在，指向的 commit 必须等于目标 commit；目标版本不得低于 GitHub `releases/latest` 当前正式版；已存在非 draft 的同名 Release（不论附件多少）一律拒绝原地覆盖或重跑覆盖；若存在 draft，必须是本流程同一 `channel` + 同一 SHA 创建（正文含归属标记 `dajieguo-release-pipeline:channel=...:sha=...`）才允许安全接管。
+2. **同提交 CI 门禁**：调用 GitHub API 分页遍历 `ci.yml` 中 `head_sha == 目标 SHA` 的全部 workflow runs（不信第一条同名 run，也不用旧 SHA 绿灯顶替）。遍历所有候选 run，选 `status=completed` 且 `conclusion=success`、且 job 列表里 `基础检查`、`macOS`、`Windows (x64)`、`Linux x64/arm64`、三平台 `SDK` 共 8 个必需 job 全部 `success` 的 run 通过；若只有 `queued`/`in_progress` 或无 run，按 30s 间隔在有界超时（默认 3600s）内轮询，超时即失败；若匹配 run 全部 completed 且非成功则立即失败，不等超时。本地可测：`python3 -B scripts/release_gate.py ci --sha <完整提交SHA>`（支持 SHA-1 的 40 位或本仓 SHA-256 格式的 64 位十六进制，支持 `--fixture` 离线 JSON）。
+3. `version.sh check`、`l10n.py check --released` 与开源合规/gitleaks 历史扫描。
+
+### 防覆盖与原子发布
+
+- 所有产物一律先进入 **draft Release**：`draft-ensure` 校验归属后创建新草稿，或接管本流程同 SHA/渠道的草稿并只通过 API 删除该**未公开草稿**里的残留附件；随后 `gh release upload` **不带 `--clobber`**。已公开的正式 Release 永不执行 `--clobber`，也永不修改线上 R2/官网静态文件（本仓无 R2 上传步骤）。
+- 发布草稿前先交叉验收本地目录，再把草稿全部附件回下载到空目录，核对文件清单逐字节一致，并用 `scripts/verify_release.py --local-dir` 复核五 JSON、两 appcast、安装包、SHA-256/长度、架构与 Ed25519 签名（纯 Python 标准库按 `sparkle-public-key.txt` 验签）。全部通过后最后一步才执行 `gh release edit "$TAG" --draft=false`（manual 为 `--draft=false --prerelease=true`）。若重跑时 draft 已发布或非本流程创建，安全失败。
+- 发布完成后自动运行匿名线上验收（不带登录 cookie/token、普通 UA，最多重试 12 次覆盖 Worker 60s 边缘缓存收敛），任何一项不过则 workflow 标红。也可本机手动执行：
+  ```bash
+  python3 -B scripts/verify_release.py --local-dir release-assets --version <X.Y.Z>
+  python3 -B scripts/verify_release.py --online --version <X.Y.Z>
+  ```
+  `--online` 核对：GitHub `releases/latest` tag == `v<版本>`；五份 `releases/<target>.json` 版本与 URL 版本一致、下载流大小与 SHA-256 匹配并与 `SHA256SUMS.txt` 相符；两份 appcast 最新条目 `sparkle:version`/`shortVersionString`、enclosure URL/length、非空合法 `edSignature`（含公钥验签）、`minimumSystemVersion` 与架构不串包；七个下载入口 `/download/{macos-arm64,macos-x64,windows-x64,linux-x64,linux-arm64,linux-x64-deb,linux-arm64-deb}` 通过 Cloudflare 流式回传同版本产物（核对 `X-Release-Tag` 和附件文件名）。
+
+### Cloudflare 转发与 Worker 规则
+
+- `packaging/release-proxy/`（`dajieguo-releases` Worker）代码改动后须由维护者本地执行 `pnpm --dir packaging/release-proxy test` 和 `cd packaging/release-proxy && cf build && cf deploy` 部署（CI 不会自动部署 Worker）。它把 `dajieguo.dev/releases/*`、`dajieguo.dev/download/*`（及 `www.`）和 `download.dajieguo.dev/*` 转发到 GitHub Releases。
+- **同源同版本规则**：Worker 以 GitHub `releases/latest`（自动排除 draft/prerelease）为正式指针，并校验代理的 JSON `version` 与 appcast `sparkle:version`/`shortVersionString`/`edSignature` 必须属于该 tag 的版本。只要 GitHub latest 存在，对应 feed 或下载附件缺失/异常时返回 `503`（带 `X-Release-Tag`），**不再回退旧站 `dajieguo-site` 的 0.23.0 appcast 或跨版本下载**；只有完全解析不到 GitHub latest 时才回退 `dajieguo-site`。`download.dajieguo.dev/dajieguo/<版本>/<文件>` 只在精确版本 `v<版本>` 的 GitHub 附件缺失时回退同版本 R2 对象路径，不会串版本。因此正式 feeds 上传到 GitHub Release 后，线上 `dajieguo.dev/releases/*` 由 Worker 直接同源读取，无需另传 R2/官网；旧官网静态 appcast 残留不再影响已部署的新 Worker。
 
 各平台构建与打包约定：
-- Windows：`scripts/windows/ci.sh`（须为 `origin/main` 最新提交；复用同提交成功运行或触发等待，下载 `windows-x64`）
-- Linux：`scripts/linux/build.sh`（首个架构顺带跑单测）+ `scripts/linux/package.sh`（tar.gz、deb）
-- macOS：`scripts/macos/build.sh`（`--locked`）+ `scripts/macos/package.sh --sparkle`（双架构并行签名/公证/dmg/zip）
+- Windows：`scripts/windows/ci.sh`（须为 `origin/main` 最新提交；复用同提交成功运行或触发等待，下载 `windows-x64`）；`release.yml` 内通过 `workflow_call` 跑 `.github/workflows/windows.yml`（编译、单测、打包、装机冒烟）。
+- Linux：Ubuntu 22.04 容器（`release.yml` 原生 runner + `ubuntu:22.04` 容器）跑 `cargo build --release --locked`、glibc ≤ 2.35 校验与 `scripts/linux/package.sh`（tar.gz、deb）。
+- macOS：`scripts/macos/build.sh`（`--locked`）+ `scripts/macos/package.sh --sparkle`（签名、公证、dmg、zip）。
 
 要点：
-- **仅接受 `X.Y.Z` 稳定版本号**；拒绝同版本不同内容或版本回退；出问题只能发新版。
+- **仅接受 `X.Y.Z` 稳定版本号**；拒绝同版本不同内容或版本回退；出问题只能发新版（已公开附件不可原地覆盖）。
 - **Apple 凭据仅通过环境变量传递，永不打印值**（检查用 `env | rg '^APPLE_' | sed 's/=.*/=<hidden>/'`）：`APPLE_SIGNING_IDENTITY`（未设取钥匙串首个 Developer ID Application）、`APPLE_CERTIFICATE`/`APPLE_CERTIFICATE_PASSWORD`（CI）；公证按顺序取第一组齐全：`APPLE_NOTARY_PROFILE`，或 `APPLE_API_KEY` + `APPLE_API_ISSUER` + `APPLE_API_KEY_PATH`/`APPLE_API_KEY_BASE64`，或 `APPLE_ID` + `APPLE_PASSWORD` + `APPLE_TEAM_ID`。证书/私钥/API Key 已在 `.gitignore`。
-- **Sparkle EdDSA 私钥**在发布机登录钥匙串（账号 `com.xwzy.dajieguo`），公钥在 `packaging/macos/sparkle-public-key.txt`。丢失则无法给老用户推更新，用 `bin/generate_keys --account com.xwzy.dajieguo -x <文件>`（`scripts/macos/sparkle.sh` 下载）备份到密码管理器。
-- **最低系统版本**：macOS 主程序 11 / 辅助程序 13（ScreenCaptureKit），在 `scripts/lib/common.sh` 的 `MACOS_MIN_VERSION`/`HELPER_MIN_VERSION` 统一设定，别处勿改；Windows 64 位 Win10+（安装程序检查）；Linux glibc ≥ 2.35，**必须在 `scripts/linux/Dockerfile`（Ubuntu 22.04）编译**。
+- **Sparkle EdDSA 私钥**在发布机登录钥匙串（账号 `com.xwzy.dajieguo`），公钥在 `packaging/macos/sparkle-public-key.txt`。丢失则无法给老用户推更新，用 `bin/generate_keys --account com.xwzy.dajieguo -x <文件>`（`scripts/macos/sparkle.sh` 下载）备份到密码管理器。GitHub Actions 正式发行使用的 `SPARKLE_PRIVATE_KEY` secret 必须与该公钥配对（历史断档正是因为该 secret 为空）。
+- **最低系统版本**：macOS 主程序 11 / 辅助程序 13（ScreenCaptureKit），在 `scripts/lib/common.sh` 的 `MACOS_MIN_VERSION`/`HELPER_MIN_VERSION` 统一设定，别处勿改；Windows 64 位 Win10+（安装程序检查）；Linux glibc ≥ 2.35，**必须在 Ubuntu 22.04 环境编译**。
 - **Windows 仅能在 GitHub Actions 编译**（GPUI 需 Windows SDK 的 `fxc.exe`）：`.github/workflows/windows.yml`。排查用 `gh run list --workflow windows.yml`、`gh run view <id> --log-failed`；发布前看一眼 `windows-smoke` 产物截图/日志；测试失败勿用 `continue-on-error` 绕过。**`crates/djg-app/build.rs` 勿再嵌 manifest**（GPUI 已内置，重复报 `CVT1100`），只嵌图标与版本信息。
 - **Windows/Linux 无代码签名**：Windows 有 SmartScreen 提示，官网提供指引与 SHA-256；以后加签名须同步改文案。应用内不下载安装更新，靠 `releases/<目标>.json` 提示，须与下载页同步发布。
 - **命名**：`PACKAGE_NAME`（`Dajieguo`）保持 ASCII（用于 URL）；`APP_NAME`（`大结果`）和 `大结果 Computer.app` 可中文，系统名由 `scripts/l10n.py plist` 写入 `InfoPlist.strings`。登录启动项按 Bundle ID（`open -g -b`）。0.8.0 从 `Dajieguo.app` 改为 `大结果.app`，自动更新后须确认 `/Applications` 无残留两份。
-- **发布后核对**：推 `v*` tag 触发 `release.yml` 后必须设置定时任务跟踪直至五平台构建完成并生成 GitHub Release（`gh release view v<版本>`）；确认发布成功后再用匿名请求抽查 `https://dajieguo.dev/releases/<目标>.json`、`/download/<目标>`（deb 为 `/download/linux-<架构>-deb`）返回 `200`/`206` 且响应不含跳往 GitHub 的 `Location`。
+- **发布后核对与本地测试**：`release.yml` 内置了发布前后两套 `verify_release.py` 验收；助手仍需按第 2 节设置定时任务跟踪 workflow run 直至结束，并用 `gh run view <id> --log-failed` 处理失败。门禁、验收与 Worker 本地回归：
+  `python3 -B scripts/test_release_gate.py`、`python3 -B scripts/test_verify_release.py`、`pnpm --dir packaging/release-proxy test`。
 
 ## 5. 官网（dajieguo.dev）
 

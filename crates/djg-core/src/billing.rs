@@ -19,11 +19,20 @@ pub enum RequestPurpose {
     Test,
     Comparison,
     Analysis,
+    Gateway,
 }
 
 impl RequestPurpose {
-    pub const ALL: [Self; 7] =
-        [Self::Chat, Self::Child, Self::Title, Self::Compact, Self::Test, Self::Comparison, Self::Analysis];
+    pub const ALL: [Self; 8] = [
+        Self::Chat,
+        Self::Child,
+        Self::Title,
+        Self::Compact,
+        Self::Test,
+        Self::Comparison,
+        Self::Analysis,
+        Self::Gateway,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -34,6 +43,7 @@ impl RequestPurpose {
             Self::Test => "test",
             Self::Comparison => "comparison",
             Self::Analysis => "analysis",
+            Self::Gateway => "gateway",
         }
     }
 
@@ -50,6 +60,7 @@ impl RequestPurpose {
             Self::Test => ::djg_l10n::t!("连接测试"),
             Self::Comparison => ::djg_l10n::t!("模型比较"),
             Self::Analysis => ::djg_l10n::t!("分析"),
+            Self::Gateway => ::djg_l10n::t!("API 网关"),
         }
     }
 }

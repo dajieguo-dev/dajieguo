@@ -102,6 +102,7 @@ fn record(status: RunStatus) -> RunRecord {
         reserved_daily: 0,
         budget_day: None,
         session_id: String::new(),
+        agent_run_id: None,
         status,
         finished_at: Some(2000),
         message: String::new(),

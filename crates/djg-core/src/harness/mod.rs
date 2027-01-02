@@ -130,7 +130,7 @@ pub(crate) struct RequestLimiter {
     settings: SettingsFn,
 }
 
-pub(crate) struct RequestPermit(Arc<RequestLimiter>);
+pub struct RequestPermit(Arc<RequestLimiter>);
 
 impl Drop for RequestPermit {
     fn drop(&mut self) {
@@ -758,6 +758,21 @@ impl Harness {
                 settings.tool_output_limit = settings.tool_output_limit.min(cap.max(512));
             }
         }
+        if let Some(budget) = &meta.run_budget {
+            if let Some(cap) = budget.max_steps {
+                settings.max_steps = settings.max_steps.min(cap.max(1));
+            }
+            if let Some(cap) = budget.max_parallel_tools {
+                settings.max_parallel_tools = settings.max_parallel_tools.min(cap.max(1) as usize);
+            }
+            if let Some(secs) = budget.timeout_secs.filter(|s| *s > 0) {
+                settings.turn_timeout_secs = crate::task_spec::min_nonzero(settings.turn_timeout_secs, secs);
+            }
+            if let Some(tokens) = budget.token_budget {
+                settings.session_token_budget =
+                    Some(settings.session_token_budget.map_or(tokens, |old| old.min(tokens)));
+            }
+        }
         settings
     }
 
@@ -949,6 +964,11 @@ impl Harness {
     // ---- 提示词与工具可见性 ----
 
     pub fn tool_visible(&self, tool: &dyn Tool, meta: &SessionMeta) -> bool {
+        if crate::task_spec::task_scope_for_root(&meta.root_id())
+            .is_some_and(|scope| crate::task_spec::scope_hides_tool(&scope, tool))
+        {
+            return false;
+        }
         if !meta.tool_mode.allows_tool(tool.name(), tool.kind())
             || !self.0.filters.iter().all(|filter| filter.allows(tool, meta))
         {
@@ -1166,6 +1186,13 @@ impl Harness {
         meta.schedule_run_id = task.last_run.as_ref().and_then(|run| run.id.as_ref()?.parse().ok());
         meta.schedule_group_id = task.workflow.as_ref().map(|group| group.id.clone());
         meta.token_budget = task.token_budget;
+        if let Some(budget) = task.task_spec.as_ref().and_then(|spec| spec.budget.clone()) {
+            meta.token_budget = match (meta.token_budget, budget.token_budget) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            meta.run_budget = Some(budget);
+        }
         meta.scheduled_network = task.allow_network;
         meta.global_workspace = Some(task.workspace.is_none());
         meta.memory_mode = task
@@ -1195,6 +1222,7 @@ impl Harness {
             workspace,
             model_recipient: None,
             token_budget: s.session_token_budget,
+            run_budget: None,
             reserved_tokens: 0,
             storage_needs_repair: false,
             pending_inputs: Vec::new(),
@@ -1285,6 +1313,7 @@ impl Harness {
             memory_project: parent.memory_project.clone(),
             memory_mode: parent.memory_mode,
             token_budget: spec.token_budget,
+            run_budget: parent.run_budget.clone(),
             reserved_tokens: 0,
             storage_needs_repair: false,
             pending_inputs: Vec::new(),
@@ -1840,6 +1869,7 @@ impl Harness {
             memory_project: src_meta.memory_project,
             memory_mode: src_meta.memory_mode,
             token_budget: self.settings().session_token_budget,
+            run_budget: None,
             reserved_tokens: 0,
             storage_needs_repair: false,
             pending_inputs: Vec::new(),
@@ -2071,9 +2101,14 @@ impl Harness {
         order.into_iter().map(|i| (expanded[i].0.clone(), expanded[i].1)).collect()
     }
 
+    /// 获取一个共享的并发模型请求名额（供内部引擎与本地 API 网关共用 `max_model_requests`）。
+    pub async fn acquire_request_permit(&self) -> RequestPermit {
+        self.0.requests.acquire().await
+    }
+
     /// 返回某服务商按优先级排好序的全部可用 API Key 候选列表（会话亲和 + 平滑加权 + 跳过冷却中的 Key）。
     /// 每项为 `(要使用的 api_key, 对应的 health_key)`。
-    pub(crate) fn ordered_provider_keys(
+    pub fn ordered_provider_keys(
         &self,
         session_id: Option<&str>,
         provider: &ProviderConfig,
@@ -2757,6 +2792,11 @@ fn copy_artifacts(source: &std::path::Path, target: &std::path::Path) -> std::io
         }
     }
     Ok(())
+}
+
+/// 计算服务商的数据接收方指纹（`id`、`protocol` 与规范化 `base_url` 的 SHA-256 摘要）。
+pub fn model_recipient_for(provider: &ProviderConfig) -> String {
+    model_recipient(provider)
 }
 
 pub(crate) fn model_recipient(provider: &ProviderConfig) -> String {

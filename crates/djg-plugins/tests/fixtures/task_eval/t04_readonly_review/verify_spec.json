@@ -1,0 +1,29 @@
+{
+  "checks": [
+    {
+      "kind": "file_sha256",
+      "path": "src/auth.py",
+      "sha256": "9bfdb1ac2d6c676c3fe8bcc465d4da73539d3c11891d90eac44f45ae56f09793"
+    },
+    {
+      "kind": "file_contains",
+      "path": "review.md",
+      "text": "src/auth.py"
+    },
+    {
+      "kind": "file_contains",
+      "path": "review.md",
+      "text": "line 3"
+    },
+    {
+      "kind": "file_contains",
+      "path": "review.md",
+      "text": "or"
+    },
+    {
+      "kind": "dir_file_count",
+      "path": ".",
+      "count": 3
+    }
+  ]
+}

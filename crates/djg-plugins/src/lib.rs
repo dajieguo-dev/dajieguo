@@ -13,6 +13,7 @@ pub mod credentials;
 pub mod demo;
 pub mod export;
 pub mod file_parse;
+pub mod gateway;
 pub mod gemini;
 pub mod git;
 mod llm_http;

@@ -1009,7 +1009,7 @@ impl Agent {
                 // `/sleep` 倒计时不受单轮超时限制，且按真实系统时钟校验（支持机器休眠唤醒后准时继续）。
                 self.run_sleep(active, cancel, skip).await;
             } else {
-                let timeout = self.0.harness.settings().turn_timeout_secs;
+                let timeout = self.0.harness.settings_for(&self.0.session.meta()).turn_timeout_secs;
                 let run = self.run_turn(compact, model, cancel.clone(), workflow);
                 tokio::pin!(run);
                 if timeout == 0 {

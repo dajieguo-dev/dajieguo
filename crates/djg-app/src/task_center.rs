@@ -523,6 +523,14 @@ pub struct TaskCenter {
     _observe: Subscription,
 }
 
+/// 任务中心行上的分级查询：绑定到会话最近一轮的真实 Agent 运行号（没有最近运行时也不回退「最近一份证据」）。
+fn session_grade_query(
+    session_id: &str,
+    latest: Option<&djg_core::session::LatestRun>,
+) -> crate::verification::GradeQuery {
+    crate::verification::GradeQuery::Evidence { session_id: session_id.to_owned(), run_id: latest.map(|r| r.id) }
+}
+
 impl TaskCenter {
     pub fn new(model: Entity<Model>, cx: &mut Context<Self>) -> Self {
         let pending = cx.new(|cx| PendingPanel::new(model.clone(), cx));
@@ -679,10 +687,7 @@ impl TaskCenter {
             failure: latest.and_then(|r| r.failure),
             message: latest.map(|r| r.message.clone()).unwrap_or_default(),
             missing_dir: !meta.workspace.as_os_str().is_empty() && !meta.workspace.is_dir(),
-            grade_query: Some(crate::verification::GradeQuery::Evidence {
-                session_id: meta.id.clone(),
-                run_id: latest.map(|r| r.id),
-            }),
+            grade_query: Some(session_grade_query(&meta.id, latest)),
         })
     }
 
@@ -2530,8 +2535,78 @@ mod tests {
 
     use super::{
         Controls, Filters, OriginFilter, Row, StatusFilter, controls, digest_is_fresh, drawer_inline, in_scope, narrow,
-        order, project_line, range_start, stats, status_matches, subline, workspace_labels,
+        order, project_line, range_start, session_grade_query, stats, status_matches, subline, workspace_labels,
     };
+
+    #[test]
+    fn 任务中心分级查询只绑定目标轮运行号且缺证据不给已通过() {
+        use djg_core::VerificationGrade;
+        use djg_core::evidence::{RunEvidence, VerificationReport};
+        use djg_core::schedule::RunStatus;
+        use djg_core::session::LatestRun;
+
+        let (_rig, core) = crate::testkit::boot(&[]);
+        let harness = &core.harness;
+        let sid = format!("sess-{}", djg_core::new_id());
+        let r1 = Uuid::now_v7();
+        let r2 = Uuid::now_v7();
+        let base = chrono::Utc::now().timestamp_millis() - 86_400_000;
+        harness
+            .save_run_evidence(&RunEvidence {
+                session_id: sid.clone(),
+                run_id: r1,
+                status: RunStatus::Done,
+                verification: Some(VerificationReport::passed("ok", Vec::new())),
+                started_at_ms: base,
+                finished_at_ms: base + 5_000,
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 第一轮：任务中心行查询得到 Passed
+        let latest1 = LatestRun {
+            id: r1,
+            started_at: chrono::Utc::now() - TimeDelta::days(1),
+            finished_at: Some(chrono::Utc::now() - TimeDelta::days(1)),
+            status: Some(RunStatus::Done),
+            message: String::new(),
+            failure: None,
+        };
+        let q1 = session_grade_query(&sid, Some(&latest1));
+        assert_eq!(q1.compute(harness), VerificationGrade::Passed);
+
+        // 第二轮（不同 run_id、相隔一天、终态 Failed、无自身证据）：行状态为 Failed，分级查询绝不 Passed
+        let latest2 = LatestRun {
+            id: r2,
+            started_at: chrono::Utc::now(),
+            finished_at: Some(chrono::Utc::now()),
+            status: Some(RunStatus::Failed),
+            message: "boom".into(),
+            failure: None,
+        };
+        let q2 = session_grade_query(&sid, Some(&latest2));
+        assert_eq!(q2.compute(harness), VerificationGrade::Unverified);
+        assert_ne!(q2.compute(harness), VerificationGrade::Passed);
+        // 未指定 run_id 的旧路径同样只锚定 latest_run（此处用 q1 的 run_id 查询，不吃 r1 最新证据的错配）
+        let q_none = session_grade_query(&sid, None);
+        assert_eq!(q_none.compute(harness), VerificationGrade::Unverified);
+
+        // 补上第二轮自身的失败证据后返回 Failed
+        harness
+            .save_run_evidence(&RunEvidence {
+                session_id: sid.clone(),
+                run_id: r2,
+                status: RunStatus::Done,
+                verification: Some(VerificationReport::failed("bad", Vec::new())),
+                started_at_ms: base + 86_400_000,
+                finished_at_ms: base + 86_400_000 + 5_000,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(q2.compute(harness), VerificationGrade::Failed);
+        assert_eq!(q1.compute(harness), VerificationGrade::Passed);
+        core.harness.shutdown();
+    }
 
     fn row(key: &str, state: RunState, minutes_ago: i64) -> Row {
         Row {

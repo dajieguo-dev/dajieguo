@@ -15,9 +15,11 @@ use djg_plugins::{App, KeySource};
 
 mod account_cli;
 mod demo;
+mod gateway_cli;
 mod plugins;
 mod profile_cli;
 mod serve;
+mod task_cli;
 mod workspace;
 
 /// 命令行帮助里的一句话，说当前语言。
@@ -66,6 +68,8 @@ enum Cmd {
     Auth(account_cli::AuthArgs),
     #[command(about = ::djg_l10n::t!("手动同步配置、查看同步状态或管理密钥同步"))]
     Sync(account_cli::SyncArgs),
+    #[command(about = ::djg_l10n::t!("启动本地模型 API 网关，供其他软件调用本软件配置的模型"))]
+    Gateway(gateway_cli::GatewayArgs),
 }
 
 #[derive(Args)]
@@ -75,6 +79,7 @@ struct ExecArgs {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)] // CLI 参数只解析一次，不为省变体大小给字段套 Box
 enum ExecAction {
     #[command(about = ::djg_l10n::t!("无头执行一条任务（等同于 `djg run`，便于 CI / 自动化脚本调用）"))]
     Run(RunArgs),
@@ -245,6 +250,30 @@ struct RunArgs {
     #[arg(help = ::djg_l10n::t!("显示工具输出与思考过程"))]
     #[arg(long, short)]
     verbose: bool,
+    #[arg(long, value_name = "PATH", help = ::djg_l10n::t!("限制模型仅可修改这些路径或目录（相对工作区），可重复传入"))]
+    writable_path: Vec<PathBuf>,
+    #[arg(long, value_name = "HOST", help = ::djg_l10n::t!("限制模型仅可联网访问这些域名及子域名，可重复传入"))]
+    allow_host: Vec<String>,
+    #[arg(long, value_name = "N", help = ::djg_l10n::t!("单次运行的最大步数上限（只收窄不放宽）"))]
+    max_steps: Option<u32>,
+    #[arg(long, value_name = "N", help = ::djg_l10n::t!("单次运行的 token 预算（只收窄不放宽）"))]
+    token_budget: Option<u64>,
+    #[arg(long, value_name = "MICROS", allow_hyphen_values = true, help = ::djg_l10n::t!("单次运行金额上限，单位 micros（百万分之一货币单位，币种取账单配置），超出即停止"))]
+    budget_micros: Option<i64>,
+    #[arg(long, value_name = "SECS", help = ::djg_l10n::t!("单轮运行超时秒数上限（与全局设置取最小值）"))]
+    timeout_secs: Option<u64>,
+    #[arg(long, value_name = "N", help = ::djg_l10n::t!("单次运行的最大并发工具数上限"))]
+    max_parallel_tools: Option<u32>,
+    #[arg(long, value_name = "[name=]cmd", help = ::djg_l10n::t!("宿主验收命令（平台 shell 执行，不经模型审批），可带 name= 前缀，可重复传入；配置后自动开启验证"))]
+    verify_cmd: Vec<String>,
+    #[arg(long, value_name = "PATH", help = ::djg_l10n::t!("预期存在且非空的工作区相对文件，可重复传入；配置后自动开启验证"))]
+    expect_file: Vec<PathBuf>,
+    #[arg(long, value_name = "PATH=SHA256", help = ::djg_l10n::t!("预期文件的 SHA-256 十六进制摘要（PATH=SHA），可重复传入"))]
+    expect_sha256: Vec<String>,
+    #[arg(long, value_name = "ID[:JSON]", help = ::djg_l10n::t!("宿主预注册检查项 ID 及可选 JSON 参数（如 json_valid:{\"path\":\"a.json\"}），可重复传入"))]
+    check_item: Vec<String>,
+    #[arg(long, help = ::djg_l10n::t!("要求至少一个验证条件且最终验证通过才算成功，否则返回非零退出码"))]
+    require_verification: bool,
 }
 
 fn main() -> Result<()> {
@@ -342,6 +371,7 @@ fn main() -> Result<()> {
     }
     let app = djg_plugins::boot_with_plugins(djg_plugins::AppPaths::discover(), rt.handle().clone(), plugins)?;
     let mcp = app.mcp.clone();
+    let gateway = app.gateway.clone();
     let computer = app.computer.clone();
     let outcome = rt.block_on(async move {
         match cli.cmd {
@@ -356,9 +386,11 @@ fn main() -> Result<()> {
             Cmd::Compact(args) => compact(&app, args).await,
             Cmd::Auth(args) => account_cli::run_auth(&app, args.action).await,
             Cmd::Sync(args) => account_cli::run_sync(&app, args.action).await,
+            Cmd::Gateway(args) => gateway_cli::run(&app, args.action).await,
         }
     });
-    // 开着的 MCP 本机服务与电脑操作辅助进程是这条命令启动时拉起来的，结束时一起收掉
+    // 开着的 MCP 本机服务、模型 API 网关与电脑操作辅助进程是这条命令启动时拉起来的，结束时一起收掉
+    gateway.shutdown_blocking();
     mcp.shutdown_blocking();
     computer.shutdown_blocking();
     // 交互式 read_line() 阻塞在 spawn_blocking 上无法取消，限时关闭运行时避免 Runtime::drop 永久挂死。
@@ -699,8 +731,26 @@ async fn run(app: App, args: RunArgs) -> Result<i32> {
         );
     }
 
+    let task_spec = match task_cli::build_task_run_spec(&args).and_then(|spec| {
+        spec.validate(&session.meta().workspace).map_err(|e| e.0)?;
+        Ok(spec)
+    }) {
+        Ok(spec) => spec,
+        Err(e) => {
+            eprintln!("{e}");
+            return Ok(2);
+        }
+    };
+    let run_guards = match task_cli::RunContextGuards::install(session.clone(), &task_spec) {
+        Ok(guards) => guards,
+        Err(e) => {
+            eprintln!("{e}");
+            return Ok(2);
+        }
+    };
+
     let rx = h.subscribe();
-    h.send_message(&session.id, vec![Part::text(prompt)], SendMode::Queue)?;
+    h.send_message(&session.id, vec![Part::text(prompt.clone())], SendMode::Queue)?;
 
     // 第一次 Ctrl-C 中断当前轮；第二次强制退出。退出 run() 时自动取消监听任务。
     let ctrlc_handle = {
@@ -737,10 +787,10 @@ async fn run(app: App, args: RunArgs) -> Result<i32> {
             HarnessEvent::Session { session_id, event } => {
                 let depth = session_depth(&h, &session_id, &root);
                 let Some(depth) = depth else { continue };
+                if depth == 0 && matches!(event.kind, EventKind::TurnFinished { .. }) {
+                    finished_run = event.run_id;
+                }
                 if args.json {
-                    if depth == 0 && matches!(event.kind, EventKind::TurnFinished { .. }) {
-                        finished_run = event.run_id;
-                    }
                     let line = serde_json::json!({ "session_id": session_id, "event": &*event });
                     println!("{line}");
                     continue;
@@ -865,10 +915,59 @@ async fn run(app: App, args: RunArgs) -> Result<i32> {
             style.dim(&::djg_l10n::t!("用量：输入 {p0} · 输出 {p1} · 缓存命中 {p2}%"; p0: ::djg_l10n::units::tokens(u.input_tokens), p1: ::djg_l10n::units::tokens(u.output_tokens), p2: format!("{0:.0}", u.cache_hit_ratio() * 100.0)))
         );
     }
-    let (status, message) = session.run_outcome();
+    // 只取本轮 run_id 的终态与统计，--resume 时避免误读上一轮的 TurnFinished。
+    let run_id = finished_run.or_else(|| session.meta().latest_run.map(|r| r.id));
+    let turn_outcome = run_id.and_then(|rid| {
+        session.events().into_iter().rev().find_map(|ev| {
+            if ev.run_id != Some(rid) {
+                return None;
+            }
+            match &ev.kind {
+                EventKind::TurnFinished { status, message, failure } => Some((*status, message.clone(), *failure)),
+                _ => None,
+            }
+        })
+    });
+    let (status, message, failure) = turn_outcome.unwrap_or_else(|| {
+        let (s, m) = session.run_outcome();
+        let f = session.meta().latest_run.as_ref().and_then(|r| r.failure);
+        (s, m, f)
+    });
+    if task_spec.verification.is_some() {
+        h.wait_tree_idle(&session.id).await;
+    }
+    let verification = match &task_spec.verification {
+        Some(vspec) => {
+            djg_sdk::evaluate_verification(
+                vspec,
+                &session.meta().workspace,
+                None,
+                djg_sdk::recommended_verify_timeout(vspec),
+            )
+            .await
+        }
+        None => djg_core::VerificationReport::unverified(),
+    };
+    let grade = djg_core::task_spec::pure_verification_grade(&verification);
+    if let Some(rid) = run_id {
+        let facts = djg_core::task_spec::run_event_facts(&h, &session, rid);
+        let mut input = djg_core::task_spec::TaskEvidenceInput::from_facts(&session, &prompt, rid, &facts);
+        input.status = status;
+        input.failure = failure;
+        input.message = message.clone();
+        input.verification = task_spec.verification.as_ref().map(|_| verification.clone());
+        if let Err(e) = djg_core::task_spec::save_task_run_evidence(&h, &input) {
+            log::warn!("CLI 运行证据落盘失败：{e}");
+        }
+    }
+    run_guards.finish();
+
+    let verified_delivered =
+        status == djg_core::schedule::RunStatus::Done && grade == djg_core::VerificationGrade::Passed;
     if args.json {
         let mut result = serde_json::json!({"type": "run_finished", "status": status, "message": message});
-        if let Some(run_id) = finished_run {
+        if let Some(run_id) = run_id {
+            result["run_id"] = serde_json::json!(run_id.to_string());
             let replies = session.with_events(|events| djg_core::runstate::digest(run_id, events).steps);
             result["model_reply_count"] = serde_json::json!(replies);
             if let Some(counts) = h.run_request_counts(run_id) {
@@ -877,14 +976,31 @@ async fn run(app: App, args: RunArgs) -> Result<i32> {
                 result["failed_request_count"] = serde_json::json!(counts.failed);
             }
         }
+        result["verification_status"] = serde_json::json!(task_cli::verification_status_code(verification.status));
+        result["verification_grade"] = serde_json::json!(task_cli::verification_grade_code(grade));
+        result["verified_delivered"] = serde_json::json!(verified_delivered);
         println!("{result}");
+    } else {
+        eprintln!("{}", ::djg_l10n::t!("执行状态：{status}"; status: status.label()));
+        eprintln!("{}", ::djg_l10n::t!("验证等级：{grade}"; grade: task_cli::verification_grade_label(grade)));
     }
     if let Some(error) = h.storage_warning() {
         bail!("{error}");
     }
+    let require_passed = args.require_verification || task_spec.verification.is_some();
     match status {
-        djg_core::schedule::RunStatus::Done => Ok(0),
+        djg_core::schedule::RunStatus::Done => {
+            if require_passed && grade != djg_core::VerificationGrade::Passed {
+                Ok(3)
+            } else {
+                Ok(0)
+            }
+        }
         djg_core::schedule::RunStatus::Interrupted => Ok(130),
+        _ if require_passed => {
+            eprintln!("{message}");
+            Ok(1)
+        }
         _ => bail!("{message}"),
     }
 }
@@ -1346,6 +1462,18 @@ concrete fixes. If no material issues exist, state that plainly instead of inven
         yes: false,
         json: args.json,
         verbose: args.verbose,
+        writable_path: Vec::new(),
+        allow_host: Vec::new(),
+        max_steps: None,
+        token_budget: None,
+        budget_micros: None,
+        timeout_secs: None,
+        max_parallel_tools: None,
+        verify_cmd: Vec::new(),
+        expect_file: Vec::new(),
+        expect_sha256: Vec::new(),
+        check_item: Vec::new(),
+        require_verification: false,
     };
     run(app, run_args).await
 }

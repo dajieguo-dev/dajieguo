@@ -17,7 +17,7 @@ def check_files():
     sensitive = re.compile(
         r"(?:^|/)(?:(?:\.env|\.dev\.vars)(?!\.example$)(?:\..*)?|credentials\.json|id_rsa|id_ed25519|"
         r"[^/]+\.(?:p8|p12|pfx|pem|key|cer|certSigningRequest|keystore|mobileprovision|provisionprofile|"
-        r"sqlite|sqlite3|db))$",
+        r"sqlite|sqlite3|db)(?:-(?:wal|shm))?)$",
         re.I,
     )
     if any(sensitive.search(name) for name in files):

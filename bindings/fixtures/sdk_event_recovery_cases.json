@@ -1,0 +1,268 @@
+{
+  "session_id": "s-contract",
+  "watermark_seq": "2",
+  "cancel_result": "accepted",
+  "cancel_target": {
+    "root_session_id": "s-contract",
+    "run_id": "run-a",
+    "expected_revision": "7"
+  },
+  "live_sequence": [
+    {
+      "type": "event",
+      "params": {
+        "event": "committed_event",
+        "category": "status",
+        "kind": "run_started",
+        "session_id": "s-contract",
+        "run_id": "run-a",
+        "seq": "3",
+        "status": "running",
+        "text": "first-3"
+      }
+    },
+    {
+      "type": "event",
+      "params": {
+        "event": "committed_event",
+        "category": "status",
+        "kind": "run_started",
+        "session_id": "s-contract",
+        "run_id": "run-a",
+        "seq": "3",
+        "status": "running",
+        "text": "duplicate-3-must-be-deduped"
+      }
+    },
+    {
+      "type": "gap",
+      "params": {
+        "skipped": 2,
+        "from_seq": "4",
+        "to_seq": "5",
+        "after_seq": "3",
+        "reason": "slow_consumer"
+      }
+    },
+    {
+      "type": "event",
+      "params": {
+        "event": "committed_event",
+        "category": "tool",
+        "kind": "tool_start",
+        "session_id": "s-contract",
+        "run_id": "run-a",
+        "seq": "6",
+        "tool": "bash",
+        "call_id": "call-6"
+      }
+    },
+    {
+      "type": "event",
+      "params": {
+        "event": "committed_event",
+        "category": "tool",
+        "kind": "tool_end",
+        "session_id": "s-contract",
+        "run_id": "run-a",
+        "seq": "9",
+        "tool": "bash",
+        "call_id": "call-9"
+      }
+    },
+    {
+      "type": "event",
+      "params": {
+        "event": "committed_event",
+        "category": "tool",
+        "kind": "tool_end",
+        "session_id": "s-contract",
+        "run_id": "run-a",
+        "seq": "9",
+        "tool": "bash",
+        "call_id": "call-9"
+      }
+    }
+  ],
+  "expected_live": {
+    "committed_seqs": [
+      "3",
+      "6",
+      "9"
+    ],
+    "gaps": [
+      {
+        "from_seq": "4",
+        "to_seq": "5",
+        "reason": "slow_consumer"
+      },
+      {
+        "from_seq": "7",
+        "to_seq": "8",
+        "reason": "sequence_gap"
+      }
+    ],
+    "first_marker": "first-3",
+    "first_text": "first-3"
+  },
+  "history": [
+    {
+      "event": "committed_event",
+      "category": "status",
+      "kind": "run_started",
+      "session_id": "s-contract",
+      "run_id": "run-a",
+      "seq": "1",
+      "status": "running"
+    },
+    {
+      "event": "committed_event",
+      "category": "tool",
+      "kind": "tool_start",
+      "session_id": "s-contract",
+      "run_id": "run-b",
+      "seq": "2",
+      "tool": "read"
+    },
+    {
+      "event": "committed_event",
+      "category": "status",
+      "kind": "run_started",
+      "session_id": "s-contract",
+      "run_id": "run-a",
+      "seq": "3",
+      "status": "running"
+    },
+    {
+      "event": "committed_event",
+      "category": "tool",
+      "kind": "tool_end",
+      "session_id": "s-contract",
+      "run_id": "run-a",
+      "seq": "4",
+      "tool": "read"
+    },
+    {
+      "event": "committed_event",
+      "category": "tool",
+      "kind": "tool_start",
+      "session_id": "s-contract",
+      "run_id": "run-b",
+      "seq": "5",
+      "tool": "bash"
+    },
+    {
+      "event": "committed_event",
+      "category": "usage",
+      "kind": "usage",
+      "session_id": "s-contract",
+      "run_id": "run-a",
+      "seq": "6",
+      "input_tokens": 5,
+      "output_tokens": 2
+    },
+    {
+      "event": "committed_event",
+      "category": "tool",
+      "kind": "tool_end",
+      "session_id": "s-contract",
+      "run_id": "run-a",
+      "seq": "7",
+      "tool": "bash"
+    },
+    {
+      "event": "committed_event",
+      "category": "tool",
+      "kind": "tool_end",
+      "session_id": "s-contract",
+      "run_id": "run-b",
+      "seq": "8",
+      "tool": "bash"
+    },
+    {
+      "event": "committed_event",
+      "category": "result",
+      "kind": "run_finished",
+      "session_id": "s-contract",
+      "run_id": "run-a",
+      "seq": "9",
+      "status": "done"
+    },
+    {
+      "event": "committed_event",
+      "category": "result",
+      "kind": "run_finished",
+      "session_id": "s-contract",
+      "run_id": "run-b",
+      "seq": "10",
+      "status": "done"
+    }
+  ],
+  "history_expect": {
+    "all_seqs": [
+      "1",
+      "2",
+      "3",
+      "4",
+      "5",
+      "6",
+      "7",
+      "8",
+      "9",
+      "10"
+    ],
+    "run_b_seqs": [
+      "2",
+      "5",
+      "8",
+      "10"
+    ],
+    "page_limit": 3,
+    "first_page_seqs": [
+      "1",
+      "2",
+      "3"
+    ],
+    "first_next_after_seq": "3",
+    "after_seq": "3",
+    "after_seqs": [
+      "4",
+      "5",
+      "6",
+      "7",
+      "8",
+      "9",
+      "10"
+    ]
+  },
+  "terminals": {
+    "run-a": {
+      "event": "run_finished",
+      "session_id": "s-contract",
+      "run_id": "run-a",
+      "status": "done",
+      "text": "authoritative result after disconnect",
+      "input_tokens": 12,
+      "output_tokens": 3,
+      "total_tokens": 15
+    },
+    "run-orphan": {
+      "event": "run_finished",
+      "session_id": "s-contract",
+      "run_id": "run-orphan",
+      "status": "interrupted",
+      "failure": "process_interrupted",
+      "text": ""
+    },
+    "run-running": {
+      "event": "run_finished",
+      "session_id": "s-contract",
+      "run_id": "run-running",
+      "status": "running"
+    }
+  },
+  "burst": {
+    "count": 1500,
+    "max_buffer": 16
+  }
+}

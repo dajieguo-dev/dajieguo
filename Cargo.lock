@@ -2069,8 +2069,11 @@ dependencies = [
  "djg-protocol",
  "djg-sdk",
  "env_logger",
+ "indexmap",
+ "log",
  "serde_json",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -2148,6 +2151,7 @@ dependencies = [
  "async-stream",
  "async-trait",
  "base64 0.23.1",
+ "bytes",
  "calamine",
  "chacha20poly1305",
  "chrono",
@@ -2158,6 +2162,10 @@ dependencies = [
  "djg-sdk",
  "futures",
  "getrandom 0.4.4",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "ignore",
  "indexmap",
  "libc",
@@ -2199,6 +2207,7 @@ dependencies = [
  "async-stream",
  "async-trait",
  "djg-core",
+ "djg-l10n",
  "djg-protocol",
  "futures",
  "parking_lot 0.13.0",
@@ -4503,6 +4512,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
+name = "httpdate"
+version = "1.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "62d75c6c4b2ce8385bdbe2bd2355b3df6a50f75d42b18d460d05c6e094c025b3"
+
+[[package]]
 name = "hybrid-array"
 version = "0.4.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4526,6 +4541,7 @@ dependencies = [
  "http",
  "http-body",
  "httparse",
+ "httpdate",
  "itoa",
  "pin-project-lite",
  "smallvec",

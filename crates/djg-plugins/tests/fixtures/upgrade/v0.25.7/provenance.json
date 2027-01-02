@@ -1,0 +1,56 @@
+{
+  "version": "0.25.7",
+  "tag": "v0.25.7",
+  "commit": "a14143d29ca90a5df669686d20e7844c0d442d678ec75f1f7bbc9f6a2fbfd106",
+  "generated_at_utc": "2027-01-02T07:33:50Z",
+  "binary_version_output": "djg 0.25.7",
+  "no_credentials": true,
+  "network_note": "模型请求仅发往本机 127.0.0.1 临时 mock OpenAI SSE 端点，config.toml 中的 base_url 即该临时本地端口，无任何真实服务地址或密钥。",
+  "generator": {
+    "djg_binary": "cargo build --locked -p djg-cli (v0.25.7 tag public commit a14143d29ca9)",
+    "config_and_schedules_helper": "标准 v1 TOML 经 v0.25.7 ConfigStore 验证读取自定义值；Scheduler::start/upsert 与 v0.25.7 Task/RunRecord serde 生成 schedules.json"
+  },
+  "generation_commands": [
+    "gen_0257_fixture --home <temp_data> --base-url http://127.0.0.1:50358/v1",
+    "djg run 'V0257_OLD_TURN 1: introduce legacy upgrade fixture' --cwd <ws> --model upgrade-mock/mock-0257-model --mode auto --sandbox workspace-write --json",
+    "djg run 'V0257_OLD_TURN 2: second legacy message' --resume 01a2d551ad7d772a886a7a88a128815e --model upgrade-mock/mock-0257-model --mode auto --sandbox workspace-write --json --allow-history-transfer"
+  ],
+  "session_id": "01a2d551ad7d772a886a7a88a128815e",
+  "expected": {
+    "max_steps": 37,
+    "custom_instructions": "V0257_UPGRADE_CUSTOM_MARKER_保留自定义指令",
+    "checkpoint_days": 23,
+    "archived_days": 45,
+    "default_provider": "upgrade-mock",
+    "jsonl_line_count": 8,
+    "jsonl_sha256": "badf2c3a2b115e4ef93b6705a5b7d54a5d56c629ae188a618cdc4b9a9b851164",
+    "jsonl_types": [
+      "settings_changed",
+      "title_changed",
+      "user_message",
+      "assistant_message",
+      "turn_finished",
+      "user_message",
+      "assistant_message",
+      "turn_finished"
+    ]
+  },
+  "files_sha256": {
+    "README.md": "ec9a06f46d9bc46a88f63deb453ba3afd653ef6d858f2716fc7be914bb34cd16",
+    "config.toml": "e13fc67680b69c83c57fbf5e486dd4dacc682c02a072b0ca22154aef6f2c8b3f",
+    "schedules.json": "2c35a6e2d59e06c15420fabff33b07f9ae813e79c57c5d7c34f5d66dec756937",
+    "sessions/01a2d551ad7d772a886a7a88a128815e.jsonl": "badf2c3a2b115e4ef93b6705a5b7d54a5d56c629ae188a618cdc4b9a9b851164",
+    "sessions/01a2d551ad7d772a886a7a88a128815e.meta.json": "db80cc175df0b665ace0fe95f02d8d3e5ca2043a4dd0c1a6b3efa3b530c208b8",
+    "workbench/state.sqlite3.sql": "890cd9a915ba530fb14fc39499cef2538aba77ea04339eb8afcbe5a6c0f051c6"
+  },
+  "workbench_nonzero_tables": {
+    "projects": 1,
+    "runs": 2,
+    "model_requests": 4,
+    "session_fts": 4,
+    "context_rules_rev": 1
+  },
+  "local_rewritten_commit": "7102010e53a258ea7ac78e4df3439138064a146dc0a84e5a014323b010331a03",
+  "commit_note": "公开上游 v0.25.7 tag 指向 a14143d；本地清洗非代码规划文档后的重写提交为 7102010，两者 Rust 代码树一致。",
+  "workbench_sql_dump_note": "workbench/state.sqlite3.sql 由真实 v0.25.7 state.sqlite3 用 sqlite3 iterdump 导出，测试复制后执行回临时 state.sqlite3（开源合规禁止提交二进制 sqlite 文件）。"
+}

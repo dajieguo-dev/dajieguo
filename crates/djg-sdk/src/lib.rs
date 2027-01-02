@@ -7,6 +7,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 pub mod shipping;
+pub mod task;
+pub mod task_eval;
 pub mod unattended;
 
 pub use djg_core::VerificationGrade;
@@ -14,11 +16,16 @@ pub use djg_core::billing::{Money, RequestLedger};
 pub use djg_core::evidence::{
     CostSummary, RunDeliveryTotals, RunEvidence, SubtaskEvidence, SubtaskEvidenceSummary, compute_verification_grade,
 };
+pub use djg_core::evidence::{EvidenceKind, Requirement, RequirementResult, VerifierIdentity};
 pub use djg_core::recovery::{RecoveryAction, ToolRecoveryOutcome};
 pub use djg_core::restriction::{LimitationKind, RestrictionDetail, RestrictionReason};
 pub use djg_core::sandbox::Sandbox;
 pub use djg_core::schedule::RunStatus;
 pub use djg_core::store::{MemoryStore, SessionStore};
+pub use djg_core::task_spec::{
+    BudgetSpec, CheckItemFn, CheckItemSpec, CommandCheckSpec, ExpectedFileSpec, ScopeSpec, TaskRunSpec, TaskRunSummary,
+    VerificationSpec, evaluate_verification, pure_verification_grade, recommended_verify_timeout,
+};
 pub use djg_core::tool::ToolFilter;
 pub use djg_core::workspace_guard::{WorkspaceConflictPolicy, WorkspaceConflictRecord};
 pub use djg_core::{
@@ -32,9 +39,11 @@ pub use djg_core::{
     Usage,
 };
 pub use djg_protocol::{ProtocolVersion, VERSION as PROTOCOL_VERSION};
+pub use task::RunTaskOptions;
 pub use unattended::{
-    DEFAULT_VERIFIER_TIMEOUT, SessionRunOptions, UnattendedReport, VerificationCase, VerificationReport,
-    VerificationStatus, VerifierOptions, report_verification_grade,
+    AcceptanceSpec, DEFAULT_VERIFIER_TIMEOUT, EvidenceIssue, EvidenceRef, SessionRunOptions, ToolReceipt,
+    UnattendedReport, VerificationCase, VerificationReport, VerificationStatus, VerifierContext, VerifierOptions,
+    recheck_evidence, report_verification_grade,
 };
 
 /// 构造最小内存实例（使用 `MemoryStore`，不触碰磁盘配置、MCP 或网络）。

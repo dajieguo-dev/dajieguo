@@ -289,16 +289,89 @@ pub(crate) fn capture_in(
     if used_bytes(dir).saturating_add(needed) > MAX_SESSION_CHECKPOINTS {
         return Ok(Capture::Skipped(RestoreForecast::Quota));
     }
-    if let Some((file, text)) = new_base {
+    let mut created_base: Option<PathBuf> = None;
+    if let Some((file, text)) = &new_base {
         // 并行工具调用同时编辑同一大文件时，若另一线程刚先写出同名 .base 则忽略 AlreadyExists。
-        match save_file(&file, None, text.as_bytes()) {
-            Ok(()) => {}
+        #[cfg(test)]
+        if test_faults::fail_base_write() {
+            return Err("injected capture base write failure".to_string());
+        }
+        match save_file(file, None, text.as_bytes()) {
+            Ok(()) => created_base = Some(file.clone()),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e.to_string()),
         }
     }
-    save_file(&target, None, &payload).map_err(|e| e.to_string())?;
+    #[cfg(test)]
+    if test_faults::fail_target_write() {
+        cleanup_orphan_base(dir, created_base);
+        return Err("injected capture target write failure".to_string());
+    }
+    if let Err(e) = save_file(&target, None, &payload) {
+        cleanup_orphan_base(dir, created_base);
+        return Err(e.to_string());
+    }
     Ok(Capture::Saved)
+}
+
+/// 本次刚写出的 `.base` 若因目标 `.delta.json` 失败成为孤儿，在没有其它版本引用时立即清理。
+fn cleanup_orphan_base(dir: &Path, created_base: Option<PathBuf>) {
+    let Some(base) = created_base else { return };
+    let referenced = base_references(dir).map(|(set, unreadable)| unreadable || set.contains(&base)).unwrap_or(true);
+    if !referenced {
+        let _ = std::fs::remove_file(base);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_faults {
+    use std::cell::RefCell;
+
+    #[derive(Default, Clone, Copy, Debug)]
+    pub(crate) struct FaultConfig {
+        pub fail_base_write: bool,
+        pub fail_target_write: bool,
+        pub fail_restore_at: Option<usize>,
+    }
+
+    thread_local! {
+        static FAULTS: RefCell<FaultConfig> = RefCell::new(FaultConfig::default());
+        static RESTORE_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(crate) struct FaultGuard;
+
+    impl FaultGuard {
+        pub(crate) fn set(config: FaultConfig) -> Self {
+            FAULTS.with(|f| *f.borrow_mut() = config);
+            RESTORE_ATTEMPTS.with(|n| n.set(0));
+            Self
+        }
+    }
+
+    impl Drop for FaultGuard {
+        fn drop(&mut self) {
+            FAULTS.with(|f| *f.borrow_mut() = FaultConfig::default());
+            RESTORE_ATTEMPTS.with(|n| n.set(0));
+        }
+    }
+
+    pub(crate) fn fail_base_write() -> bool {
+        FAULTS.with(|f| f.borrow().fail_base_write)
+    }
+
+    pub(crate) fn fail_target_write() -> bool {
+        FAULTS.with(|f| f.borrow().fail_target_write)
+    }
+
+    pub(crate) fn fail_next_restore_if_due() -> bool {
+        let limit = FAULTS.with(|f| f.borrow().fail_restore_at);
+        RESTORE_ATTEMPTS.with(|n| {
+            let current = n.get();
+            n.set(current + 1);
+            limit == Some(current + 1)
+        })
+    }
 }
 
 /// 一个待清理的恢复版本或基准文件，附带分析时的大小与修改时间。
@@ -587,6 +660,10 @@ fn restore_file(session: &Session, checkpoint: &FileCheckpoint) -> Result<(), St
 fn restore_file_in(session: &Session, roots: &[PathBuf], checkpoint: &FileCheckpoint) -> Result<(), String> {
     verify_restore_in(roots, checkpoint)?;
     if let Some(before) = &checkpoint.before {
+        #[cfg(test)]
+        if test_faults::fail_next_restore_if_due() {
+            return Err("injected restore write failure".to_string());
+        }
         return djg_core::tool::save_file(&checkpoint.path, Some(checkpoint.after.as_bytes()), before.as_bytes())
             .map_err(|e| e.to_string());
     }
@@ -868,6 +945,180 @@ mod tests {
         assert!(shared.exists(), "an unreadable version may still need the base");
         assert!(dir.join("garbled.delta.json").exists());
         std::fs::remove_dir_all(artifacts).ok();
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    fn list_checkpoint_files(artifacts: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(artifacts.join("checkpoints"))
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn 写基准失败不写目标且不留孤儿基准() {
+        let base = std::env::temp_dir().join(djg_core::new_id());
+        let workspace = base.join("workspace");
+        let session = session_in(&workspace);
+        let file = workspace.join("big.txt");
+        let v0 = "甲".repeat(20_000);
+        let v1 = v0.replacen('甲', "乙", 1);
+        std::fs::write(&file, &v1).unwrap();
+        {
+            let _guard =
+                test_faults::FaultGuard::set(test_faults::FaultConfig { fail_base_write: true, ..Default::default() });
+            assert!(
+                capture_in(&session, std::slice::from_ref(&workspace), "base-fail", &file, Some(&v0), &v1).is_err()
+            );
+        }
+        assert!(list_checkpoint_files(&session.artifact_dir()).is_empty(), "基准写失败不能留下任何文件");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), v1);
+        std::fs::remove_dir_all(session.artifact_dir()).ok();
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn 写版本目标失败清理新建孤儿基准但保留被引用共享基准() {
+        let base = std::env::temp_dir().join(djg_core::new_id());
+        let workspace = base.join("workspace");
+        let session = session_in(&workspace);
+        let file = workspace.join("big.txt");
+        let v0 = "€".repeat(20_000);
+        let v1 = v0.replacen('€', "℃🌿", 1);
+        let v2 = v1.replacen('🌿', "☘", 1);
+
+        // 目标 .delta.json 写失败：刚写出的孤儿 .base 应立即清理。
+        {
+            let _guard = test_faults::FaultGuard::set(test_faults::FaultConfig {
+                fail_target_write: true,
+                ..Default::default()
+            });
+            assert!(
+                capture_in(&session, std::slice::from_ref(&workspace), "delta-orphan", &file, Some(&v0), &v1).is_err()
+            );
+        }
+        assert!(list_checkpoint_files(&session.artifact_dir()).is_empty(), "孤儿 .base 不应残留");
+        let artifacts = session.artifact_dir();
+        let ckpt_dir = artifacts.join("checkpoints");
+        assert!(!base_path(&ckpt_dir, &file).exists());
+
+        // 成功写出一个版本后，已有共享基准被引用时，后续目标写失败不得误删共享基准。
+        assert!(
+            capture_in(&session, std::slice::from_ref(&workspace), "delta-ok", &file, Some(&v0), &v1).unwrap().saved()
+        );
+        let shared = base_path(&ckpt_dir, &file);
+        assert!(shared.exists());
+        {
+            let _guard = test_faults::FaultGuard::set(test_faults::FaultConfig {
+                fail_target_write: true,
+                ..Default::default()
+            });
+            assert!(
+                capture_in(&session, std::slice::from_ref(&workspace), "delta-fail-2", &file, Some(&v1), &v2).is_err()
+            );
+        }
+        assert!(shared.exists(), "仍被 delta-ok 引用的共享基准必须保留");
+        assert!(available(&session, "delta-ok") && !available(&session, "delta-fail-2"));
+        let loaded = read(&session.artifact_dir(), "delta-ok").unwrap();
+        assert_eq!(loaded.before.as_deref(), Some(v0.as_str()));
+        assert_eq!(loaded.after, v1);
+        std::fs::remove_dir_all(artifacts).ok();
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn 注入第二个文件写回失败报告计数准确且剩余可重试() {
+        let base = std::env::temp_dir().join(djg_core::new_id());
+        let workspace = base.join("workspace");
+        let session = session_in(&workspace);
+        let paths = [workspace.join("a.txt"), workspace.join("b.txt"), workspace.join("c.txt")];
+        let turn: Vec<FileCheckpoint> = paths
+            .iter()
+            .enumerate()
+            .map(|(i, path)| {
+                let after = format!("{i}-after");
+                std::fs::write(path, &after).unwrap();
+                FileCheckpoint { path: path.clone(), before: Some(format!("{i}-before")), after }
+            })
+            .collect();
+
+        let report = {
+            let _guard = test_faults::FaultGuard::set(test_faults::FaultConfig {
+                fail_restore_at: Some(2),
+                ..Default::default()
+            });
+            restore_batch(&session, &turn, |_, _, _| {})
+        };
+        assert!(report.refused.is_none(), "预检阶段全部通过");
+        assert_eq!(report.restored, vec![paths[0].clone()]);
+        assert_eq!(report.failed.as_ref().map(|(p, _)| p.clone()), Some(paths[1].clone()));
+        assert_eq!(report.waiting, vec![paths[2].clone()]);
+        assert!(!report.is_ok());
+        assert_eq!(std::fs::read_to_string(&paths[0]).unwrap(), "0-before");
+        assert_eq!(std::fs::read_to_string(&paths[1]).unwrap(), "1-after", "失败项本身未被改写");
+        assert_eq!(std::fs::read_to_string(&paths[2]).unwrap(), "2-after", "失败即停止，后续项未处理");
+        let err = report.error(&workspace).unwrap();
+        assert!(err.contains("a.txt") && err.contains("b.txt") && err.contains("c.txt"));
+
+        // 已恢复的 a.txt 当前磁盘内容已是 before，盲重试整批会被预检拒绝且不改任何文件；只重试剩余 [b, c] 成功。
+        let full_retry = restore_batch(&session, &turn, |_, _, _| {});
+        assert!(full_retry.refused.is_some());
+        assert!(full_retry.restored.is_empty());
+        assert_eq!(std::fs::read_to_string(&paths[1]).unwrap(), "1-after");
+
+        let remaining = &turn[1..];
+        let retry = restore_batch(&session, remaining, |_, _, _| {});
+        assert!(retry.is_ok(), "故障解除后剩余项可完整重试：{:?}", retry.error(&workspace));
+        assert_eq!(retry.restored, vec![paths[1].clone(), paths[2].clone()]);
+        assert_eq!(std::fs::read_to_string(&paths[1]).unwrap(), "1-before");
+        assert_eq!(std::fs::read_to_string(&paths[2]).unwrap(), "2-before");
+        std::fs::remove_dir_all(session.artifact_dir()).ok();
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn 预检后目标被替换成目录导致写回失败且未恢复项清晰() {
+        let base = std::env::temp_dir().join(djg_core::new_id());
+        let workspace = base.join("workspace");
+        let session = session_in(&workspace);
+        let paths = [workspace.join("a.txt"), workspace.join("b.txt"), workspace.join("c.txt")];
+        let turn: Vec<FileCheckpoint> = paths
+            .iter()
+            .enumerate()
+            .map(|(i, path)| {
+                let after = format!("dir-{i}-after");
+                std::fs::write(path, &after).unwrap();
+                FileCheckpoint { path: path.clone(), before: Some(format!("dir-{i}-before")), after }
+            })
+            .collect();
+
+        let mut swapped = false;
+        let report = restore_batch(&session, &turn, |index, _, path| {
+            if index == 1 && !swapped {
+                assert_eq!(path, paths[1]);
+                std::fs::remove_file(path).unwrap();
+                std::fs::create_dir(path).unwrap();
+                swapped = true;
+            }
+        });
+        assert!(swapped && report.refused.is_none());
+        assert_eq!(report.restored, vec![paths[0].clone()]);
+        assert_eq!(report.failed.as_ref().map(|(p, _)| p.clone()), Some(paths[1].clone()));
+        assert_eq!(report.waiting, vec![paths[2].clone()]);
+        assert!(paths[1].is_dir(), "替换成的目录不被误删");
+        assert_eq!(std::fs::read_to_string(&paths[2]).unwrap(), "dir-2-after");
+
+        // 恢复为符合 after 的普通文件后重试剩余两项成功。
+        std::fs::remove_dir(&paths[1]).unwrap();
+        std::fs::write(&paths[1], &turn[1].after).unwrap();
+        let retry = restore_batch(&session, &turn[1..], |_, _, _| {});
+        assert!(retry.is_ok(), "{:?}", retry.error(&workspace));
+        assert_eq!(std::fs::read_to_string(&paths[1]).unwrap(), "dir-1-before");
+        std::fs::remove_dir_all(session.artifact_dir()).ok();
         std::fs::remove_dir_all(base).unwrap();
     }
 }

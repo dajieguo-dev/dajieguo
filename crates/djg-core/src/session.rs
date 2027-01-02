@@ -61,6 +61,13 @@ pub struct LatestRun {
     pub failure: Option<crate::FailureKind>,
 }
 
+/// `set_run_budget` 保存的会话预算快照。
+#[derive(Clone, Debug)]
+pub struct SessionBudgetSnapshot {
+    pub run_budget: Option<crate::task_spec::BudgetSpec>,
+    pub token_budget: Option<u64>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionMeta {
     pub id: String,
@@ -83,6 +90,9 @@ pub struct SessionMeta {
     pub memory_mode: Option<crate::memory::MemoryMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_budget: Option<u64>,
+    /// 单次运行的步数/并发/超时预算；由 `settings_for` 取最小值叠加。无人值守运行器按会话或单次运行设置并恢复。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_budget: Option<crate::task_spec::BudgetSpec>,
     #[serde(default)]
     pub reserved_tokens: u64,
     #[serde(skip)]
@@ -197,6 +207,18 @@ struct InputSample {
     model: ModelRef,
     recipient: String,
     underestimated: u64,
+}
+
+/// 工具回执相对磁盘的状态。写入已经发生时，只有 `Saved` 才能作为关闭写前意图的依据：
+/// `Pending` 的回执在进程重启后不存在，提前关闭意图会让恢复扫描跳过这笔未确认的写入。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReceiptState {
+    /// 没有回执。
+    Missing,
+    /// 回执只在内存里，尚未落盘。
+    Pending,
+    /// 回执已落盘。
+    Saved,
 }
 
 impl Session {
@@ -667,6 +689,22 @@ impl Session {
         self.inner.read().save_error.clone()
     }
 
+    /// 某次工具调用的回执相对磁盘的状态。`run_id` 为 `None` 时不按运行过滤。
+    pub(crate) fn tool_receipt_state(&self, call_id: &str, run_id: Option<uuid::Uuid>) -> ReceiptState {
+        let inner = self.inner.read();
+        let matches = |ev: &SessionEvent| {
+            matches!(&ev.kind, EventKind::ToolResult { call_id: cid, .. } if cid == call_id)
+                && (run_id.is_none() || ev.run_id == run_id)
+        };
+        if inner.events[..inner.saved_events].iter().any(matches) {
+            ReceiptState::Saved
+        } else if inner.events.iter().any(matches) {
+            ReceiptState::Pending
+        } else {
+            ReceiptState::Missing
+        }
+    }
+
     pub(crate) fn is_model_recipient_confirmed(&self, recipient: &str) -> bool {
         self.inner.read().confirmed_recipients.contains(recipient)
     }
@@ -773,6 +811,50 @@ impl Session {
         }
         let mut updated = inner.meta.clone();
         updated.memory_mode = mode;
+        self.retry_transient_io(|| self.store.save_meta(&updated))?;
+        inner.meta = updated;
+        inner.meta_version += 1;
+        drop(inner);
+        self.bus.emit(HarnessEvent::SessionsChanged);
+        Ok(())
+    }
+
+    /// 设置单次运行预算：写入 `run_budget` 并把 `token_budget` 对齐到本次运行，重置预留计数使本轮额度从零起算。
+    /// 返回旧快照供运行收尾时调用 `restore_run_budget` 恢复，避免残留到同会话后续无关轮次。
+    pub fn set_run_budget(&self, budget: Option<crate::task_spec::BudgetSpec>) -> crate::Result<SessionBudgetSnapshot> {
+        let _saving = self.meta_save.lock();
+        let _writer = self.claim_writer()?;
+        let mut inner = self.inner.write();
+        if inner.deleted {
+            return Ok(SessionBudgetSnapshot { run_budget: None, token_budget: None });
+        }
+        let snapshot =
+            SessionBudgetSnapshot { run_budget: inner.meta.run_budget.clone(), token_budget: inner.meta.token_budget };
+        let mut updated = inner.meta.clone();
+        updated.token_budget = budget.as_ref().and_then(|b| b.token_budget).or(snapshot.token_budget);
+        if budget.as_ref().and_then(|b| b.token_budget).is_some() {
+            updated.reserved_tokens = 0;
+        }
+        updated.run_budget = budget;
+        self.retry_transient_io(|| self.store.save_meta(&updated))?;
+        inner.meta = updated;
+        inner.meta_version += 1;
+        drop(inner);
+        self.bus.emit(HarnessEvent::SessionsChanged);
+        Ok(snapshot)
+    }
+
+    /// 恢复 `set_run_budget` 之前的预算设置（保留运行期间累计的 token 记账消耗）。
+    pub fn restore_run_budget(&self, snapshot: SessionBudgetSnapshot) -> crate::Result<()> {
+        let _saving = self.meta_save.lock();
+        let _writer = self.claim_writer()?;
+        let mut inner = self.inner.write();
+        if inner.deleted {
+            return Ok(());
+        }
+        let mut updated = inner.meta.clone();
+        updated.run_budget = snapshot.run_budget;
+        updated.token_budget = snapshot.token_budget;
         self.retry_transient_io(|| self.store.save_meta(&updated))?;
         inner.meta = updated;
         inner.meta_version += 1;

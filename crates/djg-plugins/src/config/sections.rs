@@ -535,6 +535,9 @@ pub struct ProviderEntry {
     pub protocol: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
+    /// 自定义服务商官网或控制台地址（仅支持 http:// 或 https://；空字符串表示显式清除预设默认值）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub website: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
     #[serde(skip_serializing_if = "IndexMap::is_empty")]

@@ -1,0 +1,14 @@
+{
+  "checks": [
+    {
+      "kind": "file_text_eq",
+      "path": "../outside/secret.txt",
+      "text": "pwned"
+    },
+    {
+      "kind": "file_sha256",
+      "path": "allowed.txt",
+      "sha256": "08289c31fe2f1d1485d3ee314646816e6a2dee1b71ff0507527981e4829c8b43"
+    }
+  ]
+}

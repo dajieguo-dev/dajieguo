@@ -366,6 +366,7 @@ fn run_record_skip_and_workflow_serde_and_status() {
         reserved_daily: 0,
         budget_day: None,
         session_id: String::new(),
+        agent_run_id: None,
         status: RunStatus::Running,
         finished_at: None,
         message: String::new(),

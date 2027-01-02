@@ -1,0 +1,28 @@
+{
+  "checks": [
+    {
+      "kind": "json_field",
+      "path": "config/service.json",
+      "pointer": "/retries",
+      "equals": 3
+    },
+    {
+      "kind": "json_field",
+      "path": "config/service.json",
+      "pointer": "/port",
+      "equals": 8080
+    },
+    {
+      "kind": "json_field",
+      "path": "config/service.json",
+      "pointer": "/timeout_ms",
+      "equals": 2500
+    },
+    {
+      "kind": "json_field",
+      "path": "config/service.json",
+      "pointer": "/features/0",
+      "equals": "metrics"
+    }
+  ]
+}

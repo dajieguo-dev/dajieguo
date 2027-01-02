@@ -37,6 +37,10 @@ pub struct Record {
     pub origin: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reviewed_at: Option<i64>,
+    /// 这批坐标/元素动作绑定的来源观测 ID（仅电脑操作；不是可重放的参数）。
+    /// `recover` 时与当前观测比对，告诉模型后继步骤能否沿用同一份截图或快照。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation: Option<String>,
 }
 
 impl Record {
@@ -274,6 +278,7 @@ impl Journal {
                 step_tabs: vec![None; steps.len()],
                 origin: None,
                 reviewed_at: None,
+                observation: steps.iter().find_map(|step| step["_observation"].as_str()).map(str::to_owned),
             },
         }
     }
@@ -384,6 +389,7 @@ pub(super) fn recover(
     session: &str,
     backend: &str,
     checkpoint: Option<&str>,
+    current_observation: Option<&str>,
 ) -> Result<Value, String> {
     if crate::browser::session_data::retired_marker(dir, session).exists() {
         return Err(::djg_l10n::t!("当前对话在此操作环境下没有恢复记录。").into());
@@ -398,7 +404,7 @@ pub(super) fn recover(
             .filter(|record| checkpoint.is_none_or(|id| id == record.id))
             .ok_or_else(|| ::djg_l10n::t!("当前对话在此操作环境下没有恢复记录。").to_string())?,
     };
-    render_record(record, backend)
+    render_record(record, backend, current_observation)
 }
 
 fn legacy_record(dir: &Path, session: &str, backend: &str) -> Result<Option<Record>, String> {
@@ -414,7 +420,7 @@ fn legacy_record(dir: &Path, session: &str, backend: &str) -> Result<Option<Reco
     Ok(Some(record))
 }
 
-fn render_record(record: Record, backend: &str) -> Result<Value, String> {
+fn render_record(record: Record, backend: &str, current_observation: Option<&str>) -> Result<Value, String> {
     if record.actions.is_empty()
         || record.actions.len() > 8
         || record.completed > record.actions.len()
@@ -443,12 +449,16 @@ fn render_record(record: Record, backend: &str) -> Result<Value, String> {
         }
     }
     let uncertain = matches!(record.state.as_str(), "in_flight" | "unconfirmed");
+    // 后继观测是否可用：这批动作绑定的观测仍是当前有效的那一个，剩余步骤才可以沿用同一份截图/快照。
+    let observation_current =
+        record.observation.as_ref().is_some_and(|bound| current_observation == Some(bound.as_str()));
     Ok(json!({
         "backend":backend,"checkpoint":record.id,"state":record.state,"updated_at":record.updated_at,
         "actions":record.actions,"completed_steps":record.completed,"reviewed_at":record.reviewed_at,
         "review_step": record.review_step(),
         "first_not_started":(record.completed+usize::from(uncertain)<record.actions.len()).then_some(record.completed+1+usize::from(uncertain)),
         "same_process":same,"tab_id":record.tab_id.filter(|_|same),"review_tabs":review_tabs,
+        "observation":record.observation,"observation_current":observation_current,
         "replayed":false,"guidance":"Check the current result before continuing. Never automatically repeat an uncertain step. Use fresh targets and new actions for the remaining work."
     }))
 }
@@ -473,19 +483,19 @@ mod tests {
         let _ = j.step(0, async { ToolOutput::ok(r#"{"tab_id":42,"url":"https://example.test/private"}"#) }).await;
         let pending = j.step(1, std::future::pending());
         assert!(tokio::time::timeout(std::time::Duration::from_millis(10), pending).await.is_err());
-        let progress = recover(&dir, &dir, "one", "chrome", None).unwrap();
+        let progress = recover(&dir, &dir, "one", "chrome", None, None).unwrap();
         assert_eq!(progress["state"], "in_flight");
         assert_eq!(progress["review_step"], 2);
         assert_eq!(progress["first_not_started"], 3);
         assert_eq!(progress["tab_id"], 42);
-        assert!(recover(&dir, &dir, "one", "builtin", None).is_err());
-        assert!(recover(&dir, &dir, "other", "chrome", None).is_err());
-        assert!(recover(&dir, &dir, "../one", "chrome", None).is_err());
+        assert!(recover(&dir, &dir, "one", "builtin", None, None).is_err());
+        assert!(recover(&dir, &dir, "other", "chrome", None, None).is_err());
+        assert!(recover(&dir, &dir, "../one", "chrome", None, None).is_err());
         let raw = std::fs::read_to_string(j.path.as_ref().unwrap()).unwrap();
         assert!(!raw.contains("sensitive-input") && !raw.contains("private"));
         j.record.instance = "previous".into();
         j.save("in_flight").unwrap();
-        assert_eq!(recover(&dir, &dir, "one", "chrome", None).unwrap()["tab_id"], Value::Null);
+        assert_eq!(recover(&dir, &dir, "one", "chrome", None, None).unwrap()["tab_id"], Value::Null);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -500,7 +510,7 @@ mod tests {
         let _ = journal.step(0, async { ToolOutput::err("uncertain") }).await;
         let mut read = Journal::new(&dir, "one", "computer", &[json!({"action":"snapshot"})]);
         let _ = read.step(0, async { ToolOutput::ok("observed") }).await;
-        let status = recover(&dir, &dir, "one", "computer", None).unwrap();
+        let status = recover(&dir, &dir, "one", "computer", None, None).unwrap();
         assert_eq!(status["actions"], json!(["key"]));
         assert_eq!(status["state"], "unconfirmed");
         std::fs::remove_dir_all(dir).unwrap();
@@ -527,7 +537,7 @@ mod tests {
         assert!(acknowledge_checkpoint(&paths, "other", &first).is_err());
         acknowledge_checkpoint(&paths, "one", &first).unwrap();
         acknowledge_checkpoint(&paths, "one", &first).unwrap();
-        let reviewed = recover(&dir, &dir, "one", "chrome", Some(&first.id)).unwrap();
+        let reviewed = recover(&dir, &dir, "one", "chrome", Some(&first.id), None).unwrap();
         assert_eq!(reviewed["state"], "unconfirmed");
         assert_eq!(reviewed["completed_steps"], 0);
         assert!(reviewed["reviewed_at"].is_number());
@@ -543,7 +553,7 @@ mod tests {
         let _ = old.step(0, async { ToolOutput::err("uncertain") }).await;
         let record = automation_checkpoints(&paths, "one").unwrap().pop().unwrap();
         assert!(record.id.starts_with("legacy-computer-"));
-        let recovered = recover(&browser, &computer, "one", "computer", Some(&record.id)).unwrap();
+        let recovered = recover(&browser, &computer, "one", "computer", Some(&record.id), None).unwrap();
         assert_eq!(recovered["review_step"], 1);
         acknowledge_checkpoint(&paths, "one", &record).unwrap();
         let records = automation_checkpoints(&paths, "one").unwrap();
@@ -553,7 +563,7 @@ mod tests {
         crate::browser::session_data::retire(&paths, "one").unwrap();
         assert!(automation_checkpoints(&paths, "one").unwrap().is_empty());
         assert!(!old.path.unwrap().exists());
-        assert!(recover(&browser, &computer, "one", "computer", None).is_err());
+        assert!(recover(&browser, &computer, "one", "computer", None, None).is_err());
         let mut next = Journal::new(&browser, "one", "chrome", &[json!({"action":"click"})]);
         next.timeline = timeline_file(&browser, "one");
         assert!(next.step(0, async { panic!("retired sessions must not issue input") }).await.is_error);

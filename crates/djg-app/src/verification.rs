@@ -2,14 +2,20 @@
 
 use std::collections::HashMap;
 
+use djg_core::Harness;
 use djg_core::evidence::{RunEvidence, VerificationGrade};
 use djg_core::schedule::{RunRecord, RunStatus};
-use djg_core::{Harness, compute_verification_grade};
 
 use crate::kit;
 use crate::model::Model;
 use crate::prelude::*;
 use crate::theme::Tone;
+
+/// 纯验证等级：直接映射宿主验证报告本身（无报告为 `Unverified`），与执行终态分开。
+/// 供结果卡/任务列表合并后统一替换旧的 `compute_verification_grade` 显示口径。
+pub fn pure_verification_grade(report: &djg_core::VerificationReport) -> VerificationGrade {
+    djg_core::task_spec::pure_verification_grade(report)
+}
 
 pub fn grade_label(grade: VerificationGrade) -> &'static str {
     match grade {
@@ -64,24 +70,27 @@ impl GradeQuery {
 
     pub fn compute(&self, harness: &Harness) -> VerificationGrade {
         match self {
-            Self::TaskRun(run) => harness
-                .task_run_verification_grade(run)
-                .unwrap_or_else(|_| compute_verification_grade(run.status, None, None)),
+            Self::TaskRun(run) => harness.task_run_verification_grade(run).unwrap_or(VerificationGrade::Unverified),
             Self::Evidence { session_id, run_id } => {
-                let ev = match run_id {
-                    Some(id) => harness.run_evidence(session_id, *id).ok().flatten(),
-                    None => harness.latest_run_evidence(session_id).ok().flatten(),
+                // 指定运行号只认该 run_id 的证据；未指定运行号时也只锚定 meta.latest_run 的运行号，不回退「最近一份证据」
+                let target = match run_id {
+                    Some(id) => Some(*id),
+                    None => harness.cached_meta(session_id).and_then(|meta| meta.latest_run.map(|r| r.id)),
                 };
-                if let Some(ev) = ev {
-                    return ev.grade();
+                match target {
+                    Some(id) => harness
+                        .run_evidence(session_id, id)
+                        .ok()
+                        .flatten()
+                        .map(|ev| {
+                            ev.verification
+                                .as_ref()
+                                .map(pure_verification_grade)
+                                .unwrap_or(VerificationGrade::Unverified)
+                        })
+                        .unwrap_or(VerificationGrade::Unverified),
+                    None => VerificationGrade::Unverified,
                 }
-                if let Some(meta) = harness.cached_meta(session_id)
-                    && let Some(latest) = meta.latest_run
-                {
-                    let status = latest.status.unwrap_or(RunStatus::Interrupted);
-                    return compute_verification_grade(status, None, None);
-                }
-                VerificationGrade::Unverified
             }
         }
     }
@@ -258,27 +267,14 @@ pub fn notice_flags_from_evidence(ev: Option<&RunEvidence>, approval_pending: bo
     }
 }
 
-/// 计算分级但只在运行未开验证器且终态失败时把执行失败与验证未通过区分开。
-pub fn grade_from_evidence_or_status(status: RunStatus, ev: Option<&RunEvidence>) -> VerificationGrade {
-    ev.map(RunEvidence::grade).unwrap_or_else(|| compute_verification_grade(status, None, None))
+/// 从本轮匹配到的证据取分级；本轮无证据时返回 `Unverified`（执行终态由 `status` 单独表达，绝不借用别轮 Passed）。
+pub fn grade_from_evidence_or_status(_status: RunStatus, ev: Option<&RunEvidence>) -> VerificationGrade {
+    ev.map(RunEvidence::grade).unwrap_or(VerificationGrade::Unverified)
 }
 
-/// 在后台线程为一次定时任务运行匹配证据：run_id 精确优先，其次时间窗口最近，最后回退该会话最新一份证据。
+/// 在后台线程为一次定时任务运行匹配严格属于本轮的证据：显式 run_id 精确匹配，旧记录仅唯一可确认时采用。
 pub fn evidence_for_run(harness: &Harness, run: &RunRecord) -> Option<RunEvidence> {
-    if run.session_id.is_empty() {
-        return None;
-    }
-    let list = djg_core::list_run_evidence(&harness.artifact_dir(&run.session_id), Some(&run.session_id)).ok()?;
-    if list.is_empty() {
-        return None;
-    }
-    if let Some(id) = run.id.as_deref()
-        && let Some(ev) = list.iter().find(|e| e.run_id.to_string() == id)
-    {
-        return Some(ev.clone());
-    }
-    let reference = run.finished_at.unwrap_or(run.at);
-    list.into_iter().min_by_key(|e| (e.finished_at_ms - reference).abs().min((e.started_at_ms - run.at).abs()))
+    harness.task_run_evidence(run).ok().flatten()
 }
 
 /// 定时任务完成时系统通知正文（四类之一，标题 + 耗时/验证摘要/失败原因），在后台线程调用。
@@ -379,6 +375,48 @@ mod tests {
             completion_notice_kind(RunStatus::Failed, VerificationGrade::Passed, NoticeFlags::default()),
             CompletionNoticeKind::NeedsIntervention
         );
+    }
+
+    #[test]
+    fn 定时完成通知不借用同会话上一轮证据() {
+        use djg_core::evidence::{RunEvidence, VerificationReport};
+        use djg_core::schedule::{RunRecord, RunStatus};
+        use serde_json::json;
+
+        let (_rig, core) = crate::testkit::boot(&[]);
+        let harness = &core.harness;
+        let sid = format!("sess-{}", djg_core::new_id());
+        let r1 = uuid::Uuid::now_v7();
+        let r2 = uuid::Uuid::now_v7();
+        let now = chrono::Local::now().timestamp_millis();
+        harness
+            .save_run_evidence(&RunEvidence {
+                session_id: sid.clone(),
+                run_id: r1,
+                status: RunStatus::Done,
+                verification: Some(VerificationReport::passed("ROUND1_ONLY_SUMMARY", Vec::new())),
+                started_at_ms: now - 86_400_000,
+                finished_at_ms: now - 86_390_000,
+                ..Default::default()
+            })
+            .unwrap();
+        let rec2: RunRecord = serde_json::from_value(json!({
+            "id": r2.simple().to_string(),
+            "session_id": sid,
+            "status": "failed",
+            "at": now - 10_000,
+            "finished_at": now - 1_000,
+            "message": "second round failed"
+        }))
+        .unwrap();
+        assert!(crate::verification::evidence_for_run(harness, &rec2).is_none());
+        let body = crate::verification::schedule_completion_body(harness, "job", &rec2, false);
+        assert!(!body.contains("ROUND1_ONLY_SUMMARY"), "通知不得包含上一轮验证摘要：{body}");
+        assert_eq!(
+            crate::verification::grade_from_evidence_or_status(RunStatus::Failed, None),
+            djg_core::VerificationGrade::Unverified
+        );
+        harness.shutdown();
     }
 
     #[test]

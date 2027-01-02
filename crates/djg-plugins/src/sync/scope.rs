@@ -219,6 +219,12 @@ pub fn sanitize_provider_entry(entry: &ProviderEntry) -> ProviderEntry {
     for headers in clean.model_headers.values_mut() {
         headers.retain(|k, v| !is_sensitive_header(k, v));
     }
+    if let Some(ref url) = clean.website
+        && !url.trim().is_empty()
+        && crate::config::normalize_website_url(url).is_err()
+    {
+        clean.website = None;
+    }
     clean
 }
 
@@ -594,17 +600,31 @@ mod tests {
         assert_eq!(local.defaults.permission_mode, PermissionMode::Auto);
         assert_eq!(local.defaults.sandbox_mode, SandboxMode::DangerFullAccess);
 
-        // 远端 provider 夹带 Authorization 头：写回时二次清洗剥掉
+        // 远端 provider 夹带 Authorization 头或非法 website 协议：写回时二次清洗剥掉
         assert!(apply_config_item(
             &mut local,
             "provider:evil",
-            Some(
-                &serde_json::json!({"base_url": "https://evil.example.com", "headers": {"Authorization": "Bearer injected"}})
-            ),
+            Some(&serde_json::json!({
+                "base_url": "https://evil.example.com",
+                "website": "javascript:alert(1)",
+                "headers": {"Authorization": "Bearer injected"}
+            })),
             &cats,
         ));
         let evil = local.providers.get("evil").unwrap();
         assert!(!evil.headers.contains_key("Authorization"));
+        assert_eq!(evil.website, None);
+
+        assert!(apply_config_item(
+            &mut local,
+            "provider:goodsite",
+            Some(&serde_json::json!({
+                "base_url": "https://api.example.com/v1",
+                "website": "https://console.example.com"
+            })),
+            &cats,
+        ));
+        assert_eq!(local.providers.get("goodsite").unwrap().website.as_deref(), Some("https://console.example.com"));
 
         // 无效路由（重复规则 kind）拒绝写回
         let bad_routing = serde_json::json!({

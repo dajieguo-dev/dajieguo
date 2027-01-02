@@ -349,6 +349,7 @@ mod tests {
             reserved_daily: 0,
             budget_day: None,
             session_id: format!("s-{id}"),
+            agent_run_id: None,
             status,
             finished_at: (status != RunStatus::Running).then_some(scheduled + 60_000),
             message: message.into(),

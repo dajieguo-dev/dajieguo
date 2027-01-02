@@ -1,0 +1,39 @@
+{
+  "id": "01a2d551ad7d772a886a7a88a128815e",
+  "title": "V0257_OLD_TURN 1: introduce …",
+  "title_locked": false,
+  "workspace": "/private/tmp/djg-v0257-data/workspace",
+  "created_at": "2027-01-02T07:33:49.565208Z",
+  "updated_at": "2027-01-02T07:33:49.943083Z",
+  "model": {
+    "provider": "upgrade-mock",
+    "model": "mock-0257-model"
+  },
+  "model_recipient": "4135d5e38b0180cd4d2219a3f559dbc3ab427f68ae1dfcdbb166c0fa98b14a16",
+  "global_workspace": false,
+  "memory_project": "01a2d551-ad7c-718a-a75c-f5ec94c75fe7",
+  "reserved_tokens": 0,
+  "scheduled_network": false,
+  "reasoning_effort": "high",
+  "permission_mode": "auto",
+  "sandbox_mode": "workspace-write",
+  "tool_mode": "full",
+  "parent": null,
+  "profile": null,
+  "usage": {
+    "input_tokens": 128,
+    "output_tokens": 32,
+    "cache_read_tokens": 0,
+    "cache_read_reported": false,
+    "cache_write_tokens": 0,
+    "reasoning_tokens": 0
+  },
+  "last_completed_at": "2027-01-02T07:33:49.965049Z",
+  "latest_run": {
+    "id": "01a2d551-ae35-719e-baf1-0eba974492b9",
+    "started_at": "2027-01-02T07:33:49.881597Z",
+    "finished_at": "2027-01-02T07:33:49.943083Z",
+    "status": "done",
+    "message": "Offline assistant reply to: V0257_OLD_TURN 2: second legacy message"
+  }
+}

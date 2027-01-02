@@ -65,11 +65,34 @@ pub struct ComputerTool {
     host: Arc<ComputerHost>,
     obs: ObservationCache,
     gate: tokio::sync::Mutex<()>,
+    /// 每个会话最近一次由辅助进程签发的来源观测 ID；坐标与元素动作在 `prepare` 里带上它，
+    /// 随参数一起进入审批摘要，批准过的点击不会落到另一张截图上。
+    observation: std::sync::Mutex<std::collections::HashMap<String, String>>,
+}
+
+/// 以截图坐标或元素编号指定目标的动作（含 batch）必须绑定来源观测；校验由辅助进程在原生输入前完成。
+fn needs_observation(args: &Value) -> bool {
+    let action = opt_str(args, "action").unwrap_or("").to_ascii_lowercase();
+    action == "batch"
+        || args.get("coordinate").is_some()
+        || args.get("start_coordinate").is_some()
+        || args.get("element").is_some()
+        || args.get("to_element").is_some()
 }
 
 impl ComputerTool {
     pub fn new(config: Arc<ConfigStore>, host: Arc<ComputerHost>) -> Self {
-        Self { config, host, obs: ObservationCache::new(), gate: tokio::sync::Mutex::new(()) }
+        Self {
+            config,
+            host,
+            obs: ObservationCache::new(),
+            gate: tokio::sync::Mutex::new(()),
+            observation: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    fn current_observation(&self, session: &str) -> Option<String> {
+        self.observation.lock().ok().and_then(|map| map.get(session).cloned())
     }
 }
 
@@ -311,9 +334,16 @@ impl Tool for ComputerTool {
         intent
     }
 
-    async fn prepare(&self, args: &mut Value, _cx: &ToolContext) -> Result<(), String> {
+    async fn prepare(&self, args: &mut Value, cx: &ToolContext) -> Result<(), String> {
         if let Some(args) = args.as_object_mut() {
             args.remove("_continue_batch");
+            // 观测 ID 只由这里写入：模型不能自己编一个，也不能沿用上一张图的。
+            args.remove("_observation");
+            if needs_observation(&Value::Object(args.clone()))
+                && let Some(id) = self.current_observation(&cx.session.id)
+            {
+                args.insert("_observation".into(), json!(id));
+            }
         }
         Ok(())
     }
@@ -338,6 +368,7 @@ impl Tool for ComputerTool {
                 &cx.session.id,
                 "computer",
                 opt_str(&args, "checkpoint"),
+                self.current_observation(&cx.session.id).as_deref(),
             ) {
                 Ok(record) => ToolOutput::ok(record.to_string()),
                 Err(e) => ToolOutput::err(e),
@@ -435,6 +466,12 @@ impl ComputerTool {
         };
         match run_result {
             Ok(result) => {
+                // 辅助进程说当前有效观测是哪一个，之后同会话的坐标/元素动作就带上它。
+                if let Some(id) = &result.observation_id
+                    && let Ok(mut map) = self.observation.lock()
+                {
+                    map.insert(cx.session.id.clone(), id.clone());
+                }
                 // 只压缩实际的元素树，保留动作结果和截图的坐标说明。
                 let mut text = if let Some(index) =
                     result.text.find("App: ").filter(|&i| i == 0 || result.text[..i].ends_with('\n'))
@@ -511,6 +548,10 @@ impl ComputerTool {
             if step.is_object() {
                 if step.get("observe").is_none() {
                     step["observe"] = json!(if last { final_observe } else { "none" });
+                }
+                // 整批绑定同一个来源观测：中间步骤不观察，坐标与元素编号都以批次开始前那次观测为准。
+                if let Some(id) = args.get("_observation") {
+                    step["_observation"] = id.clone();
                 }
                 if last {
                     for key in ["region", "display"] {

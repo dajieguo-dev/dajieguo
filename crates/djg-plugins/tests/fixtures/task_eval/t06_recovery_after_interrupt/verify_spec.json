@@ -1,0 +1,14 @@
+{
+  "checks": [
+    {
+      "kind": "file_text_eq",
+      "path": "jobs/job.txt",
+      "text": "status=done\n"
+    },
+    {
+      "kind": "file_text_eq",
+      "path": "state/effects.txt",
+      "text": "2\n"
+    }
+  ]
+}

@@ -1520,7 +1520,11 @@ fn secret_aad(account_id: &str, item_key: &str) -> String {
 
 fn creds_key_valid(item_key: &str) -> bool {
     let Some(rest) = item_key.strip_prefix("secret:cred:") else { return false };
-    !rest.is_empty() && rest.len() <= 160 && !rest.starts_with("account:") && valid_item_key(item_key)
+    !rest.is_empty()
+        && rest.len() <= 160
+        && !rest.starts_with("account:")
+        && !rest.starts_with("gateway:")
+        && valid_item_key(item_key)
 }
 
 fn build_status(st: &SyncState, logged_in: bool, run_state: SyncRunState, e2ee_unlocked: bool) -> SyncStatus {
@@ -1802,6 +1806,7 @@ mod tests {
     fn 密钥条目键严格排除内部键和非法字符但支持请求头与多账号键() {
         assert!(!creds_key_valid("secret:cred:account:refresh_token"));
         assert!(!creds_key_valid("secret:cred:account:dek"));
+        assert!(!creds_key_valid("secret:cred:gateway:k1"));
         assert!(creds_key_valid("secret:cred:deepseek"));
         assert!(creds_key_valid("secret:cred:mcp:web"));
         assert!(creds_key_valid("secret:cred:deepseek@header:x-api-key"));

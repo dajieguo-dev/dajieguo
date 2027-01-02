@@ -346,6 +346,7 @@ fn run_rec(id: &str, status: RunStatus, at: i64, scheduled: Option<i64>) -> djg_
         reserved_daily: 0,
         budget_day: None,
         session_id: format!("s-{id}"),
+        agent_run_id: None,
         status,
         finished_at: None,
         message: String::new(),

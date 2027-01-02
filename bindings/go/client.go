@@ -28,9 +28,15 @@ const (
 	ClientProtocolMajor = 1
 	ClientProtocolMinor = 0
 
-	defaultWaitTimeout = 60 * time.Second
-	pollInterval       = 200 * time.Millisecond
-	retiredCap         = 1024
+	defaultWaitTimeout       = 60 * time.Second
+	defaultStartupTimeout    = 30 * time.Second
+	defaultInitializeTimeout = 30 * time.Second
+	pollInterval             = 200 * time.Millisecond
+	retiredCap               = 1024
+	stderrTailCap            = 64 * 1024
+	maxSubBuffer             = 512
+	maxSeenCommitted         = 16384
+	u64MaxSeqString          = "18446744073709551615"
 )
 
 // SupportsProtocolVersion 与 djg_protocol::ProtocolVersion::supports 语义一致。
@@ -39,11 +45,16 @@ func SupportsProtocolVersion(hostMajor, hostMinor, reqMajor, reqMinor int) bool 
 }
 
 type Options struct {
-	Workspace   string
-	Executable  string
-	Env         []string
-	Timeout     time.Duration
-	WaitTimeout time.Duration
+	Workspace  string
+	Executable string
+	Env        []string
+	// Timeout 是普通 RPC 请求超时（默认 10s），不影响 initialize 就绪预算。
+	Timeout time.Duration
+	// StartupTimeout 是子进程启动预算（默认 30s）。
+	StartupTimeout time.Duration
+	// InitializeTimeout 是协议 initialize 就绪预算（默认 30s）。
+	InitializeTimeout time.Duration
+	WaitTimeout       time.Duration
 	// CacheCapacity 是客户端本地缓存的终态运行数（默认 128），不影响服务端权威记录。
 	CacheCapacity int
 }
@@ -123,7 +134,18 @@ type RunEvent struct {
 	Currency           string          `json:"currency,omitempty"`
 	FinishReason       string          `json:"finish_reason,omitempty"`
 	Payload            json.RawMessage `json:"payload,omitempty"`
+	AfterSeq           string          `json:"after_seq,omitempty"`
+	FromSeq            string          `json:"from_seq,omitempty"`
+	ToSeq              string          `json:"to_seq,omitempty"`
+	Skipped            uint64          `json:"skipped,omitempty"`
+	Reason             string          `json:"reason,omitempty"`
+	InteractionID      string          `json:"interaction_id,omitempty"`
+	RootSessionID      string          `json:"root_session_id,omitempty"`
+	PolicyRevision     string          `json:"policy_revision,omitempty"`
 }
+
+// IsGap 报告该事件是否为显式事件流缺口通知（而非持久或瞬态会话事件）。
+func (ev RunEvent) IsGap() bool { return ev.Event == "event_gap" || ev.Category == "gap" }
 
 var (
 	ErrTimeout       = errors.New("dajieguo: timeout")
@@ -134,7 +156,15 @@ var (
 	ErrRunNotFound   = errors.New("dajieguo: run not found")
 )
 
-type TimeoutError struct{ Message string }
+type TimeoutError struct {
+	Message     string
+	Phase       string
+	Method      string
+	Waited      time.Duration
+	Budget      time.Duration
+	ChildExited bool
+	StderrTail  string
+}
 
 func (e *TimeoutError) Error() string    { return e.Message }
 func (e *TimeoutError) Category() string { return "timeout" }
@@ -282,8 +312,11 @@ type Client struct {
 	processDone  chan struct{}
 	writeSlot    chan struct{}
 	closeOnce    sync.Once
+	stderrTail   *tailBuffer
+	stderrPipe   *os.File
 
 	mu           sync.Mutex
+	replaySubs   map[string]*replayCollector
 	err          error
 	nextID       uint64
 	pending      map[string]chan frame
@@ -313,6 +346,80 @@ func resolveExecutable(exe string) string {
 	return exe
 }
 
+type tailBuffer struct {
+	mu   sync.Mutex
+	data []byte
+}
+
+func (b *tailBuffer) add(p []byte) {
+	if len(p) == 0 {
+		return
+	}
+	b.mu.Lock()
+	b.data = append(b.data, p...)
+	if len(b.data) > stderrTailCap {
+		b.data = append([]byte(nil), b.data[len(b.data)-stderrTailCap:]...)
+	}
+	b.mu.Unlock()
+}
+
+func (b *tailBuffer) tail() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	start := 0
+	if len(b.data) > 2000 {
+		start = len(b.data) - 2000
+	}
+	return string(b.data[start:])
+}
+
+func (c *Client) drainStderr(r *os.File) {
+	buf := make([]byte, 16384)
+	for {
+		n, err := r.Read(buf)
+		if n > 0 && c.stderrTail != nil {
+			c.stderrTail.add(buf[:n])
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+func (c *Client) childExited() bool {
+	select {
+	case <-c.processDone:
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *Client) timeoutError(phase, method string, waited, budget time.Duration) *TimeoutError {
+	exited := c.childExited()
+	tail := ""
+	if c.stderrTail != nil {
+		tail = c.stderrTail.tail()
+	}
+	label := "djg request timed out"
+	if phase == "initialize" {
+		label = "djg initialize handshake timed out"
+	} else if phase == "startup" {
+		label = "djg startup timed out"
+	}
+	methodPart := ""
+	if method != "" {
+		methodPart = " method=" + method
+	}
+	msg := fmt.Sprintf(
+		"%s: phase=%s%s waited=%.3fs budget=%.3fs child_exited=%t stderr_tail=%q",
+		label, phase, methodPart, waited.Seconds(), budget.Seconds(), exited, tail,
+	)
+	return &TimeoutError{
+		Message: msg, Phase: phase, Method: method, Waited: waited, Budget: budget, ChildExited: exited, StderrTail: tail,
+	}
+}
+
 func Connect(ctx context.Context, opts Options) (*Client, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -322,6 +429,12 @@ func Connect(ctx context.Context, opts Options) (*Client, error) {
 	}
 	if opts.Timeout <= 0 {
 		opts.Timeout = 10 * time.Second
+	}
+	if opts.StartupTimeout <= 0 {
+		opts.StartupTimeout = defaultStartupTimeout
+	}
+	if opts.InitializeTimeout <= 0 {
+		opts.InitializeTimeout = defaultInitializeTimeout
 	}
 	if opts.WaitTimeout <= 0 {
 		opts.WaitTimeout = defaultWaitTimeout
@@ -338,27 +451,64 @@ func Connect(ctx context.Context, opts Options) (*Client, error) {
 	}
 	cmd.Dir = opts.Workspace
 	cmd.Env = append(os.Environ(), opts.Env...)
-	cmd.Stderr = os.Stderr
+	rPipe, wPipe, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	cmd.Stderr = wPipe
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
+		rPipe.Close()
+		wPipe.Close()
 		return nil, err
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
+		rPipe.Close()
+		wPipe.Close()
 		stdin.Close()
 		return nil, err
 	}
-	if err := cmd.Start(); err != nil {
+	started := time.Now()
+	startCh := make(chan error, 1)
+	go func() { startCh <- cmd.Start() }()
+	select {
+	case err = <-startCh:
+	case <-time.After(opts.StartupTimeout):
+		go func() {
+			<-startCh
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}()
+		_ = stdin.Close()
+		_ = stdout.Close()
+		rPipe.Close()
+		wPipe.Close()
+		tail := ""
+		return nil, &TimeoutError{
+			Message: fmt.Sprintf(
+				"djg startup timed out: phase=startup waited=%.3fs budget=%.3fs child_exited=false stderr_tail=%q",
+				time.Since(started).Seconds(), opts.StartupTimeout.Seconds(), tail,
+			),
+			Phase: "startup", Waited: time.Since(started), Budget: opts.StartupTimeout, StderrTail: tail,
+		}
+	}
+	if err != nil {
+		rPipe.Close()
+		wPipe.Close()
 		stdin.Close()
 		stdout.Close()
 		return nil, err
 	}
+	_ = wPipe.Close()
 	c := &Client{
 		cmd: cmd, stdin: stdin, timeout: opts.Timeout, waitTimeout: opts.WaitTimeout, cacheCap: opts.CacheCapacity,
-		processDone: make(chan struct{}), writeSlot: make(chan struct{}, 1),
+		processDone: make(chan struct{}), writeSlot: make(chan struct{}, 1), stderrPipe: rPipe,
 		pending: make(map[string]chan frame), retired: make(map[string]struct{}), changed: make(chan struct{}),
 		finished: make(map[runKey]RunFinished), subs: make(map[string]*EventSubscription),
+		replaySubs: make(map[string]*replayCollector), stderrTail: &tailBuffer{},
 	}
+	go c.drainStderr(rPipe)
 	go c.read(stdout)
 	var info struct {
 		Type            string `json:"type"`
@@ -370,8 +520,16 @@ func Connect(ctx context.Context, opts Options) (*Client, error) {
 	}
 	err = c.request(ctx, "initialize", map[string]any{
 		"protocol_version": map[string]int{"major": ClientProtocolMajor, "minor": ClientProtocolMinor}, "client_name": "dajieguo-go",
-	}, &info, 0)
+	}, &info, opts.InitializeTimeout)
 	if err != nil || info.Type != "initialized" || !SupportsProtocolVersion(info.ProtocolVersion.Major, info.ProtocolVersion.Minor, ClientProtocolMajor, ClientProtocolMinor) {
+		var to *TimeoutError
+		if errors.As(err, &to) {
+			msg := to.Message
+			c.Close()
+			to.Message = msg
+			to.StderrTail = tailString(c)
+			return nil, to
+		}
 		c.Close()
 		if err != nil {
 			return nil, err
@@ -380,6 +538,13 @@ func Connect(ctx context.Context, opts Options) (*Client, error) {
 	}
 	c.capabilitiesSet(info.Capabilities)
 	return c, nil
+}
+
+func tailString(c *Client) string {
+	if c.stderrTail == nil {
+		return ""
+	}
+	return c.stderrTail.tail()
 }
 
 func (c *Client) capabilitiesSet(caps []string) {
@@ -623,11 +788,17 @@ func (c *Client) Close() {
 		case <-c.processDone:
 			timer.Stop()
 			_ = c.stdin.Close()
+			if c.stderrPipe != nil {
+				_ = c.stderrPipe.Close()
+			}
 			return
 		case <-timer.C:
 		}
 		_ = c.stdin.Close()
 		c.kill()
+		if c.stderrPipe != nil {
+			_ = c.stderrPipe.Close()
+		}
 	})
 }
 
@@ -648,11 +819,16 @@ func (c *Client) request(ctx context.Context, method string, params, result any,
 	if timeout <= 0 {
 		timeout = c.timeout
 	}
+	phase := "request"
+	if method == "initialize" {
+		phase = "initialize"
+	}
+	started := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
-			return &TimeoutError{Message: "djg request timed out: " + method}
+			return c.timeoutError(phase, method, time.Since(started), timeout)
 		}
 		return err
 	}
@@ -688,7 +864,7 @@ func (c *Client) request(ctx context.Context, method string, params, result any,
 	}
 	if err := c.write(ctx, append(data, '\n')); err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return &TimeoutError{Message: "djg request timed out: " + method}
+			return c.timeoutError(phase, method, time.Since(started), timeout)
 		}
 		c.mu.Lock()
 		if c.err != nil {
@@ -721,7 +897,7 @@ func (c *Client) request(ctx context.Context, method string, params, result any,
 	case <-ctx.Done():
 		c.retireID(id)
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return &TimeoutError{Message: "djg request timed out: " + method}
+			return c.timeoutError(phase, method, time.Since(started), timeout)
 		}
 		return ctx.Err()
 	}
@@ -788,6 +964,11 @@ func (c *Client) read(stdout io.ReadCloser) {
 			break
 		}
 	}
+	if de, ok := failure.(*DisconnectedError); ok {
+		// stdout EOF 后稍等 stderr 读线程排空尾部，便于定位崩溃/启动失败原因。
+		time.Sleep(50 * time.Millisecond)
+		failure = &DisconnectedError{Message: fmt.Sprintf("%s (stderr_tail=%q)", de.Message, tailString(c))}
+	}
 	c.mu.Lock()
 	if c.err == nil {
 		c.err = failure
@@ -801,6 +982,11 @@ func (c *Client) read(stdout io.ReadCloser) {
 	// 协议错误退出读循环时主动终止对端，避免 Wait 因对端仍在等 stdin 而卡住。
 	_ = c.cmd.Process.Kill()
 	_ = c.cmd.Wait()
+	if c.stderrPipe != nil {
+		// 给 stderr 读取 goroutine 一点排空窗口；关闭文件保证遗留子进程持写端时也不会卡住。
+		time.Sleep(10 * time.Millisecond)
+		_ = c.stderrPipe.Close()
+	}
 	c.mu.Lock()
 	subs := make([]*EventSubscription, 0, len(c.subs))
 	for _, sub := range c.subs {
@@ -868,6 +1054,15 @@ func (c *Client) receive(line []byte) error {
 			return &ProtocolError{Message: "invalid session/event params: " + err.Error()}
 		}
 		c.deliverEvent(ev)
+	case msg.Method == "event/gap":
+		var gap RunEvent
+		if err := json.Unmarshal(msg.Params, &gap); err != nil {
+			return &ProtocolError{Message: "invalid event/gap params: " + err.Error()}
+		}
+		gap.Event = "event_gap"
+		gap.Kind = "event_gap"
+		gap.Category = "gap"
+		c.deliverGap(gap)
 	case msg.Method == "" && msg.ID != "":
 		c.mu.Lock()
 		reply := c.pending[msg.ID]
@@ -887,7 +1082,39 @@ func (c *Client) receive(line []byte) error {
 	return nil
 }
 
+func (c *Client) collectReplay(ev RunEvent) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	col, ok := c.replaySubs[ev.SubscriptionID]
+	if !ok || ev.SubscriptionID == "" {
+		return false
+	}
+	col.events = append(col.events, ev)
+	return true
+}
+
+func (c *Client) deliverGap(gap RunEvent) {
+	c.mu.Lock()
+	subs := make([]*EventSubscription, 0, len(c.subs))
+	for _, sub := range c.subs {
+		if gap.SubscriptionID != "" && sub.subID != gap.SubscriptionID {
+			continue
+		}
+		if gap.SessionID != "" && sub.sessionID != gap.SessionID && sub.sessionID != "*" {
+			continue
+		}
+		subs = append(subs, sub)
+	}
+	c.mu.Unlock()
+	for _, sub := range subs {
+		sub.deliverGap(gap)
+	}
+}
+
 func (c *Client) deliverEvent(ev RunEvent) {
+	if ev.SubscriptionID != "" && c.collectReplay(ev) {
+		return
+	}
 	c.mu.Lock()
 	subs := make([]*EventSubscription, 0, len(c.subs))
 	for key, sub := range c.subs {
@@ -910,21 +1137,32 @@ func (c *Client) deliverEvent(ev RunEvent) {
 }
 
 type EventFilter struct {
-	SessionID string
-	RunID     string
+	SessionID   string
+	RunID       string
+	AfterSeq    string
+	ReplayLimit int
+	BufferSize  int
 }
 
 // EventSubscription 以 channel 形式消费服务端推送的事件。
+// 持久事件按 (session_id, seq) 去重；序号跳变、本地缓冲溢出或服务端 event/gap 都会产生 IsGap() 事件。
 type EventSubscription struct {
 	sessionID string
 	runID     string
+	subID     string
+	maxBuffer int
 	events    chan RunEvent
 	done      chan struct{}
+	wake      chan struct{}
 
-	mu     sync.Mutex
-	closed bool
-	err    error
-	client *Client
+	mu        sync.Mutex
+	closed    bool
+	err       error
+	client    *Client
+	queue     []RunEvent
+	seen      map[runKey]struct{}
+	seenOrder []runKey
+	lastSeq   map[string]uint64
 }
 
 func (s *EventSubscription) Events() <-chan RunEvent { return s.events }
@@ -950,37 +1188,246 @@ func (s *EventSubscription) Next(ctx context.Context) (RunEvent, error) {
 	}
 }
 
-func (s *EventSubscription) deliver(ev RunEvent) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
+func parseWireSeq(raw string) (uint64, bool) {
+	if raw == "" {
+		return 0, false
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return 0, false
+		}
+	}
+	v, err := strconv.ParseUint(raw, 10, 64)
+	return v, err == nil
+}
+
+func (s *EventSubscription) signal() {
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (s *EventSubscription) queueGapLocked(gap RunEvent, atFront bool) {
+	for i := range s.queue {
+		g := &s.queue[i]
+		if !g.IsGap() || g.SessionID != gap.SessionID || g.Reason != gap.Reason {
+			continue
+		}
+		if gap.FromSeq != "" {
+			lo, _ := parseWireSeq(gap.FromSeq)
+			if prev, ok := parseWireSeq(g.FromSeq); !ok || lo < prev {
+				g.FromSeq = gap.FromSeq
+			}
+		}
+		if gap.ToSeq != "" {
+			hi, _ := parseWireSeq(gap.ToSeq)
+			if prev, ok := parseWireSeq(g.ToSeq); !ok || hi > prev {
+				g.ToSeq = gap.ToSeq
+			}
+		}
+		if f, ok := parseWireSeq(g.FromSeq); ok {
+			after := uint64(0)
+			if f > 0 {
+				after = f - 1
+			}
+			g.AfterSeq = strconv.FormatUint(after, 10)
+		}
+		g.Skipped += gap.Skipped
+		if atFront && i != 0 {
+			merged := *g
+			s.queue = append(s.queue[:i], s.queue[i+1:]...)
+			s.queue = append([]RunEvent{merged}, s.queue...)
+		}
 		return
 	}
-	if len(s.events) == cap(s.events) {
-		if ev.Category == "delta" || ev.Kind == "tool_progress" {
+	if atFront {
+		s.queue = append([]RunEvent{gap}, s.queue...)
+	} else {
+		s.queue = append(s.queue, gap)
+	}
+}
+
+func makeGapEvent(sid, subID string, skipped uint64, reason, fromSeq, toSeq, afterSeq string) RunEvent {
+	if reason == "" {
+		reason = "server_gap"
+	}
+	return RunEvent{
+		Event: "event_gap", Kind: "event_gap", Category: "gap",
+		SessionID: sid, SubscriptionID: subID, Skipped: skipped, Reason: reason,
+		FromSeq: fromSeq, ToSeq: toSeq, AfterSeq: afterSeq,
+	}
+}
+
+func (s *EventSubscription) deliverGap(params RunEvent) {
+	sid := params.SessionID
+	if sid == "" {
+		if s.sessionID != "*" {
+			sid = s.sessionID
+		}
+	}
+	gap := makeGapEvent(sid, s.subID, params.Skipped, params.Reason, params.FromSeq, params.ToSeq, params.AfterSeq)
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	if to, ok := parseWireSeq(gap.ToSeq); ok && sid != "" {
+		if prev, exists := s.lastSeq[sid]; !exists || to > prev {
+			s.lastSeq[sid] = to
+		}
+	}
+	s.queueGapLocked(gap, false)
+	s.mu.Unlock()
+	s.signal()
+}
+
+func isTransientEv(ev RunEvent) bool { return ev.Category == "delta" || ev.Kind == "tool_progress" }
+
+func (s *EventSubscription) nonGapCountLocked() int {
+	n := 0
+	for _, item := range s.queue {
+		if !item.IsGap() {
+			n++
+		}
+	}
+	return n
+}
+
+func (s *EventSubscription) dropQueueAtLocked(index int) {
+	removed := s.queue[index]
+	s.queue = append(s.queue[:index], s.queue[index+1:]...)
+	sid := removed.SessionID
+	if sid == "" {
+		sid = s.sessionID
+	}
+	if seq, ok := parseWireSeq(removed.Seq); ok {
+		after := uint64(0)
+		if seq > 0 {
+			after = seq - 1
+		}
+		s.queueGapLocked(makeGapEvent(
+			sid, s.subID, 1, "local_buffer_overflow",
+			strconv.FormatUint(seq, 10), strconv.FormatUint(seq, 10), strconv.FormatUint(after, 10),
+		), true)
+	} else {
+		s.queueGapLocked(makeGapEvent(sid, s.subID, 1, "local_buffer_overflow", "", "", ""), true)
+	}
+}
+
+func (s *EventSubscription) deliver(ev RunEvent) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	if ev.IsGap() {
+		s.mu.Unlock()
+		s.deliverGap(ev)
+		return
+	}
+	if seq, ok := parseWireSeq(ev.Seq); ok {
+		sid := ev.SessionID
+		if sid == "" {
+			sid = s.sessionID
+		}
+		key := runKey{session: sid, run: strconv.FormatUint(seq, 10)}
+		if _, dup := s.seen[key]; dup {
+			s.mu.Unlock()
+			return
+		}
+		s.seen[key] = struct{}{}
+		s.seenOrder = append(s.seenOrder, key)
+		if len(s.seenOrder) > maxSeenCommitted {
+			old := s.seenOrder[0]
+			s.seenOrder = s.seenOrder[1:]
+			delete(s.seen, old)
+		}
+		if last, exists := s.lastSeq[sid]; exists && seq > last+1 {
+			s.queueGapLocked(makeGapEvent(
+				sid, s.subID, seq-last-1, "sequence_gap",
+				strconv.FormatUint(last+1, 10), strconv.FormatUint(seq-1, 10), strconv.FormatUint(last, 10),
+			), false)
+			s.lastSeq[sid] = seq
+		} else if !exists || seq > last {
+			s.lastSeq[sid] = seq
+		}
+	} else if isTransientEv(ev) && s.nonGapCountLocked() >= s.maxBuffer {
+		sid := ev.SessionID
+		if sid == "" {
+			sid = s.sessionID
+		}
+		s.queueGapLocked(makeGapEvent(sid, s.subID, 1, "transient_overflow", "", "", ""), false)
+		s.mu.Unlock()
+		s.signal()
+		return
+	}
+	if s.nonGapCountLocked() >= s.maxBuffer {
+		dropIdx := -1
+		for i, item := range s.queue {
+			if isTransientEv(item) {
+				dropIdx = i
+				break
+			}
+		}
+		if dropIdx < 0 {
+			for i, item := range s.queue {
+				if !item.IsGap() {
+					dropIdx = i
+					break
+				}
+			}
+		}
+		if dropIdx >= 0 {
+			s.dropQueueAtLocked(dropIdx)
+		}
+	}
+	s.queue = append(s.queue, ev)
+	s.mu.Unlock()
+	s.signal()
+}
+
+func (s *EventSubscription) pump() {
+	defer close(s.events)
+	for {
+		s.mu.Lock()
+		var item RunEvent
+		hasItem := false
+		if len(s.queue) > 0 {
+			item = s.queue[0]
+			s.queue = s.queue[1:]
+			hasItem = true
+		}
+		closed := s.closed
+		s.mu.Unlock()
+		if hasItem {
+			select {
+			case s.events <- item:
+				continue
+			case <-s.done:
+				return
+			}
+		}
+		if closed {
 			return
 		}
 		select {
-		case <-s.events:
-		default:
+		case <-s.wake:
+		case <-s.done:
+			return
 		}
-	}
-	select {
-	case s.events <- ev:
-	default:
 	}
 }
 
 func (s *EventSubscription) finish(err error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return
+	if !s.closed {
+		s.closed = true
+		s.err = err
+		close(s.done)
 	}
-	s.closed = true
-	s.err = err
-	close(s.events)
-	close(s.done)
+	s.mu.Unlock()
+	s.signal()
 }
 
 func (s *EventSubscription) Close() error {
@@ -1021,10 +1468,16 @@ func (c *Client) SubscribeEvents(ctx context.Context, filter EventFilter) (*Even
 		return nil, &ProtocolError{Message: "session_id required for event subscription"}
 	}
 	subID := fmt.Sprintf("sub-%d-%d", os.Getpid(), atomic.AddUint64(&c.nextSubID, 1))
-	sub := &EventSubscription{
-		sessionID: filter.SessionID, runID: filter.RunID,
-		events: make(chan RunEvent, 1024), done: make(chan struct{}), client: c,
+	bufSize := filter.BufferSize
+	if bufSize <= 0 {
+		bufSize = maxSubBuffer
 	}
+	sub := &EventSubscription{
+		sessionID: filter.SessionID, runID: filter.RunID, subID: subID, maxBuffer: bufSize,
+		events: make(chan RunEvent, bufSize), done: make(chan struct{}), wake: make(chan struct{}, 1), client: c,
+		seen: make(map[runKey]struct{}), lastSeq: make(map[string]uint64),
+	}
+	go sub.pump()
 	c.mu.Lock()
 	c.subs[subID] = sub
 	c.mu.Unlock()
@@ -1032,8 +1485,26 @@ func (c *Client) SubscribeEvents(ctx context.Context, filter EventFilter) (*Even
 	if filter.RunID != "" {
 		params["run_id"] = filter.RunID
 	}
+	if filter.AfterSeq != "" {
+		seq, ok := parseWireSeq(filter.AfterSeq)
+		if !ok {
+			c.mu.Lock()
+			delete(c.subs, subID)
+			c.mu.Unlock()
+			sub.finish(nil)
+			return nil, &ProtocolError{Message: "invalid after_seq"}
+		}
+		params["after_seq"] = strconv.FormatUint(seq, 10)
+		sub.mu.Lock()
+		sub.lastSeq[filter.SessionID] = seq
+		sub.mu.Unlock()
+	}
+	if filter.ReplayLimit > 0 {
+		params["replay_limit"] = filter.ReplayLimit
+	}
 	var result struct {
 		SubscriptionID string `json:"subscription_id"`
+		WatermarkSeq   string `json:"watermark_seq"`
 	}
 	if err := c.request(ctx, "event/subscribe", params, &result, 0); err != nil {
 		c.mu.Lock()
@@ -1044,12 +1515,22 @@ func (c *Client) SubscribeEvents(ctx context.Context, filter EventFilter) (*Even
 		sub.finish(nil)
 		return nil, err
 	}
+	c.mu.Lock()
 	if result.SubscriptionID != "" && result.SubscriptionID != subID {
-		c.mu.Lock()
 		delete(c.subs, subID)
+		sub.subID = result.SubscriptionID
 		c.subs[result.SubscriptionID] = sub
-		c.mu.Unlock()
 	}
+	sub.mu.Lock()
+	if filter.AfterSeq == "" && filter.SessionID != "*" {
+		if _, exists := sub.lastSeq[filter.SessionID]; !exists {
+			if wm, ok := parseWireSeq(result.WatermarkSeq); ok {
+				sub.lastSeq[filter.SessionID] = wm
+			}
+		}
+	}
+	sub.mu.Unlock()
+	c.mu.Unlock()
 	return sub, nil
 }
 

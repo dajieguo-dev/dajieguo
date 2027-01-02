@@ -79,7 +79,7 @@ pub use driver::*;
 pub mod client;
 pub use client::{
     CLIENT_VERSION, ClientApprovalDecision, ClientError, ClientErrorCode, ClientNotification, ClientRequest,
-    ClientResponse, ClientRunTarget, SessionSummary, WireRevision,
+    ClientResponse, ClientRunTarget, SessionSummary, StdioQueueLimits, WireRevision,
 };
 
 #[cfg(test)]

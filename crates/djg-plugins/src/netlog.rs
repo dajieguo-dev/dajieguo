@@ -26,6 +26,8 @@ use crate::paths::AppPaths;
 pub enum NetworkSource {
     /// 模型服务对话、模型列表、原生压缩
     Llm,
+    /// 本地模型 API 网关转发
+    Gateway,
     /// MCP 外部服务
     Mcp,
     /// `web_fetch` 工具抓取网页
@@ -40,12 +42,13 @@ pub enum NetworkSource {
 }
 
 impl NetworkSource {
-    pub const ALL: [NetworkSource; 6] =
-        [Self::Llm, Self::Mcp, Self::WebFetch, Self::Update, Self::Pricing, Self::Other];
+    pub const ALL: [NetworkSource; 7] =
+        [Self::Llm, Self::Gateway, Self::Mcp, Self::WebFetch, Self::Update, Self::Pricing, Self::Other];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Llm => ::djg_l10n::t!("模型服务"),
+            Self::Gateway => ::djg_l10n::t!("API 网关"),
             Self::Mcp => "MCP",
             Self::WebFetch => ::djg_l10n::t!("网页抓取"),
             Self::Update => ::djg_l10n::t!("更新检查"),

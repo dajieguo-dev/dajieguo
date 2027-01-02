@@ -12,6 +12,38 @@ use crate::{FinishReason, ProtocolVersion};
 /// 客户端协议版本（独立于驱动协议版本演进）。
 pub const CLIENT_VERSION: ProtocolVersion = ProtocolVersion { major: 1, minor: 0 };
 
+/// stdio 事件发送队列默认字节上限（4 MiB），只限制事件车道，不占用控制响应车道。
+pub const DEFAULT_EVENT_QUEUE_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// stdio 事件发送队列默认条数上限。
+pub const DEFAULT_EVENT_QUEUE_MAX_ITEMS: usize = 1024;
+/// stdio 队列里允许积压的瞬态通知默认上限。
+pub const MAX_TRANSIENT_QUEUED: usize = 512;
+/// stdio 控制响应车道条数硬上限（事件积压不会占用该车道）。
+pub const DEFAULT_CONTROL_QUEUE_MAX_ITEMS: usize = 1024;
+/// stdio 控制响应车道字节硬上限；超过后主动断开，避免无限占用内存。
+pub const DEFAULT_CONTROL_QUEUE_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// stdio `initialize` 应答中声明队列限制的字段结构。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StdioQueueLimits {
+    pub max_event_queue_bytes: usize,
+    pub max_event_queue_items: usize,
+    pub max_transient_queued: usize,
+    pub max_control_queue_bytes: usize,
+    pub max_control_queue_items: usize,
+}
+
+impl Default for StdioQueueLimits {
+    fn default() -> Self {
+        Self {
+            max_event_queue_bytes: DEFAULT_EVENT_QUEUE_MAX_BYTES,
+            max_event_queue_items: DEFAULT_EVENT_QUEUE_MAX_ITEMS,
+            max_transient_queued: MAX_TRANSIENT_QUEUED,
+            max_control_queue_bytes: DEFAULT_CONTROL_QUEUE_MAX_BYTES,
+            max_control_queue_items: DEFAULT_CONTROL_QUEUE_MAX_ITEMS,
+        }
+    }
+}
+
 /// 大整数修订号的 JSON 安全表示：在 JS/TS 中以十进制字符串无损往返。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WireRevision(pub u64);
@@ -126,6 +158,9 @@ pub enum ClientRequest {
         /// 仅回放到此序号（含），不创建或更改实时订阅。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         replay_until_seq: Option<WireRevision>,
+        /// 单次回放页大小上限（1..=1000，默认 1000）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replay_limit: Option<usize>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         run_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -364,6 +399,7 @@ mod tests {
                 session_id: "s1".into(),
                 after_seq: Some(big_rev),
                 replay_until_seq: None,
+                replay_limit: None,
                 run_id: None,
                 subscription_id: Some("sub-1".into()),
             },

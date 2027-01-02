@@ -230,7 +230,12 @@ fn 验证报告状态序列化与构造器字段() {
     assert_eq!(unverified.summary, "no verifier attached");
     assert!(unverified.cases.is_empty());
 
-    let cases = vec![djg_sdk::VerificationCase { name: "c1".into(), passed: false, detail: "bad".into() }];
+    let cases = vec![djg_sdk::VerificationCase {
+        name: "c1".into(),
+        passed: false,
+        detail: "bad".into(),
+        ..Default::default()
+    }];
     for report in [
         VerificationReport::passed("ok", cases.clone()),
         VerificationReport::failed("no", cases.clone()),

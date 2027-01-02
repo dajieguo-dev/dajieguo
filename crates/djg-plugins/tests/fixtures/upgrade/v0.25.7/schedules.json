@@ -1,0 +1,56 @@
+{
+  "tasks": [
+    {
+      "id": "old-task-weekly",
+      "name": "v0257 周报汇总",
+      "prompt": "汇总工作区周报并保留原始字段",
+      "permission_mode": "plan",
+      "sandbox_mode": "read-only",
+      "schedule": {
+        "kind": "once",
+        "at": 1799480029388
+      },
+      "enabled": true,
+      "catch_up": true,
+      "reviewed_policy": true,
+      "reviewed_recipient": "4135d5e38b0180cd4d2219a3f559dbc3ab427f68ae1dfcdbb166c0fa98b14a16",
+      "token_budget": 250000,
+      "allow_network": false,
+      "read_project_memory": false,
+      "created_at": 1798875229388,
+      "next_run": 1799480029388,
+      "last_run": {
+        "id": "old-run-interrupted",
+        "scheduled_for": 1798875169388,
+        "at": 1798875169388,
+        "reserved_daily": 0,
+        "session_id": "old-session-interrupted",
+        "status": "running",
+        "message": ""
+      }
+    },
+    {
+      "id": "old-task-highpriv",
+      "name": "v0257 高权限旧任务",
+      "prompt": "旧版自动执行命令任务",
+      "permission_mode": "auto",
+      "sandbox_mode": "danger-full-access",
+      "schedule": {
+        "kind": "every",
+        "minutes": 90
+      },
+      "enabled": true,
+      "catch_up": true,
+      "reviewed_policy": false,
+      "reviewed_recipient": "4135d5e38b0180cd4d2219a3f559dbc3ab427f68ae1dfcdbb166c0fa98b14a16",
+      "allow_network": false,
+      "read_project_memory": false,
+      "created_at": 1798875229388,
+      "next_run": 1798880629395
+    }
+  ],
+  "daily_budget": {
+    "day": "",
+    "reserved": 0
+  }
+}

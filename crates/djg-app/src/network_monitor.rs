@@ -629,11 +629,12 @@ impl NetworkMonitor {
         let source_index = match self.source_filter {
             None => 0,
             Some(NetworkSource::Llm) => 1,
-            Some(NetworkSource::Mcp) => 2,
-            Some(NetworkSource::WebFetch) => 3,
-            Some(NetworkSource::Update) => 4,
-            Some(NetworkSource::Pricing) => 5,
-            Some(NetworkSource::Other) => 6,
+            Some(NetworkSource::Gateway) => 2,
+            Some(NetworkSource::Mcp) => 3,
+            Some(NetworkSource::WebFetch) => 4,
+            Some(NetworkSource::Update) => 5,
+            Some(NetworkSource::Pricing) => 6,
+            Some(NetworkSource::Other) => 7,
         };
         let status_index = match self.status_filter {
             StatusFilter::All => 0,
@@ -679,6 +680,7 @@ impl NetworkMonitor {
                     [
                         ::djg_l10n::t!("全部"),
                         ::djg_l10n::t!("模型"),
+                        ::djg_l10n::t!("网关"),
                         "MCP",
                         ::djg_l10n::t!("网页"),
                         ::djg_l10n::t!("更新"),
@@ -692,11 +694,12 @@ impl NetworkMonitor {
                     this.update(cx, |this, cx| {
                         this.source_filter = match ix {
                             1 => Some(NetworkSource::Llm),
-                            2 => Some(NetworkSource::Mcp),
-                            3 => Some(NetworkSource::WebFetch),
-                            4 => Some(NetworkSource::Update),
-                            5 => Some(NetworkSource::Pricing),
-                            6 => Some(NetworkSource::Other),
+                            2 => Some(NetworkSource::Gateway),
+                            3 => Some(NetworkSource::Mcp),
+                            4 => Some(NetworkSource::WebFetch),
+                            5 => Some(NetworkSource::Update),
+                            6 => Some(NetworkSource::Pricing),
+                            7 => Some(NetworkSource::Other),
                             _ => None,
                         };
                         cx.notify();

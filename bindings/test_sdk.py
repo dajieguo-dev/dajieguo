@@ -84,9 +84,10 @@ def test_all(env):
     if os.name != "nt" or shutil.which("gcc"):
         go_cmd.append("-race")
     go_cmd.append("./...")
+    ts_tests = [str(p) for p in sorted((ROOT / "typescript").glob("*.test.js"))]
     for cmd, cwd in (
         ([sys.executable, "-B", "-m", "unittest", "discover", "-s", "python", "-v"], ROOT),
-        (["node", "--test", "typescript/client.test.js"], ROOT),
+        (["node", "--test", *ts_tests], ROOT),
         (go_cmd, ROOT / "go"),
     ):
         subprocess.run(cmd, cwd=cwd, env=env, check=True, timeout=300)

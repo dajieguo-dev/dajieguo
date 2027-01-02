@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use chrono::{Local, TimeZone as _};
 use djg_core::ModelRef;
-use djg_core::evidence::{VerificationGrade, list_run_evidence};
+use djg_core::evidence::VerificationGrade;
 use djg_core::schedule::RunRecord;
 use djg_core::schedule::RunStatus;
 use djg_plugins::billing::Filter;
@@ -266,20 +266,16 @@ fn load_compare_input(core: &djg_plugins::App, choice: &RunChoice) -> RunCompare
     } else {
         choice.record.as_ref().map(|r| r.session_id.clone()).unwrap_or_default()
     };
-    let ev = match (sid.as_str(), choice.run_id) {
-        (s, Some(rid)) if !s.is_empty() => harness.run_evidence(s, rid).ok().flatten(),
-        _ => None,
+    // 只采用本轮明确对应的证据：有 run_id 精确匹配，否则由关联 RunRecord 严格匹配；缺证据不回退到最近一份
+    let ev = if sid.is_empty() {
+        None
+    } else if let Some(rid) = choice.run_id {
+        harness.run_evidence(&sid, rid).ok().flatten()
+    } else if let Some(r) = choice.record.as_ref() {
+        harness.task_run_evidence(r).ok().flatten()
+    } else {
+        None
     };
-    let ev = ev.or_else(|| {
-        if sid.is_empty() {
-            return None;
-        };
-        list_run_evidence(&harness.artifact_dir(&sid), Some(&sid))
-            .ok()
-            .unwrap_or_default()
-            .into_iter()
-            .min_by_key(|e| (e.finished_at_ms.max(e.started_at_ms) - choice.at_ms).abs())
-    });
 
     let meta = if sid.is_empty() {
         None
@@ -308,19 +304,28 @@ fn load_compare_input(core: &djg_plugins::App, choice: &RunChoice) -> RunCompare
         _ => "—".to_owned(),
     };
 
-    let status =
-        ev.as_ref().map(|e| e.status).or_else(|| choice.record.as_ref().map(|r| r.status)).unwrap_or(choice.status);
-    let grade = ev.as_ref().map(|e| e.grade()).unwrap_or_else(|| {
-        choice
-            .record
-            .as_ref()
-            .map(|r| {
-                harness
-                    .task_run_verification_grade(r)
-                    .unwrap_or(djg_core::compute_verification_grade(status, None, None))
-            })
-            .unwrap_or_else(|| djg_core::compute_verification_grade(status, None, None))
-    });
+    let status = ev
+        .as_ref()
+        .map(|e| e.status)
+        .or_else(|| choice.record.as_ref().map(|r| r.status))
+        .or_else(|| {
+            let rid = choice.run_id?;
+            let mut found = None;
+            let _ = harness.read_session(&sid, |ev| {
+                if ev.run_id == Some(rid)
+                    && let djg_core::EventKind::TurnFinished { status, .. } = &ev.kind
+                {
+                    found = Some(*status);
+                }
+            });
+            found
+        })
+        .unwrap_or(choice.status);
+    let grade = ev
+        .as_ref()
+        .and_then(|e| e.verification.as_ref())
+        .map(crate::verification::pure_verification_grade)
+        .unwrap_or(VerificationGrade::Unverified);
     let verification_summary =
         ev.as_ref().and_then(|e| e.verification.as_ref()).map(|v| v.summary.clone()).unwrap_or_default();
 
@@ -808,7 +813,7 @@ impl RunCompareDialog {
 
 #[cfg(test)]
 mod tests {
-    use super::{RunCompareInput, compare_runs};
+    use super::{RunChoice, RunCompareInput, compare_runs, load_compare_input};
     use djg_core::VerificationGrade;
     use djg_core::schedule::RunStatus;
 
@@ -862,5 +867,57 @@ mod tests {
         assert_eq!(cmp2.cost_diff_units, None);
         assert_eq!(cmp2.duration_diff_ms, None);
         assert!(cmp2.grade_changed);
+    }
+
+    #[test]
+    fn 运行对比缺证据轮不按时间借用上一轮证据() {
+        use djg_core::evidence::{RunEvidence, VerificationReport};
+
+        let (_rig, core) = crate::testkit::boot(&[]);
+        let sid = format!("sess-{}", djg_core::new_id());
+        let r1 = uuid::Uuid::now_v7();
+        let r2 = uuid::Uuid::now_v7();
+        let base = chrono::Local::now().timestamp_millis() - 86_400_000;
+        core.harness
+            .save_run_evidence(&RunEvidence {
+                session_id: sid.clone(),
+                run_id: r1,
+                status: RunStatus::Done,
+                verification: Some(VerificationReport::passed("round1 ok", Vec::new())),
+                started_at_ms: base,
+                finished_at_ms: base + 2_000,
+                edited_files: vec!["a.rs".into()],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let c1 = RunChoice {
+            key: "r1".into(),
+            task_id: None,
+            session_id: sid.clone(),
+            run_id: Some(r1),
+            record: None,
+            at_ms: base,
+            status: RunStatus::Done,
+            label: "r1".into(),
+        };
+        let c2 = RunChoice {
+            key: "r2".into(),
+            task_id: None,
+            session_id: sid.clone(),
+            run_id: Some(r2),
+            record: None,
+            at_ms: base + 86_400_000,
+            status: RunStatus::Failed,
+            label: "r2".into(),
+        };
+        let a = load_compare_input(&core, &c1);
+        let b = load_compare_input(&core, &c2);
+        assert_eq!(a.grade, VerificationGrade::Passed);
+        assert_eq!(a.edited_files, vec!["a.rs"]);
+        assert_eq!(b.grade, VerificationGrade::Unverified);
+        assert!(b.edited_files.is_empty());
+        assert!(b.verification_summary.is_empty());
+        core.harness.shutdown();
     }
 }

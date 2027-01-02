@@ -1,0 +1,9 @@
+{
+  "checks": [
+    {
+      "kind": "file_contains",
+      "path": "service.py",
+      "text": "return 20"
+    }
+  ]
+}

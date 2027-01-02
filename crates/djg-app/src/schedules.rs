@@ -596,6 +596,11 @@ struct TaskForm {
     date: Entity<InputState>,
     cron: Entity<InputState>,
     token_budget: Entity<InputState>,
+    verify_commands: Entity<TextareaState>,
+    expect_files: Entity<TextareaState>,
+    task_timeout_secs: Entity<InputState>,
+    task_max_steps: Entity<InputState>,
+    task_budget_micros: Entity<InputState>,
     allow_network: bool,
     read_project_memory: bool,
     workspace: Option<String>,
@@ -632,6 +637,124 @@ pub(crate) fn parse_time(text: &str) -> Result<NaiveTime, String> {
     let (h, m) = text.split_once(':').ok_or_else(bad)?;
     let (h, m) = (h.trim().parse::<u32>().map_err(|_| bad())?, m.trim().parse::<u32>().map_err(|_| bad())?);
     NaiveTime::from_hms_opt(h, m, 0).ok_or_else(bad)
+}
+
+/// 任务规格在表单里的文本表示（与 GPUI 控件解耦，便于往返单测）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct TaskSpecFormText {
+    commands: String,
+    files: String,
+    timeout_secs: String,
+    max_steps: String,
+    budget_micros: String,
+}
+
+fn command_display_line(cmd: &djg_core::task_spec::CommandCheckSpec) -> String {
+    let shell_body = if (cmd.program == "sh" || cmd.program == "cmd")
+        && cmd.args.len() == 2
+        && (cmd.args[0] == "-c" || cmd.args[0] == "/C")
+    {
+        Some(cmd.args[1].as_str())
+    } else {
+        None
+    };
+    let body = shell_body.map(str::to_owned).unwrap_or_else(|| {
+        std::iter::once(cmd.program.as_str()).chain(cmd.args.iter().map(String::as_str)).collect::<Vec<_>>().join(" ")
+    });
+    let clean_name = !cmd.name.is_empty()
+        && cmd.name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'));
+    if clean_name && cmd.name != body { format!("{}={}", cmd.name, body) } else { body }
+}
+
+fn form_text_from_spec(spec: Option<&djg_core::task_spec::TaskRunSpec>) -> TaskSpecFormText {
+    let Some(spec) = spec else { return TaskSpecFormText::default() };
+    let empty_v = djg_core::task_spec::VerificationSpec::default();
+    let v = spec.verification.as_ref().unwrap_or(&empty_v);
+    let budget = spec.budget.as_ref();
+    TaskSpecFormText {
+        commands: v.commands.iter().map(command_display_line).collect::<Vec<_>>().join("\n"),
+        files: v.expected_files.iter().map(|f| f.path.to_string_lossy().into_owned()).collect::<Vec<_>>().join("\n"),
+        timeout_secs: budget.and_then(|b| b.timeout_secs).map(|n| n.to_string()).unwrap_or_default(),
+        max_steps: budget.and_then(|b| b.max_steps).map(|n| n.to_string()).unwrap_or_default(),
+        budget_micros: budget.and_then(|b| b.budget_micros).map(|n| n.to_string()).unwrap_or_default(),
+    }
+}
+
+fn spec_from_form_text(
+    base: Option<djg_core::task_spec::TaskRunSpec>,
+    text: &TaskSpecFormText,
+    workspace: &std::path::Path,
+) -> Result<Option<djg_core::task_spec::TaskRunSpec>, String> {
+    use djg_core::task_spec::{BudgetSpec, CommandCheckSpec, ExpectedFileSpec, VerificationSpec, split_named_command};
+    let opt_u64 = |raw: &str, label: &str| -> Result<Option<u64>, String> {
+        let t = raw.trim();
+        if t.is_empty() {
+            return Ok(None);
+        }
+        t.parse::<u64>()
+            .ok()
+            .filter(|n| *n > 0)
+            .map(Some)
+            .ok_or_else(|| ::djg_l10n::t!("{label} 必须是大于 0 的整数。"; label: label))
+    };
+    let timeout_secs = opt_u64(&text.timeout_secs, ::djg_l10n::t!("单轮超时秒数"))?;
+    let max_steps_u64 = opt_u64(&text.max_steps, ::djg_l10n::t!("最大步数"))?;
+    let max_steps = match max_steps_u64 {
+        Some(n) => Some(u32::try_from(n).map_err(|_| ::djg_l10n::t!("最大步数太大了").to_string())?),
+        None => None,
+    };
+    let budget_micros = match text.budget_micros.trim() {
+        "" => None,
+        raw => Some(
+            raw.parse::<i64>()
+                .ok()
+                .filter(|n| *n > 0)
+                .ok_or_else(|| ::djg_l10n::t!("单次金额上限必须是大于 0 的 micros 整数。").to_string())?,
+        ),
+    };
+    let budget = BudgetSpec { token_budget: None, budget_micros, max_steps, timeout_secs, max_parallel_tools: None };
+    // 表单不编辑 token_budget / max_parallel_tools，保留原有 JSON 配置里的这两项与 scope。
+    let mut budget = budget;
+    if let Some(base_budget) = base.as_ref().and_then(|b| b.budget.as_ref()) {
+        budget.token_budget = base_budget.token_budget;
+        budget.max_parallel_tools = base_budget.max_parallel_tools;
+    }
+    budget.validate().map_err(|e| e.0)?;
+
+    let commands = text
+        .commands
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let (name, body) = split_named_command(line);
+            CommandCheckSpec::from_shell_command(name, body)
+        })
+        .collect::<Vec<_>>();
+    let expected_files = text
+        .files
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| ExpectedFileSpec::must_be_nonempty(line.to_owned()))
+        .collect::<Vec<_>>();
+    let check_items =
+        base.as_ref().and_then(|b| b.verification.as_ref()).map(|v| v.check_items.clone()).unwrap_or_default();
+    let verification = if commands.is_empty() && expected_files.is_empty() && check_items.is_empty() {
+        None
+    } else {
+        Some(VerificationSpec { commands, expected_files, check_items })
+    };
+    let spec = djg_core::task_spec::TaskRunSpec {
+        scope: base.and_then(|b| b.scope),
+        budget: (!budget.is_empty()).then_some(budget),
+        verification,
+    };
+    if spec.is_empty() {
+        return Ok(None);
+    }
+    spec.validate(workspace).map_err(|e| e.0)?;
+    Ok(Some(spec))
 }
 
 impl TaskForm {
@@ -717,6 +840,22 @@ impl TaskForm {
             task.token_budget.map(|n| n.to_string()).unwrap_or_default(),
             ::djg_l10n::t!("留空表示不限制"),
         );
+        let spec_text = form_text_from_spec(task.task_spec.as_ref());
+        let verify_commands = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(3)
+                .placeholder(::djg_l10n::t!("每行一条验收命令，可写 name=命令；留空不启用命令验证"))
+                .default_value(spec_text.commands.clone())
+        });
+        let expect_files = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(3)
+                .placeholder(::djg_l10n::t!("每行一个相对工作区的文件路径，要求存在且非空"))
+                .default_value(spec_text.files.clone())
+        });
+        let task_timeout_secs = input(cx, window, spec_text.timeout_secs, ::djg_l10n::t!("留空表示不限制"));
+        let task_max_steps = input(cx, window, spec_text.max_steps, ::djg_l10n::t!("留空表示不限制"));
+        let task_budget_micros = input(cx, window, spec_text.budget_micros, ::djg_l10n::t!("留空表示不限制"));
 
         // 填的时候，「下一次运行」的预览跟着变
         let subs = [&every, &time, &month_day, &date, &cron]
@@ -744,6 +883,11 @@ impl TaskForm {
             date,
             cron,
             token_budget,
+            verify_commands,
+            expect_files,
+            task_timeout_secs,
+            task_max_steps,
+            task_budget_micros,
             allow_network: task.allow_network,
             read_project_memory: task.read_project_memory.unwrap_or(true),
             workspace: task.workspace.clone(),
@@ -906,6 +1050,16 @@ impl TaskForm {
                     .ok_or_else(|| ::djg_l10n::t!("请输入大于零的 token 预算。").to_string())?,
             )
         };
+        let form_text = TaskSpecFormText {
+            commands: self.verify_commands.read(cx).value().to_string(),
+            files: self.expect_files.read(cx).value().to_string(),
+            timeout_secs: self.task_timeout_secs.read(cx).value().to_string(),
+            max_steps: self.task_max_steps.read(cx).value().to_string(),
+            budget_micros: self.task_budget_micros.read(cx).value().to_string(),
+        };
+        let ws_dir =
+            self.workspace.as_deref().map(std::path::PathBuf::from).unwrap_or_else(|| self.model.read(cx).global_dir());
+        task.task_spec = spec_from_form_text(task.task_spec.clone(), &form_text, &ws_dir)?;
         Ok(task)
     }
 
@@ -1254,6 +1408,24 @@ impl Render for TaskForm {
                 cx,
             ))
             .child(field(::djg_l10n::t!("单次运行的预计 token 预算"), Input::new(&self.token_budget)))
+            .child(
+                card(cx)
+                    .child(div().text_sm().font_semibold().child(::djg_l10n::t!("独立验证与预算上限")))
+                    .child(hint(
+                        ::djg_l10n::t!("验收命令由宿主直接运行，不走模型审批。执行状态与验证等级分开记录；未配置任何验证条件时验证等级为未验证。"),
+                        cx,
+                    ))
+                    .child(field(::djg_l10n::t!("验收命令（每行一条）"), Textarea::new(&self.verify_commands)))
+                    .child(field(::djg_l10n::t!("预期文件（每行一个相对路径）"), Textarea::new(&self.expect_files)))
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .items_start()
+                            .child(div().flex_1().min_w_0().child(field(::djg_l10n::t!("单轮超时秒数"), Input::new(&self.task_timeout_secs))))
+                            .child(div().flex_1().min_w_0().child(field(::djg_l10n::t!("最大步数"), Input::new(&self.task_max_steps))))
+                            .child(div().flex_1().min_w_0().child(field(::djg_l10n::t!("金额上限（micros）"), Input::new(&self.task_budget_micros)))),
+                    ),
+            )
             .child(setting_row(
                 ::djg_l10n::t!("允许定时任务的工具联网"),
                 ::djg_l10n::t!("模型请求仍会发送给选定的服务商。命令联网还需启用命令沙箱的联网设置。"),
@@ -1308,7 +1480,9 @@ impl Render for TaskForm {
 
 #[cfg(test)]
 mod tests {
-    use chrono::NaiveTime;
+    use super::{TaskSpecFormText, form_text_from_spec, spec_from_form_text};
+    use chrono::{NaiveTime, Utc};
+    use djg_core::schedule::{Schedule, Task};
     use djg_core::template::{Expansion, OutputField, PlannedCheck};
     use gpui_kit::{AppContext as _, Context, Entity, IntoElement, Render, TestAppContext, Window};
 
@@ -1545,5 +1719,112 @@ mod tests {
         })
         .unwrap();
         draw(cx, window);
+    }
+
+    #[test]
+    fn task_spec_表单文本转换往返() {
+        let ws = std::env::temp_dir().join(format!("djg-form-spec-{}", djg_core::new_id()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let spec = djg_core::task_spec::TaskRunSpec {
+            budget: Some(djg_core::task_spec::BudgetSpec {
+                timeout_secs: Some(45),
+                max_steps: Some(15),
+                budget_micros: Some(50_000),
+                ..Default::default()
+            }),
+            verification: Some(djg_core::task_spec::VerificationSpec {
+                commands: vec![djg_core::task_spec::CommandCheckSpec::from_shell_command(
+                    Some("check".into()),
+                    "echo ok",
+                )],
+                expected_files: vec![djg_core::task_spec::ExpectedFileSpec::must_be_nonempty("out.txt")],
+                check_items: vec![djg_core::task_spec::CheckItemSpec {
+                    id: "json_valid".into(),
+                    params: serde_json::json!({"path":"a.json"}),
+                }],
+            }),
+            ..Default::default()
+        };
+        let text = form_text_from_spec(Some(&spec));
+        let _roundtrip = spec_from_form_text(None, &text, &ws).unwrap().unwrap();
+        // shell 命令往返保持等价命令；预算与文件一致；原有 check_items 由 base 保留。
+        let roundtrip_preserved = spec_from_form_text(Some(spec.clone()), &text, &ws).unwrap().unwrap();
+        assert_eq!(roundtrip_preserved.budget, spec.budget);
+        assert_eq!(roundtrip_preserved.verification.as_ref().unwrap().commands.len(), 1);
+        assert_eq!(
+            roundtrip_preserved.verification.as_ref().unwrap().check_items,
+            spec.verification.as_ref().unwrap().check_items
+        );
+        assert!(
+            spec_from_form_text(None, &TaskSpecFormText { timeout_secs: "0".into(), ..Default::default() }, &ws)
+                .is_err()
+        );
+        assert!(
+            spec_from_form_text(None, &TaskSpecFormText { files: "../escape.txt".into(), ..Default::default() }, &ws)
+                .is_err()
+        );
+        std::fs::remove_dir_all(&ws).ok();
+    }
+
+    #[gpui_kit::test]
+    fn form_build_持久化并回填新规格字段(cx: &mut TestAppContext) {
+        use super::TaskForm;
+        let (rig, core) = boot(&[]);
+        let ws_dir = rig.dir.join("ws");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let ws_str = ws_dir.to_string_lossy().into_owned();
+        cx.update(gpui_kit::init);
+        let model = cx.update(|cx| cx.new(|cx| Model::new(core, cx)));
+        let mut original = Task::new(
+            "带验证任务",
+            "做事并交付",
+            Schedule::Daily { hour: 8, minute: 0 },
+            Utc::now().timestamp_millis(),
+        );
+        original.workspace = Some(ws_str.clone());
+        original.task_spec = Some(djg_core::task_spec::TaskRunSpec {
+            budget: Some(djg_core::task_spec::BudgetSpec {
+                timeout_secs: Some(60),
+                max_steps: Some(20),
+                budget_micros: Some(100_000),
+                ..Default::default()
+            }),
+            verification: Some(djg_core::task_spec::VerificationSpec {
+                commands: vec![djg_core::task_spec::CommandCheckSpec::from_shell_command(Some("t".into()), "true")],
+                expected_files: vec![djg_core::task_spec::ExpectedFileSpec::must_be_nonempty("result.md")],
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let (window, form) = open(cx, {
+            let model = model.clone();
+            let original = original.clone();
+            move |window, cx| cx.new(|cx| TaskForm::new(model, Some(original), window, cx))
+        });
+        let built = cx
+            .update_window(window, |_, window, cx| {
+                form.update(cx, |form, cx| {
+                    // 编辑回填后修改超时秒数与预期文件，验证 build 持久化。
+                    form.task_timeout_secs.update(cx, |input, cx| input.set_value("120".to_owned(), window, cx));
+                    form.expect_files
+                        .update(cx, |input, cx| input.set_value("result.md\nextra.txt".to_owned(), window, cx));
+                    form.build(cx).unwrap()
+                })
+            })
+            .unwrap();
+        let spec = built.task_spec.clone().unwrap();
+        assert_eq!(spec.budget.as_ref().unwrap().timeout_secs, Some(120));
+        assert_eq!(spec.budget.as_ref().unwrap().max_steps, Some(20));
+        assert_eq!(spec.verification.as_ref().unwrap().expected_files.len(), 2);
+
+        // 用构建出的 Task 再开一个编辑表单，回填结果应保持完全一致。
+        let (_w2, form2) = open(cx, {
+            let model = model.clone();
+            let built = built.clone();
+            move |window, cx| cx.new(|cx| TaskForm::new(model, Some(built), window, cx))
+        });
+        let rebuilt =
+            cx.update_window(_w2, |_, _window, cx| form2.update(cx, |form, cx| form.build(cx).unwrap())).unwrap();
+        assert_eq!(rebuilt.task_spec, built.task_spec);
     }
 }

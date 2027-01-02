@@ -13,6 +13,9 @@ use crate::session::SessionMeta;
 use crate::workspace_guard::WorkspaceConflictRecord;
 use crate::{EventKind, FailureKind, Harness, ModelRef, ToolDisplay, Usage};
 
+/// 旧记录时间窗口匹配的容差（毫秒）：只吸收落盘与事件时间戳的毫秒舍入，不跨轮借用证据。
+const LEGACY_WINDOW_TOLERANCE_MS: i64 = 5_000;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VerificationStatus {
@@ -23,35 +26,205 @@ pub enum VerificationStatus {
     NeedsReview,
 }
 
+/// 验证器身份（宿主自报）：追溯「是谁、哪个版本」做出的判定。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifierIdentity {
+    pub name: String,
+    pub version: String,
+}
+
+/// 证据引用所定位的记录类型。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceKind {
+    /// 本次运行里的工具回执，`target` 为 `call_id`。
+    ToolCall,
+    /// 宿主验证器读取或生成的文件，`target` 为绝对路径或相对运行工作区的路径。
+    HostArtifact,
+}
+
+/// 证据引用：定位到一次运行内的具体记录，让判定能回到原始记录核对。
+/// `digest` 只用于核对证据完整性（文件事后被改、被清理），断言本身负责判断结果是否符合要求。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceRef {
+    pub kind: EvidenceKind,
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+}
+
+impl EvidenceRef {
+    pub fn tool_call(call_id: impl Into<String>) -> Self {
+        Self { kind: EvidenceKind::ToolCall, target: call_id.into(), digest: None }
+    }
+
+    pub fn host_artifact(path: impl Into<String>) -> Self {
+        Self { kind: EvidenceKind::HostArtifact, target: path.into(), digest: None }
+    }
+
+    pub fn with_digest(mut self, digest: impl Into<String>) -> Self {
+        self.digest = Some(digest.into());
+        self
+    }
+}
+
+/// 宿主为一次任务预设的交付要求（稳定 ID，运行前声明）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Requirement {
+    pub id: String,
+    pub description: String,
+}
+
+impl Requirement {
+    pub fn new(id: impl Into<String>, description: impl Into<String>) -> Self {
+        Self { id: id.into(), description: description.into() }
+    }
+}
+
+/// 一条用例检查。`requirement` 与 `evidence` 为后增字段，旧记录读取时为空。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerificationCase {
     pub name: String,
     pub passed: bool,
     pub detail: String,
+    /// 本用例判定的交付要求 ID。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requirement: Option<String>,
+    /// 支撑判定的证据引用。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<EvidenceRef>,
+    /// 证据归属问题（引用了本轮之外的工具回执、失败的工具结果等）。非空时该用例不能作为通过依据，按需人工核对处理。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence_issues: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+impl VerificationCase {
+    pub fn new(name: impl Into<String>, passed: bool, detail: impl Into<String>) -> Self {
+        Self { name: name.into(), passed, detail: detail.into(), ..Default::default() }
+    }
+
+    /// 把用例归到某条交付要求下。
+    pub fn for_requirement(mut self, id: impl Into<String>) -> Self {
+        self.requirement = Some(id.into());
+        self
+    }
+
+    pub fn with_evidence(mut self, evidence: Vec<EvidenceRef>) -> Self {
+        self.evidence = evidence;
+        self
+    }
+
+    /// 记录证据归属问题；带问题的用例按需人工核对处理，不算通过也不算断言失败。
+    pub fn with_evidence_issues(mut self, issues: impl IntoIterator<Item = String>) -> Self {
+        self.evidence_issues = issues.into_iter().collect();
+        self
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerificationReport {
     pub status: VerificationStatus,
     pub summary: String,
     pub cases: Vec<VerificationCase>,
+    /// 做出判定的验证器。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verifier: Option<VerifierIdentity>,
+    /// 运行级证据归属问题（例如预设的交付要求没有任何用例覆盖）。非空时不能判通过。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence_issues: Vec<String>,
 }
 
 impl VerificationReport {
     pub fn unverified() -> Self {
-        Self { status: VerificationStatus::Unverified, summary: "no verifier attached".into(), cases: Vec::new() }
+        Self { status: VerificationStatus::Unverified, summary: "no verifier attached".into(), ..Default::default() }
     }
 
     pub fn passed(summary: impl Into<String>, cases: Vec<VerificationCase>) -> Self {
-        Self { status: VerificationStatus::Passed, summary: summary.into(), cases }
+        Self { status: VerificationStatus::Passed, summary: summary.into(), cases, ..Default::default() }
     }
 
     pub fn failed(summary: impl Into<String>, cases: Vec<VerificationCase>) -> Self {
-        Self { status: VerificationStatus::Failed, summary: summary.into(), cases }
+        Self { status: VerificationStatus::Failed, summary: summary.into(), cases, ..Default::default() }
     }
 
     pub fn needs_review(summary: impl Into<String>, cases: Vec<VerificationCase>) -> Self {
-        Self { status: VerificationStatus::NeedsReview, summary: summary.into(), cases }
+        Self { status: VerificationStatus::NeedsReview, summary: summary.into(), cases, ..Default::default() }
+    }
+
+    pub fn by(mut self, verifier: VerifierIdentity) -> Self {
+        self.verifier = Some(verifier);
+        self
+    }
+}
+
+/// 一条交付要求的独立判定，由其名下用例归纳：无用例 → 未验证；有真实断言失败 → 失败；
+/// 有用例但证据不可归属 → 需人工核对；全部通过 → 通过。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequirementResult {
+    pub id: String,
+    pub description: String,
+    pub grade: VerificationGrade,
+    /// 支撑判定的用例名。
+    pub cases: Vec<String>,
+}
+
+/// 回读证据时发现的问题：引用的记录已不存在、被改动，或本身不是成功的结果。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceIssue {
+    pub case: String,
+    pub reference: EvidenceRef,
+    pub problem: String,
+}
+
+fn requirement_grade(cases: &[&VerificationCase]) -> VerificationGrade {
+    if cases.is_empty() {
+        return VerificationGrade::Unverified;
+    }
+    if cases.iter().any(|c| !c.passed && c.evidence_issues.is_empty()) {
+        return VerificationGrade::Failed;
+    }
+    if cases.iter().any(|c| !c.evidence_issues.is_empty()) {
+        return VerificationGrade::NeedsReview;
+    }
+    VerificationGrade::Passed
+}
+
+/// 核对一条证据引用此刻是否仍然成立。`events` 为本次运行的事件，`workspace` 为运行工作区。
+pub fn recheck_reference(
+    reference: &EvidenceRef,
+    events: &[crate::SessionEvent],
+    workspace: &Path,
+) -> Result<(), String> {
+    match reference.kind {
+        EvidenceKind::ToolCall => {
+            let Some(event) = events
+                .iter()
+                .find(|e| matches!(&e.kind, EventKind::ToolResult { call_id, .. } if call_id == &reference.target))
+            else {
+                return Err("tool receipt is not part of this run".into());
+            };
+            let EventKind::ToolResult { content, is_error, .. } = &event.kind else { return Ok(()) };
+            if *is_error {
+                return Err("tool receipt is an error result".into());
+            }
+            if let Some(expected) = &reference.digest
+                && crate::sha256_hex(content.as_bytes()) != *expected
+            {
+                return Err("tool receipt content digest mismatch".into());
+            }
+            Ok(())
+        }
+        EvidenceKind::HostArtifact => {
+            let path = Path::new(&reference.target);
+            let path = if path.is_absolute() { path.to_path_buf() } else { workspace.join(path) };
+            let bytes = std::fs::read(&path).map_err(|e| format!("artifact unavailable: {e}"))?;
+            if let Some(expected) = &reference.digest
+                && crate::sha256_hex(&bytes) != *expected
+            {
+                return Err("artifact digest mismatch".into());
+            }
+            Ok(())
+        }
     }
 }
 
@@ -255,6 +428,9 @@ pub struct RunEvidence {
     /// 根运行与子任务合并后的合计统计。
     #[serde(default)]
     pub totals_with_subtasks: RunDeliveryTotals,
+    /// 本次运行预设的交付要求（宿主启动时声明）。旧记录无此字段。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requirements: Vec<Requirement>,
 }
 
 impl Default for RunEvidence {
@@ -289,6 +465,7 @@ impl Default for RunEvidence {
             finished_at_ms: 0,
             last_event_seq: 0,
             totals_with_subtasks: RunDeliveryTotals::default(),
+            requirements: Vec::new(),
         }
     }
 }
@@ -301,6 +478,51 @@ impl RunEvidence {
 
     pub fn grade(&self) -> VerificationGrade {
         compute_verification_grade(self.status, self.verification.as_ref(), Some(self))
+    }
+
+    /// 每条预设交付要求的独立判定（按声明顺序）。未声明要求时为空。
+    pub fn requirement_results(&self) -> Vec<RequirementResult> {
+        let cases = self.verification.as_ref().map(|v| v.cases.as_slice()).unwrap_or(&[]);
+        self.requirements
+            .iter()
+            .map(|requirement| {
+                let owned: Vec<&VerificationCase> =
+                    cases.iter().filter(|c| c.requirement.as_deref() == Some(requirement.id.as_str())).collect();
+                RequirementResult {
+                    id: requirement.id.clone(),
+                    description: requirement.description.clone(),
+                    grade: requirement_grade(&owned),
+                    cases: owned.into_iter().map(|c| c.name.clone()).collect(),
+                }
+            })
+            .collect()
+    }
+
+    /// 预设了却没有任何用例覆盖的交付要求：没有可归属的证据，不能当作已验证。
+    pub fn uncovered_requirements(&self) -> Vec<&Requirement> {
+        let cases = self.verification.as_ref().map(|v| v.cases.as_slice()).unwrap_or(&[]);
+        self.requirements
+            .iter()
+            .filter(|requirement| !cases.iter().any(|c| c.requirement.as_deref() == Some(requirement.id.as_str())))
+            .collect()
+    }
+
+    /// 回读时逐条核对证据引用：记录被清理、文件被改动或引用本身不是成功结果时报告问题。
+    pub fn recheck_evidence(&self, events: &[crate::SessionEvent]) -> Vec<EvidenceIssue> {
+        let Some(verification) = &self.verification else { return Vec::new() };
+        verification
+            .cases
+            .iter()
+            .flat_map(|case| {
+                case.evidence.iter().filter_map(|reference| {
+                    recheck_reference(reference, events, &self.workspace).err().map(|problem| EvidenceIssue {
+                        case: case.name.clone(),
+                        reference: reference.clone(),
+                        problem,
+                    })
+                })
+            })
+            .collect()
     }
 }
 
@@ -434,7 +656,15 @@ impl Harness {
 
     pub fn run_evidence(&self, session_id: &str, run_id: Uuid) -> io::Result<Option<RunEvidence>> {
         let item = load_run_evidence(&self.artifact_dir(session_id), run_id)?;
-        Ok(item.filter(|e| e.session_id == session_id))
+        Ok(item.filter(|e| e.session_id == session_id && e.run_id == run_id))
+    }
+
+    /// 回读某次运行的证据引用并逐条核对（记录被清理、文件被改动、引用的是失败结果）。
+    /// 直接读存储、不把会话加载进内存；无证据文件时返回空列表。
+    pub fn recheck_evidence(&self, session_id: &str, run_id: Uuid) -> io::Result<Vec<EvidenceIssue>> {
+        let Some(evidence) = self.run_evidence(session_id, run_id)? else { return Ok(Vec::new()) };
+        let events = self.store_handle().load(session_id)?.map(|(_, events)| events).unwrap_or_default();
+        Ok(evidence.recheck_evidence(&events))
     }
 
     pub fn latest_run_evidence(&self, session_id: &str) -> io::Result<Option<RunEvidence>> {
@@ -559,33 +789,25 @@ impl Harness {
         Ok(self.latest_run_evidence(session_id)?.map(|e| e.grade()))
     }
 
-    /// 给桌面任务列表：从现有定时任务运行记录 `RunRecord`（含 `session_id`、`at`、`status`）计算分级。
-    /// 优先匹配同一时间窗口内的证据文件，匹配不到时退到该会话最近一次证据；都没有则 `Unverified`（或终态失败为 `Failed`）。
-    pub fn task_run_verification_grade(&self, run: &RunRecord) -> io::Result<VerificationGrade> {
+    /// 给桌面任务列表：从定时任务运行记录 `RunRecord` 读取严格属于本轮的证据。
+    /// 有明确 Agent 运行号（`agent_run_id` 或可解析为 UUID 的 `id`）时只按 `run_id` 精确匹配；
+    /// 都没有时按 [`bound_evidence_index`] 的旧记录严格判据尝试唯一确认，绝不按时间最近回退。
+    pub fn task_run_evidence(&self, run: &RunRecord) -> io::Result<Option<RunEvidence>> {
         if run.session_id.is_empty() {
-            return Ok(if run.status == RunStatus::Failed {
-                VerificationGrade::Failed
-            } else {
-                VerificationGrade::Unverified
-            });
+            return Ok(None);
         }
         let candidates = list_run_evidence(&self.artifact_dir(&run.session_id), Some(&run.session_id))?;
-        let matched = candidates.iter().min_by_key(|e| {
-            if let Some(id) = run.id.as_deref()
-                && id == e.run_id.to_string()
-            {
-                return 0i64;
-            }
-            let reference = run.finished_at.unwrap_or(run.at);
-            (e.finished_at_ms - reference).abs().min((e.started_at_ms - run.at).abs())
-        });
-        if let Some(ev) = matched {
-            return Ok(ev.grade());
-        }
-        Ok(match run.status {
-            RunStatus::Failed => VerificationGrade::Failed,
-            _ => VerificationGrade::Unverified,
-        })
+        let target = run_record_agent_run_id(run);
+        Ok(bound_evidence_index(&candidates, &run.session_id, target, run.status, run.at, run.finished_at)
+            .map(|ix| candidates[ix].clone()))
+    }
+
+    /// 给桌面任务列表：只采用本轮明确对应的证据分级；本轮无证据时返回 `Unverified`，执行终态由 `run.status` 保留。
+    pub fn task_run_verification_grade(&self, run: &RunRecord) -> io::Result<VerificationGrade> {
+        Ok(self
+            .task_run_evidence(run)?
+            .and_then(|e| e.verification.as_ref().map(crate::task_spec::pure_verification_grade))
+            .unwrap_or(VerificationGrade::Unverified))
     }
 
     /// 给桌面任务列表：直接取任务 `last_run`（或最近一次运行记录）计算分级。
@@ -595,6 +817,56 @@ impl Harness {
             None => Ok(VerificationGrade::Unverified),
         }
     }
+}
+
+/// `RunRecord` 对应的 Agent 运行号：优先取显式落盘的 `agent_run_id`，旧记录退到 UUID 形式的记录 `id`。
+/// 注意 `id` 常由 `new_id()` 生成（32 位无连字符 hex），需用 `Uuid::parse_str` 解析而非字符串直接相等。
+pub fn run_record_agent_run_id(run: &RunRecord) -> Option<Uuid> {
+    run.agent_run_id.or_else(|| run.id.as_deref().and_then(|id| Uuid::parse_str(id).ok()))
+}
+
+/// 在证据列表中查找严格属于目标运行的证据下标。
+///
+/// - 给定 `run_id`：只接受同会话且 `e.run_id == run_id` 的证据，缺证据返回 `None`，绝不按时间回退到别的轮次。
+/// - `run_id` 为 `None`（无显式运行号的旧记录）：按严格判据尝试唯一确认，须同时满足：
+///   1. `session_id` 非空且一致，记录处于终态（非 `Running`）且开始时间 `at_ms > 0`；
+///   2. 证据时间区间与记录区间 `[at_ms, finished_ms.unwrap_or(at_ms)]` 相交（两端各容差 5 秒，仅吸收毫秒舍入）；
+///   3. 该记录时间窗口内相交的同会话非运行中证据总数**恰好为 1**（哪怕另一条终态不同也视为有歧义）；
+///   4. 唯一候选证据的执行终态与记录终态完全一致。
+///
+///   任一条件不满足一律返回 `None`。
+pub fn bound_evidence_index(
+    evidences: &[RunEvidence],
+    session_id: &str,
+    run_id: Option<Uuid>,
+    status: RunStatus,
+    at_ms: i64,
+    finished_ms: Option<i64>,
+) -> Option<usize> {
+    if session_id.is_empty() {
+        return None;
+    }
+    if let Some(rid) = run_id {
+        return evidences.iter().position(|e| e.session_id == session_id && e.run_id == rid);
+    }
+    if status == RunStatus::Running || at_ms <= 0 {
+        return None;
+    }
+    let lo = at_ms.saturating_sub(LEGACY_WINDOW_TOLERANCE_MS);
+    let hi = finished_ms.unwrap_or(at_ms).max(at_ms).saturating_add(LEGACY_WINDOW_TOLERANCE_MS);
+    let mut matches = evidences.iter().enumerate().filter(|(_, e)| {
+        if e.session_id != session_id || e.status == RunStatus::Running {
+            return false;
+        }
+        let elo = if e.started_at_ms > 0 { e.started_at_ms } else { e.finished_at_ms };
+        let ehi = e.finished_at_ms.max(elo);
+        elo > 0 && elo <= hi && ehi >= lo
+    });
+    let (ix, candidate) = matches.next()?;
+    if matches.next().is_some() || candidate.status != status {
+        return None;
+    }
+    Some(ix)
 }
 
 fn push_last(list: &mut Vec<String>, value: String) {

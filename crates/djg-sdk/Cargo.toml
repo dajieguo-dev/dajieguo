@@ -15,6 +15,7 @@ default = []
 [dependencies]
 djg-core.workspace = true
 djg-protocol.workspace = true
+djg-l10n.workspace = true
 async-trait.workspace = true
 futures.workspace = true
 parking_lot.workspace = true

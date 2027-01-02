@@ -1063,3 +1063,174 @@ async fn 没有人工确认步骤的组不能确认_手动运行不属于任何�
     assert!(run.scheduled_for.is_none());
     assert_eq!(run.template.as_ref().unwrap().id, "morning-check");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn 定时任务运行记录持久化_agent_run_id_且恢复后仍可读取() {
+    let rig = rig();
+    let id = rig.task("evidence-bind", "check OK");
+
+    // 第一轮：正常完成，run_id 随占下/启动立即写入对应记录并落盘
+    rig.scheduler.run_now(&id).unwrap();
+    rig.settle(std::slice::from_ref(&id)).await;
+    let t1 = rig.scheduler.get(&id).unwrap();
+    let r1 = t1.last_run.clone().unwrap();
+    assert_eq!(r1.status, RunStatus::Done);
+    let a1 = r1.agent_run_id.expect("round 1 agent_run_id persisted");
+    let meta1 = rig.scheduler.0.harness.read_session(&r1.session_id, |_| {}).unwrap();
+    assert_eq!(meta1.schedule_run_id, Some(a1));
+    assert_eq!(meta1.latest_run.as_ref().map(|r| r.id), Some(a1));
+
+    // 第二轮：同一任务改为失败提示词再跑，不能覆盖第一轮的关联，也不能把第二轮 run_id 写到上一轮
+    let mut edited = rig.scheduler.get(&id).unwrap();
+    edited.prompt = "check FAIL".into();
+    rig.scheduler.upsert(edited).unwrap();
+    rig.scheduler.run_now(&id).unwrap();
+    rig.settle(std::slice::from_ref(&id)).await;
+    let t2 = rig.scheduler.get(&id).unwrap();
+    let r2 = t2.last_run.clone().unwrap();
+    assert_eq!(r2.status, RunStatus::Failed);
+    let a2 = r2.agent_run_id.expect("round 2 agent_run_id persisted");
+    assert_ne!(a1, a2);
+    let prev = t2.recent_runs.iter().find(|r| r.id == r1.id).expect("round 1 moved to recent_runs");
+    assert_eq!(prev.agent_run_id, Some(a1));
+    let meta2 = rig.scheduler.0.harness.read_session(&r2.session_id, |_| {}).unwrap();
+    assert_eq!(meta2.schedule_run_id, Some(a2));
+    assert_eq!(meta2.latest_run.as_ref().map(|r| r.id), Some(a2));
+
+    // 磁盘上的 schedules.json 含 snake_case agent_run_id 字段
+    let disk_text = std::fs::read_to_string(rig.config.paths().schedules_file()).unwrap();
+    assert!(disk_text.contains("\"agent_run_id\""));
+
+    // 模拟重启：释放旧调度器文件锁，新建 Scheduler 重新 open，关联从磁盘完整恢复
+    *rig.scheduler.0.owner.lock() = None;
+    let sched2 = Scheduler::new(rig.scheduler.0.harness.clone(), rig.config.clone(), rig.workbench.clone());
+    sched2.0.open().unwrap();
+    let reloaded = sched2.get(&id).unwrap();
+    assert_eq!(reloaded.last_run.as_ref().and_then(|r| r.agent_run_id), Some(a2));
+    assert_eq!(reloaded.recent_runs.iter().find(|r| r.id == r1.id).and_then(|r| r.agent_run_id), Some(a1));
+
+    // 模拟退出时仍在 Running 且缺 agent_run_id 的旧格式记录：恢复时标 Interrupted 并回填可解析的运行号
+    *sched2.0.owner.lock() = None;
+    let file = rig.config.paths().schedules_file();
+    let mut raw: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    for task in raw["tasks"].as_array_mut().unwrap().iter_mut().filter(|t| t["id"] == id.as_str()) {
+        task["last_run"]["status"] = Value::String("running".into());
+        task["last_run"]["finished_at"] = Value::Null;
+        task["last_run"].as_object_mut().unwrap().remove("agent_run_id");
+    }
+    std::fs::write(&file, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
+    let sched3 = Scheduler::new(rig.scheduler.0.harness.clone(), rig.config.clone(), rig.workbench.clone());
+    sched3.0.open().unwrap();
+    let recovered = sched3.get(&id).unwrap().last_run.unwrap();
+    assert_eq!(recovered.status, RunStatus::Interrupted);
+    assert_eq!(recovered.agent_run_id, uuid::Uuid::parse_str(r2.id.as_deref().unwrap()).ok());
+}
+
+#[tokio::test]
+async fn task_spec_只增可选字段且旧任务不写执行证据() {
+    // 用当前 Task::new 去掉 task_spec 字段模拟旧文件，避免 Schedule JSON 标签格式假设。
+    let mut old_task = Task::new("legacy task", "ok", Schedule::Every { minutes: 60 }, now_ms());
+    let mut value = serde_json::to_value(&old_task).unwrap();
+    value.as_object_mut().unwrap().remove("task_spec");
+    old_task.task_spec = None;
+    let decoded: Task = serde_json::from_value(value.clone()).unwrap();
+    assert!(decoded.task_spec.is_none());
+    assert!(value.get("task_spec").is_none(), "None task_spec must not serialize");
+
+    let rig = rig();
+    let id = rig.task("legacy-run", "legacy plain");
+    let session_id = rig.scheduler.run_now(&id).unwrap();
+    rig.settle(std::slice::from_ref(&id)).await;
+    let t = rig.scheduler.get(&id).unwrap();
+    let last = t.last_run.unwrap();
+    assert_eq!(last.status, RunStatus::Done);
+    let run_uuid: uuid::Uuid = last.id.as_deref().unwrap().parse().unwrap();
+    assert!(
+        rig.scheduler.0.harness.run_evidence(&session_id, run_uuid).unwrap().is_none(),
+        "legacy task must not write empty verification evidence"
+    );
+}
+
+#[tokio::test]
+async fn 定时任务_task_spec_写入精确_run_id_证据且验证等级独立() {
+    let rig = rig();
+    let ws_dir = rig.dir.join("verify-proj");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    std::fs::write(ws_dir.join("done.txt"), "deliverable body").unwrap();
+
+    let make_task = |name: &str, expected: &str| -> Task {
+        let mut task = Task::new(name, "run and finish", Schedule::Every { minutes: 60 }, now_ms());
+        task.workspace = Some(ws_dir.to_string_lossy().into_owned());
+        task.task_spec = Some(djg_core::task_spec::TaskRunSpec {
+            scope: Some(djg_core::task_spec::ScopeSpec {
+                writable_paths: Some(vec![".".into()]),
+                allowed_hosts: None,
+                forbid_interaction: true,
+            }),
+            budget: Some(djg_core::task_spec::BudgetSpec {
+                max_steps: Some(5),
+                timeout_secs: Some(60),
+                ..Default::default()
+            }),
+            verification: Some(djg_core::task_spec::VerificationSpec {
+                expected_files: vec![djg_core::task_spec::ExpectedFileSpec::must_be_nonempty(expected)],
+                ..Default::default()
+            }),
+        });
+        task
+    };
+
+    // 1. 验证通过：RunRecord Done + 精确 run_id 证据 + 报告 Passed + 纯等级 Passed。
+    let pass_task = make_task("verify-pass", "done.txt");
+    let pass_id = pass_task.id.clone();
+    rig.scheduler.upsert(pass_task).unwrap();
+    let sid = rig.scheduler.run_now(&pass_id).unwrap();
+    rig.settle(std::slice::from_ref(&pass_id)).await;
+    let saved = rig.scheduler.get(&pass_id).unwrap();
+    let last = saved.last_run.unwrap();
+    assert_eq!(last.status, RunStatus::Done);
+    assert_eq!(last.session_id, sid);
+    let expected_run_id: uuid::Uuid = last.id.as_deref().unwrap().parse().unwrap();
+    assert_eq!(
+        djg_core::task_spec::task_scope_for_root(&sid),
+        None,
+        "task scope must be cleaned after tree idle and verification"
+    );
+
+    let ev =
+        rig.scheduler.0.harness.run_evidence(&sid, expected_run_id).unwrap().expect("evidence file should be written");
+    assert_eq!(ev.run_id, expected_run_id);
+    assert_eq!(ev.session_id, sid);
+    assert_eq!(ev.status, RunStatus::Done);
+    assert_eq!(ev.verification.as_ref().map(|v| v.status), Some(djg_core::VerificationStatus::Passed));
+    assert_eq!(
+        djg_core::task_spec::pure_verification_grade(ev.verification.as_ref().unwrap()),
+        djg_core::VerificationGrade::Passed
+    );
+    let meta = rig.scheduler.0.harness.session(&sid).unwrap().meta();
+    assert_eq!(meta.schedule_run_id, Some(expected_run_id));
+    assert_eq!(meta.run_budget.as_ref().and_then(|b| b.max_steps), Some(5));
+
+    // 2. 执行完成但预期文件缺失：RunRecord 仍是真实 Done，验证报告与纯等级为 Failed。
+    let fail_task = make_task("verify-fail", "missing-output.txt");
+    let fail_id = fail_task.id.clone();
+    rig.scheduler.upsert(fail_task).unwrap();
+    let sid2 = rig.scheduler.run_now(&fail_id).unwrap();
+    rig.settle(std::slice::from_ref(&fail_id)).await;
+    let last2 = rig.scheduler.get(&fail_id).unwrap().last_run.unwrap();
+    assert_eq!(last2.status, RunStatus::Done, "RunRecord keeps actual execution status");
+    let run_id2: uuid::Uuid = last2.id.as_deref().unwrap().parse().unwrap();
+    let ev2 = rig
+        .scheduler
+        .0
+        .harness
+        .run_evidence(&sid2, run_id2)
+        .unwrap()
+        .expect("failed verification also writes evidence");
+    assert_eq!(ev2.status, RunStatus::Done);
+    assert_eq!(ev2.verification.as_ref().map(|v| v.status), Some(djg_core::VerificationStatus::Failed));
+    assert_eq!(
+        djg_core::task_spec::pure_verification_grade(ev2.verification.as_ref().unwrap()),
+        djg_core::VerificationGrade::Failed
+    );
+}

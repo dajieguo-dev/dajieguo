@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::{Local, TimeZone as _};
 use djg_core::VerificationGrade;
-use djg_core::evidence::{CostSummary, RunEvidence, list_run_evidence};
+use djg_core::evidence::{CostSummary, RunEvidence, bound_evidence_index, list_run_evidence, run_record_agent_run_id};
 use djg_core::schedule::{RunRecord, RunStatus};
 use djg_plugins::billing::Filter;
 use djg_plugins::storage;
@@ -54,27 +54,20 @@ pub fn sum_storage_for_sessions(usage_map: &BTreeMap<String, u64>, session_ids: 
     (bytes, matched)
 }
 
-/// 纯匹配：从已缓存的某会话证据列表里匹配一次运行（优先 run_id 精确相等，否则按结束/开始时间最近匹配）。
+/// 纯匹配：从已缓存的证据列表里匹配严格属于本轮的证据（显式 run_id 精确相等；旧记录仅唯一可确认时采用）。
 pub fn match_evidence_for_run(
     evidences: &[RunEvidence],
+    session_id: &str,
     run_id: Option<uuid::Uuid>,
+    status: RunStatus,
     at_ms: i64,
     finished_ms: Option<i64>,
 ) -> Option<usize> {
-    if evidences.is_empty() {
-        return None;
-    }
-    if let Some(rid) = run_id
-        && let Some(ix) = evidences.iter().position(|e| e.run_id == rid)
-    {
-        return Some(ix);
-    }
-    let reference = finished_ms.unwrap_or(at_ms);
-    evidences
-        .iter()
-        .enumerate()
-        .min_by_key(|(_, e)| (e.finished_at_ms.max(e.started_at_ms) - reference).abs())
-        .map(|(ix, _)| ix)
+    bound_evidence_index(evidences, session_id, run_id, status, at_ms, finished_ms)
+}
+
+fn canonical_run_key(raw: &str) -> String {
+    uuid::Uuid::parse_str(raw).map(|id| id.to_string()).unwrap_or_else(|_| raw.to_owned())
 }
 
 fn parse_status_str(s: Option<&str>) -> Option<RunStatus> {
@@ -126,10 +119,13 @@ pub fn load_lifecycle(core: &djg_plugins::App, task_id: &str) -> LifecycleData {
     };
 
     for r in task.recent_runs.iter().chain(&task.last_run) {
-        let key = r.id.clone().unwrap_or_else(|| format!("{}:{}", r.session_id, r.at));
+        let key = run_record_agent_run_id(r)
+            .map(|id| id.to_string())
+            .or_else(|| r.id.clone())
+            .unwrap_or_else(|| format!("{}:{}", r.session_id, r.at));
         push_run(LifecycleRun {
             key,
-            run_id: r.id.as_deref().and_then(|s| uuid::Uuid::parse_str(s).ok()),
+            run_id: run_record_agent_run_id(r),
             record: Some(r.clone()),
             session_id: r.session_id.clone(),
             at_ms: r.at,
@@ -141,6 +137,10 @@ pub fn load_lifecycle(core: &djg_plugins::App, task_id: &str) -> LifecycleData {
     if let Ok(rows) = core.workbench.runs(&RunFilter { task_id: Some(task_id.to_owned()), ..RunFilter::default() }, 500)
     {
         for row in rows {
+            // skipped 没有产生真实执行轮次，不能按 finished_at 显示成 Done
+            if row.status.as_deref() == Some("skipped") {
+                continue;
+            }
             let status = parse_status_str(row.status.as_deref()).unwrap_or(if row.finished_at.is_some() {
                 RunStatus::Done
             } else {
@@ -148,7 +148,7 @@ pub fn load_lifecycle(core: &djg_plugins::App, task_id: &str) -> LifecycleData {
             });
             let reason = row.failure.clone().or(row.summary.clone()).unwrap_or_default();
             push_run(LifecycleRun {
-                key: row.run_id.clone(),
+                key: canonical_run_key(&row.run_id),
                 run_id: uuid::Uuid::parse_str(&row.run_id).ok(),
                 record: None,
                 session_id: row.session_id.clone(),
@@ -174,11 +174,16 @@ pub fn load_lifecycle(core: &djg_plugins::App, task_id: &str) -> LifecycleData {
     let mut seen_matched_ev: BTreeSet<uuid::Uuid> = BTreeSet::new();
     for run in &mut runs {
         let matched = by_session.get(&run.session_id).and_then(|list| {
-            match_evidence_for_run(list, run.run_id, run.at_ms, run.record.as_ref().and_then(|r| r.finished_at))
-                .map(|ix| &list[ix])
+            let target = run.record.as_ref().map(run_record_agent_run_id).unwrap_or(run.run_id);
+            let (status, at_ms, finished_ms) =
+                run.record.as_ref().map(|r| (r.status, r.at, r.finished_at)).unwrap_or((run.status, run.at_ms, None));
+            match_evidence_for_run(list, &run.session_id, target, status, at_ms, finished_ms).map(|ix| &list[ix])
         });
+        run.grade = matched
+            .and_then(|e| e.verification.as_ref())
+            .map(crate::verification::pure_verification_grade)
+            .unwrap_or(VerificationGrade::Unverified);
         if let Some(ev) = matched {
-            run.grade = ev.grade();
             if run.reason.is_empty() {
                 run.reason = ev
                     .failure
@@ -191,11 +196,6 @@ pub fn load_lifecycle(core: &djg_plugins::App, task_id: &str) -> LifecycleData {
             {
                 matched_costs.push(c.clone());
             }
-        } else {
-            run.grade = match run.status {
-                RunStatus::Failed => VerificationGrade::Failed,
-                _ => run.grade,
-            };
         }
     }
 
@@ -465,10 +465,16 @@ impl Render for ScheduleHistoryDialog {
 
 #[cfg(test)]
 mod tests {
-    use super::{match_evidence_for_run, sum_storage_for_sessions};
+    use super::{canonical_run_key, match_evidence_for_run, sum_storage_for_sessions};
     use djg_core::evidence::RunEvidence;
     use djg_core::schedule::RunStatus;
     use std::collections::{BTreeMap, BTreeSet};
+
+    #[test]
+    fn 历史去重键统一_uuid_格式() {
+        let id = uuid::Uuid::now_v7();
+        assert_eq!(canonical_run_key(&id.simple().to_string()), canonical_run_key(&id.to_string()));
+    }
 
     #[test]
     fn 存储占用按会话map匹配求和无文件为零() {
@@ -483,29 +489,38 @@ mod tests {
     }
 
     #[test]
-    fn 证据匹配优先运行号再退到时间最近() {
+    fn 证据匹配按运行号精确匹配且不回退时间最近() {
         let r1 = uuid::Uuid::new_v4();
         let r2 = uuid::Uuid::new_v4();
+        let r3 = uuid::Uuid::new_v4();
         let e1 = RunEvidence {
             run_id: r1,
             session_id: "s".into(),
-            started_at_ms: 1000,
-            finished_at_ms: 2000,
+            started_at_ms: 100_000,
+            finished_at_ms: 105_000,
             status: RunStatus::Done,
             ..Default::default()
         };
         let e2 = RunEvidence {
             run_id: r2,
             session_id: "s".into(),
-            started_at_ms: 5000,
-            finished_at_ms: 6000,
+            started_at_ms: 500_000,
+            finished_at_ms: 505_000,
             status: RunStatus::Done,
             ..Default::default()
         };
         let list = vec![e1, e2];
-        assert_eq!(match_evidence_for_run(&list, Some(r2), 0, None), Some(1));
-        assert_eq!(match_evidence_for_run(&list, None, 100, None), Some(0));
-        assert_eq!(match_evidence_for_run(&list, None, 4900, Some(5900)), Some(1));
-        assert_eq!(match_evidence_for_run(&[], None, 0, None), None);
+        assert_eq!(match_evidence_for_run(&list, "s", Some(r2), RunStatus::Done, 0, None), Some(1));
+        // 指定 r3（例如相隔一天的失败轮）无自身证据时绝不退回 r1/r2 的证据
+        assert_eq!(match_evidence_for_run(&list, "s", Some(r3), RunStatus::Failed, 490_000, Some(590_000)), None);
+        assert_eq!(
+            match_evidence_for_run(&list, "other-session", Some(r1), RunStatus::Done, 100_000, Some(105_000)),
+            None
+        );
+        // 旧记录：窗口内唯一且终态一致才采用；有歧义或终态不一致不用
+        assert_eq!(match_evidence_for_run(&list, "s", None, RunStatus::Done, 100_000, Some(105_000)), Some(0));
+        assert_eq!(match_evidence_for_run(&list, "s", None, RunStatus::Failed, 100_000, Some(105_000)), None);
+        assert_eq!(match_evidence_for_run(&list, "s", None, RunStatus::Done, 100_000, Some(505_000)), None);
+        assert_eq!(match_evidence_for_run(&[], "s", None, RunStatus::Done, 0, None), None);
     }
 }

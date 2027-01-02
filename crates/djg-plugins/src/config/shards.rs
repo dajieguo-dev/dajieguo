@@ -91,6 +91,7 @@ pub(crate) struct AppShard {
     pub notifications: NotificationSettings,
     pub billing: crate::billing::BillingSettings,
     pub network: NetworkSettings,
+    pub gateway: crate::gateway::GatewaySettings,
     pub audit: AuditSettings,
     pub worktree: WorktreeSettings,
     pub skills: SkillsSettings,
@@ -143,6 +144,7 @@ impl ShardData {
                 notifications: c.notifications.clone(),
                 billing: c.billing.clone(),
                 network: c.network.clone(),
+                gateway: c.gateway.clone(),
                 audit: c.audit.clone(),
                 worktree: c.worktree.clone(),
                 skills: c.skills.clone(),
@@ -185,6 +187,7 @@ impl ShardData {
                 c.notifications = s.notifications.clone();
                 c.billing = s.billing.clone();
                 c.network = s.network.clone();
+                c.gateway = s.gateway.clone();
                 c.audit = s.audit.clone();
                 c.worktree = s.worktree.clone();
                 c.skills = s.skills.clone();
@@ -252,6 +255,7 @@ pub(crate) fn changed_sections_in(id: ConfigShard, before: &Config, after: &Conf
             push("notifications", before.notifications != after.notifications);
             push("billing", before.billing != after.billing);
             push("network", before.network != after.network);
+            push("gateway", before.gateway != after.gateway);
             push("audit", before.audit != after.audit);
             push("worktree", before.worktree != after.worktree);
             push("skills", before.skills != after.skills);
@@ -343,7 +347,7 @@ mod tests {
         let cfg = populated_config();
         let full_doc: toml_edit::DocumentMut = toml_edit::ser::to_string(&cfg).unwrap().parse().unwrap();
         let expected_keys: Vec<String> = full_doc.iter().map(|(k, _)| k.to_string()).collect();
-        assert_eq!(expected_keys.len(), 25, "顶级键数量应与 Config 字段数一致：{expected_keys:?}");
+        assert_eq!(expected_keys.len(), 26, "顶级键数量应与 Config 字段数一致：{expected_keys:?}");
 
         let mut seen = Vec::new();
         for id in ConfigShard::ALL {
@@ -357,7 +361,7 @@ mod tests {
         for key in expected_keys {
             assert!(seen.contains(&key), "顶级键 {key} 没有归属任何分片");
         }
-        assert_eq!(seen.len(), 25);
+        assert_eq!(seen.len(), 26);
     }
 
     #[test]

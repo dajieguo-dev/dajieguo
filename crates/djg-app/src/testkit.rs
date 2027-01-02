@@ -69,6 +69,7 @@ pub fn run(id: &str, status: RunStatus, session: &str, message: &str) -> RunReco
         reserved_daily: 0,
         budget_day: None,
         session_id: session.to_owned(),
+        agent_run_id: None,
         status,
         finished_at: Some(today_at(9) + 60_000),
         message: message.to_owned(),

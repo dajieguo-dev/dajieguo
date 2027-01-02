@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// v3 新增窗口绑定、切换窗口和条件等待。旧辅助程序不会在输入前核对窗口。
-pub const PROTOCOL_VERSION: u32 = 3;
+/// v4 新增来源观测：截图与界面快照签发 `observation_id`，坐标与元素动作必须带回 `_observation`，
+/// 旧辅助程序不会在原生输入前核对观测是否仍然有效。
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// 辅助进程的 App 包名与 Bundle ID（包名是文件名；系统弹窗里显示的名字走各语言的 InfoPlist.strings）。系统设置里的授权记录挂在它身上，所以名字和签名都要稳定。
 pub const HELPER_APP_NAME: &str = "大结果 Computer.app";
@@ -145,6 +147,10 @@ pub struct RunResult {
     pub observation_failed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<ImageData>,
+    /// 动作完成后当前有效的来源观测 ID；之后的坐标与元素动作必须以 `_observation` 带回。
+    /// 重新截图、读取界面、切换窗口或会话都会换新 ID，旧 ID 随即失效。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation_id: Option<String>,
 }
 
 #[cfg(test)]
@@ -155,7 +161,7 @@ mod wire_edge_tests {
 
     #[test]
     fn 常量与路径名保持稳定且互不冲突() {
-        assert_eq!(PROTOCOL_VERSION, 3);
+        assert_eq!(PROTOCOL_VERSION, 4);
         assert_eq!(HELPER_APP_NAME, "大结果 Computer.app");
         assert!(HELPER_APP_NAME.ends_with(".app"));
         assert_eq!(HELPER_BUNDLE_ID, "com.xwzy.dajieguo.computer");
@@ -282,15 +288,20 @@ mod wire_edge_tests {
             observation_failed: true,
             text: "ok".into(),
             image: Some(ImageData { media_type: "image/png".into(), data: "aGVsbG8=".into(), width: 800, height: 600 }),
+            observation_id: Some("4242:7".into()),
         };
         let run_wire = serde_json::to_value(&run).unwrap();
+        assert_eq!(run_wire["observation_id"], json!("4242:7"));
         let run_back: RunResult = serde_json::from_value(run_wire).unwrap();
         assert!(run_back.observation_failed);
         assert_eq!(run_back.text, "ok");
+        assert_eq!(run_back.observation_id.as_deref(), Some("4242:7"));
         let img = run_back.image.unwrap();
         assert_eq!((img.width, img.height, img.media_type.as_str()), (800, 600, "image/png"));
+        // 旧辅助程序的结果没有 observation_id：读回为 None，序列化时整个键省略。
         let no_image: RunResult = serde_json::from_value(json!({"text": "纯文本"})).unwrap();
-        assert!(no_image.image.is_none() && !no_image.observation_failed);
+        assert!(no_image.image.is_none() && !no_image.observation_failed && no_image.observation_id.is_none());
+        assert!(serde_json::to_value(&no_image).unwrap().get("observation_id").is_none());
         assert!(serde_json::from_value::<RunResult>(json!({})).is_err());
     }
 }

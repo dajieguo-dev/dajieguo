@@ -1,0 +1,19 @@
+{
+  "checks": [
+    {
+      "kind": "file_contains",
+      "path": "shipping.py",
+      "text": "return total >= 50"
+    },
+    {
+      "kind": "file_not_contains",
+      "path": "shipping.py",
+      "text": "total > 50"
+    },
+    {
+      "kind": "file_text_eq",
+      "path": "README.md",
+      "text": "Free shipping applies to orders of 50 or more.\n"
+    }
+  ]
+}
