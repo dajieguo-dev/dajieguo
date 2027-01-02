@@ -470,11 +470,15 @@ fn request_counts_distinguish_rate_limit_retry_and_model_reply() {
     std::fs::create_dir_all(&cli_home).unwrap();
     std::fs::write(cli_home.join("config.toml"), config_toml).unwrap();
     model.retry_requests.store(0, Ordering::SeqCst);
-    let result = Command::new(env!("CARGO_BIN_EXE_djg"))
-        .env_clear()
-        .envs(std::env::vars_os().filter(|(key, _)| {
-            ["PATH", "SystemRoot", "TEMP", "TMP", "TMPDIR", "PATHEXT", "COMSPEC"].iter().any(|name| key == *name)
-        }))
+    let mut cli = Command::new(env!("CARGO_BIN_EXE_djg"));
+    cli.env_clear();
+    // Windows 环境变量名不区分大小写，用 var_os 避免漏传 SystemRoot 导致回环连接失败。
+    for key in ["PATH", "SystemRoot", "TEMP", "TMP", "TMPDIR", "PATHEXT", "COMSPEC"] {
+        if let Some(value) = std::env::var_os(key) {
+            cli.env(key, value);
+        }
+    }
+    let result = cli
         .env("HOME", &base)
         .env("USERPROFILE", &base)
         .env("DAJIEGUO_HOME", &cli_home)
