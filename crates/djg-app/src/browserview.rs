@@ -115,18 +115,15 @@ pub fn install(model: Entity<Model>, cx: &mut App) {
 /// 共享的持久化 `WebContext`（Windows / Linux 共享 Cookie 与缓存目录）与全局模型引用。
 struct SharedWebContext {
     model: Entity<Model>,
-    #[allow(dead_code)]
     data_dir: PathBuf,
-    context: WebContext,
+    context: Option<WebContext>,
     owners: HashMap<TabId, String>,
     targets: HashMap<String, TabId>,
 }
 
 impl SharedWebContext {
     fn new(model: Entity<Model>, data_dir: PathBuf) -> Self {
-        let _ = std::fs::create_dir_all(&data_dir);
-        let context = WebContext::new(Some(data_dir.clone()));
-        Self { model, data_dir, context, owners: HashMap::new(), targets: HashMap::new() }
+        Self { model, data_dir, context: None, owners: HashMap::new(), targets: HashMap::new() }
     }
 }
 
@@ -557,7 +554,12 @@ impl BrowserView {
 
         let builder = {
             let shared = cx.global_mut::<SharedWebContext>();
-            WebViewBuilder::new_with_web_context(&mut shared.context)
+            let context = shared.context.get_or_insert_with(|| {
+                // 无头测试可以检查标签页状态，只有挂载原生视图时才初始化 WebKit。
+                let _ = std::fs::create_dir_all(&shared.data_dir);
+                WebContext::new(Some(shared.data_dir.clone()))
+            });
+            WebViewBuilder::new_with_web_context(context)
                 .with_url(&initial)
                 .with_bounds(rect)
                 .with_initialization_script(INIT_SCRIPT.as_str())
