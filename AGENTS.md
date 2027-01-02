@@ -55,8 +55,9 @@ cargo run -p djg-plugins --example storage_bench -- --sessions 10000 --files 100
 - **编译产物清理**：Cargo 1.101 新布局产物在 `target/<profile>/build/<包>/<哈希>/`，旧 `deps/`、`.fingerprint/` 与旧哈希单元目录 Cargo 不会及时回收，容易涨到近百 GB。用 `scripts/cargo-test.sh` 跑测试（结束自动调 `scripts/target_clean.py`，用 `cargo --message-format=json` 精确保护活跃单元及 build-script `out_dir`，另保留最近 `DJG_CLEAN_KEEP_HOURS`（默认 4）小时与每组最新 `keep_variants`（默认 2）个变体，60 分钟内改动为硬保护窗口；旧 `deps` 等遗留默认超 6 小时清除；`incremental` 子预算默认 8 GiB；总量上限 `DJG_TARGET_MAX_GB` 默认 30 GiB、超限时按 LRU 回收到 0.85 低水位）。手动预览/清理：`python3 -B scripts/target_clean.py --dry-run` / 去掉 `--dry-run`；`DJG_SKIP_CLEAN=1` 跳过收尾清理；`python3 -B scripts/test_target_clean.py` 跑清理器自身单测。勿用 `cargo clean` 清共享工作区。
 - **禁用 `git stash`**。可能多助手并发改同一工作区：改前重读文件，勿回退他人改动，只提交自己的部分。
 - **任务评测与微基准区分**：`benchmarks/strategy-bench` 只做主循环策略性能/开销微基准，不能单独作为无人值守任务策略或默认参数优劣的证据；任务级结论以 `crates/djg-plugins/tests/task_eval.rs` 的 10 个固定任务和真实模型基线报告为准。未实际跑过真实模型时不编造基线通过率或成本。
-- **测试脚本/临时文件用完即删**，放 `/tmp`；除非用户要求，不主动写文档。
-- **GitHub Actions 触发约定**：`ci.yml` 监听 `main` 的 `push`/`pull_request` 及手动触发；`release.yml` 监听 `v*` tag 推送及手动触发；`windows.yml` 仅手动触发及被 `release.yml` 通过 `workflow_call` 复用。不要添加 `schedule` 等定时触发器。
+- **TODO 与本地规划文档**：所有 todo 清单、本地规划/路线图草稿统一放根目录 `local-plans/`（已在 `.gitignore` 忽略），禁止提交 git，也不要放回 `docs/` 或仓库根目录；只有正式对外文档才进 `docs/`。
+  - **测试脚本/临时文件用完即删**，放 `/tmp`；除非用户要求，不主动写文档。
+- **GitHub Actions 触发约定**：`ci.yml` 监听 `main` 的 `push`/`pull_request`（始终全量）及手动触发（手动可传 `profile=daily|major`，默认 `daily`）；`release.yml` 监听 `v*` tag 推送（默认 `level=daily`）及手动触发（可传 `channel`、`level`、`run_linux_tests`）；`windows.yml` 仅手动触发（`run_tests` 参数）及被 `release.yml` 通过 `workflow_call` 复用。不要添加 `schedule` 等定时触发器。
 - **GitHub Actions 触发后必须定时复查最终结果**：推送 `main`、`v*` tag 或手动触发 `ci.yml` / `release.yml` / `windows.yml` 后，不得在看到 `queued`/`in_progress` 就结束；必须立即设置定时检查任务（用助手自身的定时器/周期任务，勿用 shell `sleep`）跟踪对应 `gh run view <id>`，直到全部 job 结束并核对最终结论；若任意 job 失败，拉取 `gh run view <id> --log-failed` 定位根因。
 - **线上核对用匿名请求**（`curl`/`urllib` + 普通 UA），不用带登录态的浏览器会话。
 - 不过度抽象，能直写就直写。
@@ -104,7 +105,7 @@ macOS「屏幕录制」「辅助功能」授权**按发起进程记账**。截�
 
 五个目标：`macos-arm64`、`macos-x64`、`windows-x64`、`linux-x64`、`linux-arm64`。三平台并行（macOS 约 12 min 等公证；Windows 在 GitHub Actions 约 20–30 min；Linux 在 Docker，跨架构模拟较慢）。**放到后台跑并轮询输出**；推送发布提交后可先 `gh workflow run windows.yml --ref main` 预热 Windows 编译。
 
-正式发行（`channel=release`）顺序：**推 main 并等该提交 `ci.yml` 全绿 → 推 `vX.Y.Z` tag（或手动选 `channel=release`）→ `preflight` 前置门禁 → 五平台并行构建 → `publish` 全部上传草稿并回下载验收 → 最后一步 `--draft=false` 发布 → 匿名线上验收**。
+正式发行（`channel=release`）顺序：**推 main（`major` 档位等该提交全量 `ci.yml` 绿灯；`daily` 档位无需等 main 全量 CI，由 preflight 自动触发 tag 快速 CI）→ 推 `vX.Y.Z` tag（或手动选 `channel=release`）→ `preflight` 前置门禁 → 五平台并行构建 → `publish` 全部上传草稿并回下载验收 → 最后一步 `--draft=false` 发布 → 匿名线上验收**。
 
 ```bash
 scripts/version.sh set 0.8.0         # 唯一版本源：改根 Cargo.toml 并同步 Cargo.lock（只支持稳定 X.Y.Z 发版）
@@ -135,7 +136,7 @@ git tag v0.8.0 && git push origin v0.8.0
 
 `release.yml` 的 `preflight` job 在 `macos` / `linux` / `windows` 三个构建 job 之前执行（三个构建 job 都 `needs: preflight`，`publish` 再 `needs` 全部五个 job）：
 1. **凭据与版本/tag/Release preflight**（在任何构建前失败）：校验凭据齐全；远端 tag 若已存在，指向的 commit 必须等于目标 commit；目标版本不得低于 GitHub `releases/latest` 当前正式版；已存在非 draft 的同名 Release（不论附件多少）一律拒绝原地覆盖或重跑覆盖；若存在 draft，必须是本流程同一 `channel` + 同一 SHA 创建（正文含归属标记 `dajieguo-release-pipeline:channel=...:sha=...`）才允许安全接管。
-2. **同提交 CI 门禁**：调用 GitHub API 分页遍历 `ci.yml` 中 `head_sha == 目标 SHA` 的全部 workflow runs（不信第一条同名 run，也不用旧 SHA 绿灯顶替）。遍历所有候选 run，选 `status=completed` 且 `conclusion=success`、且 job 列表里 `基础检查`、`macOS`、`Windows (x64)`、`Linux x64/arm64`、三平台 `SDK` 共 8 个必需 job 全部 `success` 的 run 通过；若只有 `queued`/`in_progress` 或无 run，按 30s 间隔在有界超时（默认 3600s）内轮询，超时即失败；若匹配 run 全部 completed 且非成功则立即失败，不等超时。本地可测：`python3 -B scripts/release_gate.py ci --sha <完整提交SHA>`（支持 SHA-1 的 40 位或本仓 SHA-256 格式的 64 位十六进制，支持 `--fixture` 离线 JSON）。
+2. **同提交 CI 门禁**：调用 GitHub API 分页遍历 `ci.yml` 中 `head_sha == 目标 SHA` 的全部 workflow runs（不信第一条同名 run，也不用旧 SHA 绿灯顶替）。门禁按 `--level` 分两档（CLI 默认 `major` 保持向后兼容）：`major` 要求 `status=completed` 且 `conclusion=success`、且 `基础检查`、`macOS`、`Windows (x64)`、`Linux x64/arm64`、三平台 `SDK` 共 8 个必需 job 全部 `success`（release.yml 中 30s 间隔轮询、超时 3600s）；`daily` 要求 run `completed/success`、非跳过 job 全绿且含 `基础检查与开源合规`、`Linux (x64,`、`Linux (arm64,` 三个前缀（`skipped` 的 macOS/Windows/SDK job 允许；release.yml 用 `--event workflow_dispatch` 只盯本次自触发的快速 CI，15s 间隔轮询、超时 1200s）。若只有进行中 run 按有界超时轮询；匹配 run 全部 completed 且非成功则立即失败。本地可测：`python3 -B scripts/release_gate.py ci --sha <完整提交SHA> [--level major|daily]`（支持 40 位或 64 位十六进制 SHA 与 `--fixture` 离线 JSON）。
 3. `version.sh check`、`l10n.py check --released` 与开源合规/gitleaks 历史扫描。
 
 ### 防覆盖与原子发布
@@ -175,6 +176,8 @@ git tag v0.8.0 && git push origin v0.8.0
 十语言纯静态官网由维护者在独立私有仓库中维护与部署，不包含在本开源仓库内。
 
 ## 6. 注意事项清单
+
+- **中转站余额查询与协议检测底线**：实现在 `crates/djg-plugins/src/balance.rs`（含自适应刷新策略）与 `crates/djg-plugins/src/protocol_detect.rs`，界面挂载在 `crates/djg-app/src/settings/{balance,protocol}.rs`。规则：只按协议字段匹配，不做站点域名特判；协议探针不含提示词内容（保证在参数/模型查找阶段失败、不消耗推理 Token）；改余额自动刷新时必须保留防限流约束——缓存复用上次命中接口、空闲（近 1 小时无推理请求）6 小时间隔、活跃刷新间隔硬下限 10 分钟、后台自动并发上限 1、429 立即停止剩余候选并做 30 分钟起递增退避（尊重 `Retry-After`）。
 
 - **凭据**（Apple 证书/API Key、Sparkle 私钥、模型 API Key）永不进仓库、日志、提交或聊天。
 - **版本号**仅用 `scripts/version.sh` 修改，改完确认 `cargo build --locked` 通过。
