@@ -246,6 +246,21 @@ class GitHubClient:
         try:
             return self.request("GET", f"/repos/{self.repo}/releases/tags/{quote(tag, safe='')}")
         except ApiNotFound:
+            # GitHub REST 的 /releases/tags/{tag} 不返回 draft（草稿固定返回 404），
+            # 需要回退到 /releases 列表接口按 tag_name 查找未公开草稿，避免 draft-ensure 误判重复创建。
+            page = 1
+            while page <= 10:
+                batch = self.request(
+                    "GET",
+                    f"/repos/{self.repo}/releases",
+                    query={"per_page": 100, "page": page},
+                ) or []
+                for item in batch:
+                    if isinstance(item, dict) and item.get("tag_name") == tag:
+                        return item
+                if len(batch) < 100:
+                    break
+                page += 1
             return None
 
     def get_latest_release(self) -> Optional[dict]:

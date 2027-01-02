@@ -243,6 +243,29 @@ class CiGateTests(unittest.TestCase):
             self.assertEqual(rc, 0)
 
 
+class GitHubDraftLookupTests(unittest.TestCase):
+    def test_get_release_by_tag_falls_back_to_list_for_drafts(self) -> None:
+        client = rg.GitHubClient(repo="o/r", token="tok")
+
+        def fake_request(method: str, path: str, body=None, query=None):
+            if path.endswith("/releases/tags/v9.9.9"):
+                raise rg.ApiNotFound("404")
+            assert path.endswith("/releases"), path
+            return [{"tag_name": "v9.9.9", "draft": True, "id": 123}]
+
+        client.request = fake_request  # type: ignore[method-assign]
+        found = client.get_release_by_tag("v9.9.9")
+        assert found is not None and found["id"] == 123 and found["draft"] is True
+
+        def missing_request(method: str, path: str, body=None, query=None):
+            if "/tags/" in path:
+                raise rg.ApiNotFound("404")
+            return []
+
+        client.request = missing_request  # type: ignore[method-assign]
+        assert client.get_release_by_tag("v0.0.0") is None
+
+
 class PreflightAndOverwriteTests(unittest.TestCase):
     def test_missing_sparkle_key_rejected_for_release_allowed_for_manual(self) -> None:
         env = good_release_env()

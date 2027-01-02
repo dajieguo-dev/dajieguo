@@ -661,7 +661,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          is_draft="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" --jq .draft)"
+          is_draft="$(gh release view "$TAG" --json isDraft --jq .isDraft)"
           [ "$is_draft" = "true" ] || { echo "error: 验收前 Release 已非 draft，拒绝继续" >&2; exit 1; }
           mkdir draft-download
           gh release download "$TAG" --dir draft-download
@@ -679,7 +679,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          is_draft="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" --jq .draft)"
+          is_draft="$(gh release view "$TAG" --json isDraft --jq .isDraft)"
           [ "$is_draft" = "true" ] || { echo "error: 发布前 Release 已不再是 draft，拒绝重复发布" >&2; exit 1; }
           title="Dajieguo ${VERSION}"
           if [ "$CHANNEL" = "manual" ]; then
