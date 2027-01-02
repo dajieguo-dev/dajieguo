@@ -1,0 +1,7 @@
+<h2>大结果（Dajieguo）0.25.11</h2>
+<ul>
+  <li><b>中转站余额查询与自适应刷新</b>。「设置 → 模型服务」服务商卡片新增「查询余额」，用当前推理 API Key 自动匹配常见余额协议（通用 <code>/usage</code>、<code>/user/balance</code>、DeepSeek <code>balance_infos</code>、Moonshot、SiliconFlow、OpenRouter、One API / New API billing 等），展示剩余余额、累计用量、今日实扣与套餐明细。支持后台自适应自动刷新：空闲时每 6 小时一次，有推理请求时按请求频率自动缩短间隔（最短 10 分钟），复用已命中的接口减少请求数，遇到 HTTP 429 自动熔断并按退避冷却，也可随时开关。</li>
+  <li><b>协议自动检测与 Anthropic 优先</b>。服务商卡片与「添加服务商」弹窗新增「检测协议」，自动识别接口支持的 Anthropic Messages、OpenAI Chat Completions、OpenAI Responses 与 Gemini 协议并显示结果；同时支持多个协议时优先选用 Anthropic，不支持 Anthropic 时保留当前可用协议。协议探测使用不含提示词的参数校验请求，不消耗推理 Token。服务商卡片上的协议标签也可点击手动切换。</li>
+  <li><b>本地 API 网关与任务运行时整合</b>。整合本地模型 API 网关、任务验证与证据核对、电脑操作来源观测绑定等能力，下载安装包经 Cloudflare Worker 流式回传并加强正式发行签名校验与草稿原子发布门禁。</li>
+  <li><b>包含 0.25.10 全部改动</b>。由于 0.25.10 未完成公开发行，本版一并包含其网关运行时整合、Windows 与 CI 测试修复及发布冒烟环境修复。</li>
+</ul>
