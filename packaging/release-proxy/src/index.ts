@@ -1,5 +1,6 @@
 // 大结果（Dajieguo）发布源转发 Worker：
-// 保持 dajieguo.dev 与 download.dajieguo.dev 域名不变，优先从 GitHub Releases 读取更新源与安装包，
+// 保持 dajieguo.dev 与 download.dajieguo.dev 域名不变，优先从 GitHub Releases 读取更新源与安装包。
+// 安装包由 Cloudflare 服务端拉取后直接流式回传（不 302 跳 GitHub，浏览器只访问 Cloudflare 域名），
 // 尚未发布到 GitHub Releases 的旧版本或元数据自动回退到原站点（Service Binding: SITE）或 R2。
 
 export interface FetcherLike {
@@ -233,6 +234,106 @@ async function githubAssetExists(url: string, fetchFn: typeof fetch, deps?: Deps
   return exists;
 }
 
+function isGithubAssetHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  return host === "github.com" || host.endsWith(".githubusercontent.com");
+}
+
+async function fetchAssetFromGithub(
+  ghUrl: string,
+  range: string | null,
+  fetchFn: typeof fetch,
+): Promise<Response | null> {
+  // 手动跟随跳转：跨域跳转到签名直链时显式带上 Range，避免自动重定向丢 Range 导致大文件整包返回。
+  // HEAD 不用于直链（S3 预签名 URL 按 GET 签名，HEAD 会 403），HEAD 请求走 githubAssetExists。
+  let current = ghUrl;
+  for (let hop = 0; hop < 4; hop++) {
+    const target = new URL(current);
+    if (target.protocol !== "https:" || !isGithubAssetHost(target.hostname)) {
+      return null;
+    }
+    const headers: Record<string, string> = { "User-Agent": USER_AGENT };
+    if (range) headers["Range"] = range;
+    let resp: Response;
+    try {
+      resp = await fetchFn(current, { method: "GET", redirect: "manual", headers });
+    } catch {
+      return null;
+    }
+    if (resp.status >= 300 && resp.status < 400) {
+      const location = resp.headers.get("Location");
+      if (resp.body) await resp.body.cancel().catch(() => {});
+      if (!location) return null;
+      current = new URL(location, current).href;
+      continue;
+    }
+    return resp;
+  }
+  return null;
+}
+
+async function proxyGithubAsset(
+  repo: string,
+  tag: string,
+  filename: string,
+  request: Request,
+  cacheControl: string,
+  fetchFn: typeof fetch,
+  deps?: Deps,
+): Promise<Response | null> {
+  const ghUrl = `https://github.com/${repo}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(filename)}`;
+  const safeFilename = filename.replace(/["\\]/g, "");
+  if (request.method === "HEAD") {
+    if (!(await githubAssetExists(ghUrl, fetchFn, deps))) return null;
+    return new Response(null, {
+      status: 200,
+      headers: {
+        "Content-Type": "application/octet-stream",
+        "Content-Disposition": `attachment; filename="${safeFilename}"`,
+        "Accept-Ranges": "bytes",
+        "Cache-Control": cacheControl,
+        "X-Content-Type-Options": "nosniff",
+        "X-Release-Source": "github",
+        "X-Release-Tag": tag,
+      },
+    });
+  }
+
+  const upstream = await fetchAssetFromGithub(ghUrl, request.headers.get("Range"), fetchFn);
+  if (!upstream || !upstream.ok || !upstream.body) {
+    if (upstream?.body) await upstream.body.cancel().catch(() => {});
+    return null;
+  }
+  const contentType = upstream.headers.get("Content-Type") || "application/octet-stream";
+  if (contentType.toLowerCase().includes("text/html")) {
+    await upstream.body.cancel().catch(() => {});
+    return null;
+  }
+
+  const headers = new Headers({
+    "Content-Type": contentType,
+    "Content-Disposition": `attachment; filename="${safeFilename}"`,
+    "Accept-Ranges": upstream.headers.get("Accept-Ranges") || "bytes",
+    "Cache-Control": cacheControl,
+    "X-Content-Type-Options": "nosniff",
+    "X-Release-Source": "github",
+    "X-Release-Tag": tag,
+  });
+  const contentLength = upstream.headers.get("Content-Length");
+  if (contentLength && !upstream.headers.get("Content-Encoding")) headers.set("Content-Length", contentLength);
+  const contentRange = upstream.headers.get("Content-Range");
+  if (contentRange) headers.set("Content-Range", contentRange);
+  const etag = upstream.headers.get("ETag");
+  if (etag) headers.set("ETag", etag);
+  const lastModified = upstream.headers.get("Last-Modified");
+  if (lastModified) headers.set("Last-Modified", lastModified);
+
+  return new Response(upstream.body, {
+    status: upstream.status === 206 ? 206 : 200,
+    headers,
+  });
+}
+
 async function fallbackSite(request: Request, env: Env, fetchFn: typeof fetch): Promise<Response> {
   const resp = env.SITE ? await env.SITE.fetch(request) : await fetchFn(request);
   return withHeader(resp, "X-Release-Source", "origin-fallback");
@@ -376,10 +477,8 @@ export async function handleRequest(request: Request, env: Env = {}, deps?: Deps
       if (tag) {
         const version = tag.replace(/^v/, "");
         const filename = filenameBuilder(packageName, version);
-        const ghUrl = `https://github.com/${repo}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(filename)}`;
-        if (await githubAssetExists(ghUrl, fetchFn, deps)) {
-          return redirectResponse(ghUrl, "no-store", "github", tag);
-        }
+        const proxied = await proxyGithubAsset(repo, tag, filename, request, "no-store", fetchFn, deps);
+        if (proxied) return proxied;
       }
       return fallbackSite(request, env, fetchFn);
     }
@@ -394,11 +493,7 @@ export async function handleRequest(request: Request, env: Env = {}, deps?: Deps
     }
 
     if (pathname === "/" || pathname === "") {
-      const tag = await resolveLatestTag(repo, fetchFn, deps);
-      const target = tag
-        ? `https://github.com/${repo}/releases/tag/${encodeURIComponent(tag)}`
-        : "https://dajieguo.dev/download";
-      return redirectResponse(target, "no-store", tag ? "github" : "origin-fallback", tag ?? undefined);
+      return redirectResponse("https://dajieguo.dev/download", "no-store", "origin-fallback");
     }
 
     const versioned = pathname.match(/^\/dajieguo\/([^/]+)\/([^/]+)$/);
@@ -409,10 +504,8 @@ export async function handleRequest(request: Request, env: Env = {}, deps?: Deps
         return new Response("Bad Request", { status: 400 });
       }
       const tag = rawVer.startsWith("v") ? rawVer : `v${rawVer}`;
-      const ghUrl = `https://github.com/${repo}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(filename)}`;
-      if (await githubAssetExists(ghUrl, fetchFn, deps)) {
-        return redirectResponse(ghUrl, "public, max-age=300", "github", tag);
-      }
+      const proxied = await proxyGithubAsset(repo, tag, filename, request, "public, max-age=3600", fetchFn, deps);
+      if (proxied) return proxied;
       return fallbackR2(request, fetchFn);
     }
 
@@ -424,10 +517,8 @@ export async function handleRequest(request: Request, env: Env = {}, deps?: Deps
       }
       const tag = await resolveLatestTag(repo, fetchFn, deps);
       if (tag) {
-        const ghUrl = `https://github.com/${repo}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(filename)}`;
-        if (await githubAssetExists(ghUrl, fetchFn, deps)) {
-          return redirectResponse(ghUrl, "no-store", "github", tag);
-        }
+        const proxied = await proxyGithubAsset(repo, tag, filename, request, "no-store", fetchFn, deps);
+        if (proxied) return proxied;
       }
       return new Response("Not Found", {
         status: 404,

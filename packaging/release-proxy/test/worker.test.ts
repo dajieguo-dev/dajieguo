@@ -129,11 +129,11 @@ test("falls back to SITE when no GitHub release exists yet", async () => {
   assert.equal(resp.headers.get("X-Release-Source"), "origin-fallback");
 });
 
-test("redirects /download/<target> to GitHub Release asset when present and falls back otherwise", async () => {
-  const existing = new Set([
-    "https://github.com/dajieguo-dev/dajieguo/releases/download/v0.24.0/Dajieguo-0.24.0-macos-arm64.dmg",
-    "https://github.com/dajieguo-dev/dajieguo/releases/download/v0.24.0/Dajieguo-0.24.0-windows-x64-setup.exe",
-    "https://github.com/dajieguo-dev/dajieguo/releases/download/v0.24.0/Dajieguo-0.24.0-linux-x64.deb",
+test("proxies /download/<target> bytes from GitHub through Cloudflare and falls back otherwise", async () => {
+  const existing = new Map([
+    ["https://github.com/dajieguo-dev/dajieguo/releases/download/v0.24.0/Dajieguo-0.24.0-macos-arm64.dmg", "dmg-bytes"],
+    ["https://github.com/dajieguo-dev/dajieguo/releases/download/v0.24.0/Dajieguo-0.24.0-windows-x64-setup.exe", "exe-bytes"],
+    ["https://github.com/dajieguo-dev/dajieguo/releases/download/v0.24.0/Dajieguo-0.24.0-linux-x64.deb", "deb-bytes"],
   ]);
   const mockFetch: typeof fetch = async (input, init) => {
     const url = typeof input === "string" ? input : input.url;
@@ -143,11 +143,27 @@ test("redirects /download/<target> to GitHub Release asset when present and fall
         headers: { Location: "https://github.com/dajieguo-dev/dajieguo/releases/tag/v0.24.0" },
       });
     }
-    if (existing.has(url) && init?.method === "HEAD") {
-      return new Response(null, {
-        status: 302,
-        headers: { Location: "https://release-assets.githubusercontent.com/file" },
-      });
+    const signed = url.replace("https://github.com", "https://release-assets.githubusercontent.com");
+    if (url.startsWith("https://github.com") && existing.has(url)) {
+      if (init?.method === "HEAD") {
+        return new Response(null, { status: 302, headers: { Location: signed } });
+      }
+      return new Response(null, { status: 302, headers: { Location: signed } });
+    }
+    for (const [ghUrl, body] of existing) {
+      if (url === ghUrl.replace("https://github.com", "https://release-assets.githubusercontent.com")) {
+        const range = new Headers(init?.headers).get("Range");
+        if (range === "bytes=0-0") {
+          return new Response(body.slice(0, 1), {
+            status: 206,
+            headers: { "Content-Type": "application/octet-stream", "Content-Range": `bytes 0-0/${body.length}` },
+          });
+        }
+        return new Response(body, {
+          status: 200,
+          headers: { "Content-Type": "application/octet-stream", "Content-Length": String(body.length) },
+        });
+      }
     }
     return new Response(null, { status: 404 });
   };
@@ -160,30 +176,44 @@ test("redirects /download/<target> to GitHub Release asset when present and fall
     fetch: mockFetch,
     cache: null,
   });
-  assert.equal(mac.status, 302);
-  assert.equal(
-    mac.headers.get("Location"),
-    "https://github.com/dajieguo-dev/dajieguo/releases/download/v0.24.0/Dajieguo-0.24.0-macos-arm64.dmg",
-  );
+  assert.equal(mac.status, 200);
+  assert.equal(mac.headers.get("Location"), null);
   assert.equal(mac.headers.get("X-Release-Source"), "github");
+  assert.equal(mac.headers.get("Content-Disposition"), 'attachment; filename="Dajieguo-0.24.0-macos-arm64.dmg"');
+  assert.equal(await mac.text(), "dmg-bytes");
 
   const win = await handleRequest(new Request("https://dajieguo.dev/download/windows-x64"), env, {
     fetch: mockFetch,
     cache: null,
   });
-  assert.equal(
-    win.headers.get("Location"),
-    "https://github.com/dajieguo-dev/dajieguo/releases/download/v0.24.0/Dajieguo-0.24.0-windows-x64-setup.exe",
+  assert.equal(win.status, 200);
+  assert.equal(win.headers.get("Location"), null);
+  assert.equal(await win.text(), "exe-bytes");
+
+  const ranged = await handleRequest(
+    new Request("https://dajieguo.dev/download/windows-x64", { headers: { Range: "bytes=0-0" } }),
+    env,
+    { fetch: mockFetch, cache: null },
   );
+  assert.equal(ranged.status, 206);
+  assert.equal(ranged.headers.get("Content-Range"), "bytes 0-0/9");
+  assert.equal(await ranged.text(), "e");
+
+  const head = await handleRequest(
+    new Request("https://dajieguo.dev/download/linux-x64-deb", { method: "HEAD" }),
+    env,
+    { fetch: mockFetch, cache: null },
+  );
+  assert.equal(head.status, 200);
+  assert.equal(head.headers.get("Location"), null);
+  assert.equal(await head.text(), "");
 
   const deb = await handleRequest(new Request("https://dajieguo.dev/download/linux-x64-deb"), env, {
     fetch: mockFetch,
     cache: null,
   });
-  assert.equal(
-    deb.headers.get("Location"),
-    "https://github.com/dajieguo-dev/dajieguo/releases/download/v0.24.0/Dajieguo-0.24.0-linux-x64.deb",
-  );
+  assert.equal(deb.status, 200);
+  assert.equal(await deb.text(), "deb-bytes");
 
   const missing = await handleRequest(new Request("https://dajieguo.dev/download/linux-arm64-deb"), env, {
     fetch: mockFetch,
@@ -219,7 +249,9 @@ test("passes through /download/ and unknown /releases/* paths untouched to SITE"
   assert.equal(await other.text(), "site:/releases/unknown.json");
 });
 
-test("handles download.dajieguo.dev versioned, latest, and R2 fallback paths", async () => {
+test("handles download.dajieguo.dev versioned, latest, and R2 fallback paths without GitHub redirects", async () => {
+  const ghDmg = "https://github.com/dajieguo-dev/dajieguo/releases/download/v0.24.0/Dajieguo-0.24.0-macos-arm64.dmg";
+  const signedDmg = "https://release-assets.githubusercontent.com/dmg";
   const mockFetch: typeof fetch = async (input, init) => {
     const url = typeof input === "string" ? input : input.url;
     if (url.endsWith("/releases/latest") && init?.method === "HEAD") {
@@ -228,14 +260,11 @@ test("handles download.dajieguo.dev versioned, latest, and R2 fallback paths", a
         headers: { Location: "https://github.com/dajieguo-dev/dajieguo/releases/tag/v0.24.0" },
       });
     }
-    if (
-      url === "https://github.com/dajieguo-dev/dajieguo/releases/download/v0.24.0/Dajieguo-0.24.0-macos-arm64.dmg" &&
-      init?.method === "HEAD"
-    ) {
-      return new Response(null, {
-        status: 302,
-        headers: { Location: "https://release-assets.githubusercontent.com/dmg" },
-      });
+    if (url === ghDmg) {
+      return new Response(null, { status: 302, headers: { Location: signedDmg } });
+    }
+    if (url === signedDmg) {
+      return new Response("github-dmg-bytes", { status: 200, headers: { "Content-Type": "application/x-apple-diskimage" } });
     }
     if (url === "https://download.dajieguo.dev/dajieguo/0.23.0/Dajieguo-0.23.0-macos-arm64.dmg") {
       return new Response("r2-bytes", { status: 200, headers: { "Content-Type": "application/x-apple-diskimage" } });
@@ -248,12 +277,10 @@ test("handles download.dajieguo.dev versioned, latest, and R2 fallback paths", a
     {},
     { fetch: mockFetch, cache: null },
   );
-  assert.equal(v24.status, 302);
-  assert.equal(
-    v24.headers.get("Location"),
-    "https://github.com/dajieguo-dev/dajieguo/releases/download/v0.24.0/Dajieguo-0.24.0-macos-arm64.dmg",
-  );
+  assert.equal(v24.status, 200);
+  assert.equal(v24.headers.get("Location"), null);
   assert.equal(v24.headers.get("X-Release-Source"), "github");
+  assert.equal(await v24.text(), "github-dmg-bytes");
 
   const v23 = await handleRequest(
     new Request("https://download.dajieguo.dev/dajieguo/0.23.0/Dajieguo-0.23.0-macos-arm64.dmg"),
@@ -269,11 +296,20 @@ test("handles download.dajieguo.dev versioned, latest, and R2 fallback paths", a
     {},
     { fetch: mockFetch, cache: null },
   );
-  assert.equal(latest.status, 302);
-  assert.equal(
-    latest.headers.get("Location"),
-    "https://github.com/dajieguo-dev/dajieguo/releases/download/v0.24.0/Dajieguo-0.24.0-macos-arm64.dmg",
+  assert.equal(latest.status, 200);
+  assert.equal(latest.headers.get("Location"), null);
+  assert.equal(await latest.text(), "github-dmg-bytes");
+
+  const root = await handleRequest(new Request("https://download.dajieguo.dev/"), {}, { fetch: mockFetch, cache: null });
+  assert.equal(root.status, 302);
+  assert.equal(root.headers.get("Location"), "https://dajieguo.dev/download");
+
+  const missingLatest = await handleRequest(
+    new Request("https://download.dajieguo.dev/latest/Dajieguo-0.24.0-windows-x64.zip"),
+    {},
+    { fetch: mockFetch, cache: null },
   );
+  assert.equal(missingLatest.status, 404);
 });
 
 test("rejects POST requests with 405 Method Not Allowed", async () => {

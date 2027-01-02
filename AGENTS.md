@@ -112,7 +112,7 @@ git tag v0.8.0 && git push origin v0.8.0
 GitHub Actions 发版（`.github/workflows/release.yml`）可选 Secrets：
 - macOS 签名与公证（齐全且存在 `packaging/release-notes/<版本>.html` 时自动启用 `--sparkle`；缺失则自动降级为 ad-hoc 签名打 `.dmg`）：`APPLE_CERTIFICATE`、`APPLE_CERTIFICATE_PASSWORD`、`APPLE_SIGNING_IDENTITY`（可选），以及公证凭据二选一：`APPLE_API_KEY` + `APPLE_API_ISSUER` + `APPLE_API_KEY_BASE64`，或 `APPLE_ID` + `APPLE_PASSWORD` + `APPLE_TEAM_ID`。
 - Sparkle 更新源签名（可选）：`SPARKLE_PRIVATE_KEY`（通过 stdin 传给 `sign_update --ed-key-file -`，不落盘）；配置后 `release.yml` 会同时生成并上传 `appcast-arm64.xml` / `appcast-x64.xml`；各平台 `<target>.json` 由 `scripts/generate-release-feeds.py` 自动生成并上传至 GitHub Release。
-- Cloudflare 域名转发：`packaging/release-proxy/`（`dajieguo-releases` Worker）使用 `cd packaging/release-proxy && cf build && cf deploy` 部署，将 `dajieguo.dev/releases/*`、`dajieguo.dev/download/*`（及 `www.`）和 `download.dajieguo.dev/*` 转发到 GitHub Releases，未发布到 GitHub 的旧版本/元数据自动回退原 `dajieguo-site` 与 R2。
+- Cloudflare 域名转发与代理：`packaging/release-proxy/`（`dajieguo-releases` Worker）使用 `cd packaging/release-proxy && cf build && cf deploy` 部署，将 `dajieguo.dev/releases/*`、`dajieguo.dev/download/*`（及 `www.`）和 `download.dajieguo.dev/*` 转发到 GitHub Releases（安装包由 Worker 服务端拉取流式回传 `200`/`206`，不 302 跳 GitHub），未发布到 GitHub 的旧版本/元数据自动回退原 `dajieguo-site` 与 R2。
 - 推送带预发布后缀的 tag（如 `v0.8.0-rc.1`）会自动标记为 GitHub Pre-release；也可手动触发 `release.yml` 并选择 `draft` / `prerelease`。
 
 各平台构建与打包约定：
@@ -128,7 +128,7 @@ GitHub Actions 发版（`.github/workflows/release.yml`）可选 Secrets：
 - **Windows 仅能在 GitHub Actions 编译**（GPUI 需 Windows SDK 的 `fxc.exe`）：`.github/workflows/windows.yml`。排查用 `gh run list --workflow windows.yml`、`gh run view <id> --log-failed`；发布前看一眼 `windows-smoke` 产物截图/日志；测试失败勿用 `continue-on-error` 绕过。**`crates/djg-app/build.rs` 勿再嵌 manifest**（GPUI 已内置，重复报 `CVT1100`），只嵌图标与版本信息。
 - **Windows/Linux 无代码签名**：Windows 有 SmartScreen 提示，官网提供指引与 SHA-256；以后加签名须同步改文案。应用内不下载安装更新，靠 `releases/<目标>.json` 提示，须与下载页同步发布。
 - **命名**：`PACKAGE_NAME`（`Dajieguo`）保持 ASCII（用于 URL）；`APP_NAME`（`大结果`）和 `大结果 Computer.app` 可中文，系统名由 `scripts/l10n.py plist` 写入 `InfoPlist.strings`。登录启动项按 Bundle ID（`open -g -b`）。0.8.0 从 `Dajieguo.app` 改为 `大结果.app`，自动更新后须确认 `/Applications` 无残留两份。
-- **发布后核对**：推 `v*` tag 触发 `release.yml` 后必须设置定时任务跟踪直至五平台构建完成并生成 GitHub Release（`gh release view v<版本>`）；确认发布成功后再用匿名请求抽查 `https://dajieguo.dev/releases/<目标>.json`、`/download/<目标>`（deb 为 `/download/linux-<架构>-deb`）的 302。
+- **发布后核对**：推 `v*` tag 触发 `release.yml` 后必须设置定时任务跟踪直至五平台构建完成并生成 GitHub Release（`gh release view v<版本>`）；确认发布成功后再用匿名请求抽查 `https://dajieguo.dev/releases/<目标>.json`、`/download/<目标>`（deb 为 `/download/linux-<架构>-deb`）返回 `200`/`206` 且响应不含跳往 GitHub 的 `Location`。
 
 ## 5. 官网（dajieguo.dev）
 
