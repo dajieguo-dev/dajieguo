@@ -11,7 +11,7 @@
 ### P0 · 发布、权限与事件回放
 
 - [x] **P0-1 · Linux 浏览器审批无头测试与发布检查。** 原用例在 macOS ARM64 和 Ubuntu 22.04 ARM64 均通过，保留了换页、接管旧审批失效断言。P0 合并后 Ubuntu 22.04 ARM64 工作区测试 1,822 通过，0 失败，4 默认忽略。发布工作流检查同一提交的主分支 CI，并拒绝使用已指向其他提交的标签。通过 `actionlint` 和本地模拟的 CI 成功、失败、取消、无结果，以及标签缺失、匹配、冲突分支。
-- [ ] **P0-1 · 再次发布后的验收。** 获取同一提交的远端 CI 结果，并核对五平台产物、公开发行版和官网更新源。
+- [x] **P0-1 · 再次发布后的验收。** 已按功能提交并推送到 `main`，补充修复 Windows 测试环境变量大小写查找与模拟模型服务非阻塞套接字继承（`fc01910` 的 [CI #53265164080](https://github.com/dajieguo-dev/dajieguo/actions/runs/53265164080) 8/8 通过）。发布提交 `13b0f37`（`Dajieguo 0.25.9`）的 [CI #53266891230](https://github.com/dajieguo-dev/dajieguo/actions/runs/53266891230) 8/8 通过（`SDK 客户端真实子进程 (windows-latest)` 首次出现 `unknown response id: 18` 抖动，重跑后通过）。推送 `v0.25.9` 触发的[发布 #53268945241](https://github.com/dajieguo-dev/dajieguo/actions/runs/53268945241) 全部通过（校验、macOS arm64/x64、Linux x64/arm64、Windows x64 装机冒烟与 GitHub Release），[v0.25.9](https://github.com/dajieguo-dev/dajieguo/releases/tag/v0.25.9) 已正式公开（16 个产物，含 `SHA256SUMS.txt` 与 5 份 `<target>.json`）。匿名核对 `https://dajieguo.dev/releases/<target>.json` 五平台均返回 `0.25.9`，`SHA256SUMS.txt` 可达，7 个 `/download/<target>`（含两个 `-deb`）均 `HTTP/2 302` 指向 `v0.25.9` 对应产物。
 - [x] **P0-2 · 统一定时任务的命令沙箱规则。** 定时会话和子任务只在可用的系统沙箱中执行命令，恢复旧任务也遵守同一规则。核对权限决策、命令执行、能力预览、界面和文档。macOS 插件单元测试通过 571 项（3 项默认忽略），覆盖无沙箱、沙箱不可用、请求提升及普通交互会话。十语言检查通过。
 - [x] **P0-3 · 修复 stdio 历史静默截断。** 审查回放 345 轮时仅收到 333 条开始事件，无缺口提示。新增截断标记和分页游标，按运行筛选后计入上限。协议兼容样本通过，stdio 子进程以 335 轮核对超过上限的历史、完整分页、按运行筛选及历史到实时切换。后续持久化与慢消费者验收见 T15。
 
