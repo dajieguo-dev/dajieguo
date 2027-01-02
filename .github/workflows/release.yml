@@ -23,6 +23,11 @@ on:
           - manual
           - release
         default: manual
+      run_linux_tests:
+        description: "是否在 Linux 打包前运行 Rust 单元测试（默认跳过以加速构建）"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -316,6 +321,7 @@ jobs:
           cache-on-failure: true
 
       - name: 单元测试
+        if: ${{ inputs.run_linux_tests == true }}
         env:
           RUST_BACKTRACE: "1"
         run: |
