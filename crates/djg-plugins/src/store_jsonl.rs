@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -324,12 +324,23 @@ fn write_batch_and_sync(f: &File, bytes: &[u8]) -> io::Result<()> {
     })
 }
 
-fn rollback_batch_len(f: &File, previous_len: u64) -> io::Result<()> {
+fn rollback_batch_len(f: &File, path: &Path, previous_len: u64) -> io::Result<()> {
     #[cfg(test)]
     if test_faults::fail_rollback_set_len() {
         return Err(io::Error::other("injected rollback set_len failure"));
     }
-    f.set_len(previous_len)
+    #[cfg(windows)]
+    {
+        let _ = f;
+        // Windows 上 append(true) 句柄只有 FILE_APPEND_DATA，调用 set_len 会被拒绝；另开 write 句柄回滚。
+        let rw = OpenOptions::new().write(true).open(path)?;
+        return rw.set_len(previous_len);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        f.set_len(previous_len)
+    }
 }
 
 #[cfg(test)]
@@ -499,7 +510,8 @@ impl SessionStore for JsonlStore {
         let written = write_batch_and_sync(&f, &bytes);
         if let Err(e) = written {
             state.log_file = None;
-            if let Err(rollback) = rollback_batch_len(&f, previous_len) {
+            let log_path = self.log_path(id);
+            if let Err(rollback) = rollback_batch_len(&f, &log_path, previous_len) {
                 log::warn!("回滚会话 {id} 日志长度失败（保留原始写入错误）：{rollback}");
             }
             return (0, Err(e));

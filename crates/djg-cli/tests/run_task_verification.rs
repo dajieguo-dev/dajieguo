@@ -300,8 +300,12 @@ fn 单轮超时与最大步数上限生效() {
 
     let capped = run_djg(&home, cwd, &["--max-steps", "1"], "USE_TOOL_ONCE now");
     let out = String::from_utf8_lossy(&capped.stdout);
+    let hit_step_limit = out
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .any(|v| v["event"]["type"] == json!("turn_finished") && v["event"]["failure"] == json!("step_limit"));
     assert!(
-        out.contains("达到上限"),
+        hit_step_limit,
         "max_steps=1 应在第一步工具后触发上限：stdout={out} stderr={}",
         String::from_utf8_lossy(&capped.stderr)
     );

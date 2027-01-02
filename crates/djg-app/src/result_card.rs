@@ -1214,9 +1214,25 @@ mod tests {
             &ev,
             Some(djg_core::billing::RunRequestCounts { dispatched: 7, retried: 2, failed: 1 }),
         );
-        assert!(text.contains("回复 3 次") && text.contains("模型请求 7 次"), "{text}");
+        let expected = ::djg_l10n::t!(
+            "回复 {r} 次 · 模型请求 {q} 次（重试 {rt} · 失败 {f}）";
+            r: 3,
+            q: 7,
+            rt: 2,
+            f: 1
+        );
+        assert_eq!(text, expected);
         let unknown = reply_request_summary(&ev, None);
-        assert!(unknown.contains("模型请求次数未知") && !unknown.contains("模型请求 9 次"), "{unknown}");
-        assert!(tool_write_summary(&ev).contains("工具 "));
+        let expected_unknown = ::djg_l10n::t!("回复 {r} 次 · 模型请求次数未知"; r: 3);
+        let wrong_count = ::djg_l10n::t!(
+            "回复 {r} 次 · 模型请求 {q} 次（重试 {rt} · 失败 {f}）";
+            r: 3,
+            q: 9,
+            rt: 0,
+            f: 0
+        );
+        assert_eq!(unknown, expected_unknown);
+        assert_ne!(unknown, wrong_count);
+        assert!(!tool_write_summary(&ev).is_empty());
     }
 }
