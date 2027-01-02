@@ -13,8 +13,17 @@ function makeSite(handler: (req: Request) => Response): NonNullable<Env["SITE"]>
 }
 
 test("serves /releases/*.json, appcast XML, and SHA256SUMS.txt from GitHub when release exists", async () => {
-  const sampleJson = JSON.stringify({ version: "0.24.0", platform: "macos", arch: "arm64" });
-  const sampleXml = '<?xml version="1.0"?><rss version="2.0"><channel><title>Dajieguo</title></channel></rss>';
+  const sampleJson = JSON.stringify({
+    version: "0.24.0",
+    platform: "macos",
+    arch: "arm64",
+    packages: [{ name: "Dajieguo-0.24.0-macos-arm64.dmg", size: 10 }],
+  });
+  const sampleXml =
+    '<?xml version="1.0"?><rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0"><channel><title>Dajieguo</title>' +
+    '<item><sparkle:version>0.24.0</sparkle:version><sparkle:shortVersionString>0.24.0</sparkle:shortVersionString>' +
+    '<enclosure url="https://github.com/dajieguo-dev/dajieguo/releases/download/v0.24.0/Dajieguo-0.24.0-macos-arm64.zip" length="10" sparkle:edSignature="AAAA"/></item>' +
+    '</channel></rss>';
   const sampleSums = "abc123  Dajieguo-0.24.0-macos-arm64.dmg\n";
 
   const mockFetch: typeof fetch = async (input, init) => {
@@ -76,7 +85,7 @@ test("serves /releases/*.json, appcast XML, and SHA256SUMS.txt from GitHub when 
   assert.equal(await sumsResp.text(), sampleSums);
 });
 
-test("falls back to SITE when GitHub returns HTML or invalid payload", async () => {
+test("returns 503 instead of stale SITE payload when latest GitHub feed is missing or invalid", async () => {
   const mockFetch: typeof fetch = async (input, init) => {
     const url = typeof input === "string" ? input : input.url;
     if (url.endsWith("/releases/latest") && init?.method === "HEAD") {
@@ -99,15 +108,17 @@ test("falls back to SITE when GitHub returns HTML or invalid payload", async () 
     fetch: mockFetch,
     cache: null,
   });
-  assert.equal(jsonResp.status, 200);
-  assert.equal(jsonResp.headers.get("X-Release-Source"), "origin-fallback");
-  assert.equal(await jsonResp.text(), '{"version":"0.23.0"}');
+  assert.equal(jsonResp.status, 503);
+  assert.equal(jsonResp.headers.get("X-Release-Source"), "github");
+  assert.equal(jsonResp.headers.get("X-Release-Tag"), "v0.24.0");
+  assert.ok(!(await jsonResp.text()).includes('"version":"0.23.0"'));
 
   const xmlResp = await handleRequest(new Request("https://dajieguo.dev/releases/appcast-arm64.xml"), env, {
     fetch: mockFetch,
     cache: null,
   });
-  assert.equal(xmlResp.headers.get("X-Release-Source"), "origin-fallback");
+  assert.equal(xmlResp.status, 503);
+  assert.equal(xmlResp.headers.get("X-Release-Source"), "github");
 });
 
 test("falls back to SITE when no GitHub release exists yet", async () => {
@@ -219,9 +230,9 @@ test("proxies /download/<target> bytes from GitHub through Cloudflare and falls 
     fetch: mockFetch,
     cache: null,
   });
-  assert.equal(missing.status, 302);
-  assert.equal(missing.headers.get("X-Release-Source"), "origin-fallback");
-  assert.equal(missing.headers.get("Location"), "https://download.dajieguo.dev/legacy");
+  assert.equal(missing.status, 503);
+  assert.equal(missing.headers.get("X-Release-Source"), "github");
+  assert.equal(missing.headers.get("X-Release-Tag"), "v0.24.0");
 });
 
 test("passes through /download/ and unknown /releases/* paths untouched to SITE", async () => {
@@ -319,4 +330,124 @@ test("rejects POST requests with 405 Method Not Allowed", async () => {
 
   const resp2 = await handleRequest(new Request("https://download.dajieguo.dev/dajieguo/0.24.0/a.dmg", { method: "POST" }));
   assert.equal(resp2.status, 405);
+});
+
+test("all 5 JSON feeds, 2 appcasts and 7 download entries come from one GitHub latest tag", async () => {
+  const tag = "v0.25.9";
+  const ver = "0.25.9";
+  const jsonTargets = ["macos-arm64", "macos-x64", "windows-x64", "linux-x64", "linux-arm64"];
+  const downloadFiles: Record<string, string> = {
+    "macos-arm64": `Dajieguo-${ver}-macos-arm64.dmg`,
+    "macos-x64": `Dajieguo-${ver}-macos-x64.dmg`,
+    "windows-x64": `Dajieguo-${ver}-windows-x64-setup.exe`,
+    "linux-x64": `Dajieguo-${ver}-linux-x64.tar.gz`,
+    "linux-arm64": `Dajieguo-${ver}-linux-arm64.tar.gz`,
+    "linux-x64-deb": `Dajieguo-${ver}-linux-x64.deb`,
+    "linux-arm64-deb": `Dajieguo-${ver}-linux-arm64.deb`,
+  };
+  const existingAssets = new Set(Object.values(downloadFiles).map((f) => `https://github.com/dajieguo-dev/dajieguo/releases/download/${tag}/${f}`));
+
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input.url;
+    if (url === "https://github.com/dajieguo-dev/dajieguo/releases/latest" && init?.method === "HEAD") {
+      return new Response(null, { status: 302, headers: { Location: `https://github.com/dajieguo-dev/dajieguo/releases/tag/${tag}` } });
+    }
+    if (existingAssets.has(url)) return new Response("package", { status: 200 });
+    for (const t of jsonTargets) {
+      if (url === `https://github.com/dajieguo-dev/dajieguo/releases/download/${tag}/${t}.json`) {
+        return new Response(JSON.stringify({ version: ver, packages: [{ name: downloadFiles[t] }] }), { status: 200 });
+      }
+    }
+    const m = url.match(/\/releases\/download\/v0\.25\.9\/appcast-(arm64|x64)\.xml$/);
+    if (m) {
+      const xml =
+        `<?xml version="1.0"?><rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0"><channel><title>Dajieguo</title>` +
+        `<item><sparkle:version>${ver}</sparkle:version><sparkle:shortVersionString>${ver}</sparkle:shortVersionString>` +
+        `<enclosure url="https://github.com/dajieguo-dev/dajieguo/releases/download/${tag}/Dajieguo-${ver}-macos-${m[1]}.zip" length="123" sparkle:edSignature="SIG"/></item></channel></rss>`;
+      return new Response(xml, { status: 200, headers: { "Content-Type": "application/xml" } });
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  // 故意让 SITE 能返回旧版 0.23.0，用来确认它绝不会被混进来
+  const env: Env = { SITE: makeSite(() => new Response('{"version":"0.23.0"}', { status: 200 })) };
+
+  for (const t of jsonTargets) {
+    const resp = await handleRequest(new Request(`https://dajieguo.dev/releases/${t}.json`), env, { fetch: mockFetch, cache: null });
+    assert.equal(resp.status, 200);
+    assert.equal(resp.headers.get("X-Release-Tag"), tag);
+    assert.equal(resp.headers.get("X-Release-Source"), "github");
+    assert.equal(JSON.parse(await resp.text()).version, ver);
+  }
+  for (const arch of ["arm64", "x64"]) {
+    const resp = await handleRequest(new Request(`https://dajieguo.dev/releases/appcast-${arch}.xml`), env, { fetch: mockFetch, cache: null });
+    assert.equal(resp.status, 200);
+    assert.equal(resp.headers.get("X-Release-Tag"), tag);
+    assert.ok((await resp.text()).includes(`<sparkle:version>${ver}</sparkle:version>`));
+  }
+  for (const [entry, file] of Object.entries(downloadFiles)) {
+    const resp = await handleRequest(new Request(`https://dajieguo.dev/download/${entry}`), env, { fetch: mockFetch, cache: null });
+    assert.equal(resp.status, 200);
+    assert.equal(resp.headers.get("X-Release-Tag"), tag);
+    assert.equal(resp.headers.get("Content-Disposition"), `attachment; filename="${file}"`);
+    assert.equal(resp.headers.get("Location"), null);
+  }
+});
+
+test("rejects cross-version JSON/appcast from GitHub instead of serving them or stale SITE content", async () => {
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input.url;
+    if (url.endsWith("/releases/latest") && init?.method === "HEAD") {
+      return new Response(null, { status: 302, headers: { Location: "https://github.com/dajieguo-dev/dajieguo/releases/tag/v0.25.9" } });
+    }
+    if (url.endsWith("/macos-arm64.json")) {
+      return new Response(JSON.stringify({ version: "0.23.0", packages: [{}] }), { status: 200 });
+    }
+    if (url.endsWith("/appcast-arm64.xml")) {
+      return new Response(
+        '<?xml version="1.0"?><rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle"><channel>' +
+          '<item><sparkle:version>0.23.0</sparkle:version><sparkle:shortVersionString>0.23.0</sparkle:shortVersionString>' +
+          '<enclosure length="1" sparkle:edSignature="SIG"/></item></channel></rss>',
+        { status: 200 },
+      );
+    }
+    return new Response("missing", { status: 404 });
+  };
+  const env: Env = {
+    SITE: makeSite(() => new Response('{"version":"0.23.0"}', { status: 200 })),
+  };
+  for (const path of ["/releases/macos-arm64.json", "/releases/appcast-arm64.xml", "/releases/linux-x64.json"]) {
+    const resp = await handleRequest(new Request(`https://dajieguo.dev${path}`), env, { fetch: mockFetch, cache: null });
+    assert.equal(resp.status, 503, path);
+    assert.equal(resp.headers.get("X-Release-Source"), "github");
+    assert.equal(resp.headers.get("X-Release-Tag"), "v0.25.9");
+  }
+});
+
+test("prerelease manual builds never become /releases/latest source for feeds or downloads", async () => {
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input.url;
+    if (url.endsWith("/releases/latest") && init?.method === "HEAD") {
+      // GitHub /releases/latest 忽略 prerelease 与 draft，仍返回正式版 v0.25.8
+      return new Response(null, { status: 302, headers: { Location: "https://github.com/dajieguo-dev/dajieguo/releases/tag/v0.25.8" } });
+    }
+    if (url.includes("/releases/download/v0.25.8/")) {
+      if (init?.method === "HEAD") {
+        return new Response(null, { status: 302, headers: { Location: "https://release-assets.githubusercontent.com/formal" } });
+      }
+      if (url.endsWith("macos-arm64.json")) {
+        return new Response(JSON.stringify({ version: "0.25.8", packages: [{ name: "a" }] }), { status: 200 });
+      }
+      return new Response("formal package", { status: 200 });
+    }
+    return new Response("not found", { status: 404 });
+  };
+  const env: Env = { SITE: makeSite(() => new Response("site", { status: 200 })) };
+  const json = await handleRequest(new Request("https://dajieguo.dev/releases/macos-arm64.json"), env, { fetch: mockFetch, cache: null });
+  assert.equal(json.status, 200);
+  assert.equal(json.headers.get("X-Release-Tag"), "v0.25.8");
+  const dl = await handleRequest(new Request("https://dajieguo.dev/download/macos-arm64"), env, { fetch: mockFetch, cache: null });
+  assert.equal(dl.status, 200);
+  assert.equal(dl.headers.get("X-Release-Tag"), "v0.25.8");
+  assert.equal(dl.headers.get("Location"), null);
 });

@@ -82,6 +82,17 @@ jobs:
           pnpm --dir account test
           pnpm --dir account test:local
 
+      - name: 发布门禁与更新源验收单测
+        run: |
+          python3 -B scripts/test_release_gate.py
+          python3 -B scripts/test_verify_release.py
+          python3 -B scripts/test_target_clean.py
+
+      - name: 发布转发 Worker 单测
+        run: |
+          pnpm --dir packaging/release-proxy install --frozen-lockfile
+          pnpm --dir packaging/release-proxy test
+
   macos:
     name: macOS (arm64 测试 + x64 类型检查)
     runs-on: macos-latest

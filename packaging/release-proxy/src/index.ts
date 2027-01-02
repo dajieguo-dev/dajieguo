@@ -109,19 +109,38 @@ function redirectResponse(location: string, cacheControl: string, source: string
   return new Response(null, { status: 302, headers });
 }
 
-function isValidFeedBody(filename: string, contentType: string, text: string): boolean {
+function isValidFeedBody(
+  filename: string,
+  contentType: string,
+  text: string,
+  expectedVersion?: string,
+): boolean {
   const trimmed = text.trimStart();
   if (filename.endsWith(".json")) {
     if (!trimmed.startsWith("{")) return false;
     try {
-      JSON.parse(trimmed);
+      const data = JSON.parse(trimmed) as { version?: unknown; packages?: unknown };
+      if (!data || typeof data !== "object") return false;
+      if (expectedVersion !== undefined) {
+        if (data.version !== expectedVersion) return false;
+        if (!Array.isArray(data.packages) || data.packages.length === 0) return false;
+      }
       return true;
     } catch {
       return false;
     }
   }
   if (filename.endsWith(".xml")) {
-    return trimmed.startsWith("<?xml") || trimmed.startsWith("<rss");
+    if (!(trimmed.startsWith("<?xml") || trimmed.startsWith("<rss"))) return false;
+    if (expectedVersion !== undefined) {
+      const versionMatch = trimmed.match(/<sparkle:version>([^<]+)<\/sparkle:version>/);
+      const shortMatch = trimmed.match(/<sparkle:shortVersionString>([^<]+)<\/sparkle:shortVersionString>/);
+      const sigMatch = trimmed.match(/\ssparkle:edSignature\s*=\s*"([^"]+)"/);
+      if (versionMatch?.[1]?.trim() !== expectedVersion) return false;
+      if (shortMatch?.[1]?.trim() !== expectedVersion) return false;
+      if (!sigMatch?.[1]) return false;
+    }
+    return true;
   }
   const lowerType = contentType.toLowerCase();
   const lowerHead = trimmed.slice(0, 32).toLowerCase();
@@ -129,6 +148,18 @@ function isValidFeedBody(filename: string, contentType: string, text: string): b
     return false;
   }
   return trimmed.length > 0;
+}
+
+function unavailableFromGithub(tag: string, detail: string): Response {
+  return new Response(JSON.stringify({ error: "release feed unavailable on GitHub", tag, detail }), {
+    status: 503,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Release-Source": "github",
+      "X-Release-Tag": tag,
+    },
+  });
 }
 
 async function resolveLatestTag(repo: string, fetchFn: typeof fetch, deps?: Deps): Promise<string | null> {
@@ -357,6 +388,7 @@ async function fetchFeedFromGitHub(
   fetchFn: typeof fetch,
   deps?: Deps,
 ): Promise<Response | null> {
+  const expectedVersion = tag.replace(/^v/, "");
   const ghUrl = `https://github.com/${repo}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(filename)}`;
   const cache = deps?.cache !== undefined ? deps.cache : defaultCache();
   const cacheKey = new Request(`https://release-proxy-cache.internal/feed/${repo}/${encodeURIComponent(tag)}/${encodeURIComponent(filename)}`, {
@@ -368,7 +400,7 @@ async function fetchFeedFromGitHub(
       const hit = await cache.match(cacheKey);
       if (hit) {
         const text = await hit.text();
-        if (isValidFeedBody(filename, hit.headers.get("Content-Type") || "", text)) {
+        if (isValidFeedBody(filename, hit.headers.get("Content-Type") || "", text, expectedVersion)) {
           return new Response(method === "HEAD" ? null : text, {
             status: 200,
             headers: {
@@ -403,7 +435,7 @@ async function fetchFeedFromGitHub(
     return null;
   }
   const text = await resp.text();
-  if (!isValidFeedBody(filename, resp.headers.get("Content-Type") || "", text)) {
+  if (!isValidFeedBody(filename, resp.headers.get("Content-Type") || "", text, expectedVersion)) {
     return null;
   }
 
@@ -460,6 +492,8 @@ export async function handleRequest(request: Request, env: Env = {}, deps?: Deps
       if (tag) {
         const ghResp = await fetchFeedFromGitHub(repo, tag, rest, contentType, request.method, fetchFn, deps);
         if (ghResp) return ghResp;
+        // 已有 GitHub 正式 Release 但对应 feed 缺失/版本不符时，绝不回退旧站旧版清单（避免 Sparkle 读到 0.23.0）
+        return unavailableFromGithub(tag, `feed ${rest} missing or not matching tag`);
       }
       return fallbackSite(request, env, fetchFn);
     }
@@ -479,6 +513,7 @@ export async function handleRequest(request: Request, env: Env = {}, deps?: Deps
         const filename = filenameBuilder(packageName, version);
         const proxied = await proxyGithubAsset(repo, tag, filename, request, "no-store", fetchFn, deps);
         if (proxied) return proxied;
+        return unavailableFromGithub(tag, `asset ${filename} missing on latest GitHub release`);
       }
       return fallbackSite(request, env, fetchFn);
     }

@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 from datetime import datetime, timezone
 from email.utils import format_datetime
 import hashlib
@@ -129,7 +131,7 @@ def build_appcast_xml(
             f"            <sparkle:version>{xml_escape(version)}</sparkle:version>",
             f"            <sparkle:shortVersionString>{xml_escape(version)}</sparkle:shortVersionString>",
             f"            <sparkle:minimumSystemVersion>{xml_escape(macos_min_version)}</sparkle:minimumSystemVersion>",
-            f"            <sparkle:hardwareRequirements>{xml_escape(arch)}</sparkle:hardwareRequirements>",
+            f"            <sparkle:hardwareRequirements>{xml_escape('arm64' if arch == 'arm64' else 'x86_64')}</sparkle:hardwareRequirements>",
             f"            <description>{cdata(notes_html)}</description>",
             (
                 f'            <enclosure url="{xml_escape(zip_url)}" '
@@ -139,6 +141,7 @@ def build_appcast_xml(
             "        </item>",
         ]
     )
+    # x64 在 Sparkle 硬件需求里用机器硬件名 x86_64，文件名仍保持仓库的 macos-x64.zip
     all_items = [new_item, *previous_items][:MAX_APPCAST_ITEMS]
     body = "\n".join(all_items)
     return (
@@ -172,6 +175,11 @@ def main() -> None:
     parser.add_argument("--published-at", default=None, help="ISO-8601 UTC 发布时间")
     parser.add_argument("--macos-min-version", default=None, help="macOS 最低系统版本")
     parser.add_argument("--package-name", default="Dajieguo", help="安装包文件名前缀（默认 Dajieguo）")
+    parser.add_argument(
+        "--require-complete",
+        action="store_true",
+        help="正式发行模式：五个 <target>.json、两份 appcast、全部安装包及有效 edSignature 缺一不可",
+    )
     args = parser.parse_args()
 
     assets_dir: Path = args.assets_dir
@@ -290,7 +298,15 @@ def main() -> None:
                 continue
             ed_sig = sig_path.read_text(encoding="utf-8").strip()
             if not ed_sig:
+                if args.require_complete:
+                    raise SystemExit(f"error: {sig_path} 内容为空（--require-complete）")
                 continue
+            try:
+                sig_bytes = base64.b64decode(ed_sig, validate=True)
+            except (binascii.Error, ValueError) as exc:
+                raise SystemExit(f"error: {sig_path} 不是合法 base64：{exc}") from exc
+            if len(sig_bytes) != 64:
+                raise SystemExit(f"error: {sig_path} 解码后应为 64 字节 Ed25519 签名，实际 {len(sig_bytes)} 字节")
             previous_items: list[str] = []
             if args.existing_appcast_dir is not None:
                 previous_items = extract_previous_items(args.existing_appcast_dir / f"appcast-{arch}.xml", version)
@@ -315,6 +331,14 @@ def main() -> None:
 
     if not generated:
         raise SystemExit(f"error: 在 {assets_dir} 中未找到匹配 {version} 的安装包产物")
+
+    if args.require_complete:
+        required = [f"{target}.json" for target, *_ in targets] + ["appcast-arm64.xml", "appcast-x64.xml"]
+        missing = [name for name in required if name not in generated]
+        if missing:
+            raise SystemExit(
+                f"error: 正式发行更新源不完整，缺少 {missing}；请检查各平台安装包与两份 Sparkle edSignature 是否齐全"
+            )
 
     print(f"已生成更新源（tag={args.tag}）：{', '.join(generated)}")
 
